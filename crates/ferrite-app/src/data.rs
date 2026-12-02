@@ -542,6 +542,16 @@ pub trait Data {
         None
     }
 
+    /// FT8 pure receive: decoded lines since power-on, in RAM (None: not kept here).
+    fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
+        None
+    }
+
+    /// The GPS clock the screens read (None: this store has no GPS task). [`crate::gpsdata::GpsData::utc_now`].
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
+        None
+    }
+
     /// The event log, newest first.
     fn events(&self) -> u16 {
         0

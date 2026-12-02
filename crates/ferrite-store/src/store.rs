@@ -2511,6 +2511,12 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
     fn acars(&self) -> Option<&ferrite_app::acars::AcarsLive> {
         self.extra.acars()
     }
+    fn ft8(&self) -> Option<&ferrite_app::ft8::Ft8Live> {
+        self.extra.ft8()
+    }
+    fn gps(&self) -> Option<&ferrite_app::gpsdata::GpsData> {
+        self.extra.gps()
+    }
     fn stations(&self) -> u16 {
         self.extra.stations()
     }

@@ -2,7 +2,7 @@
 //! driver's (stock's values, uradio's `bk4829`), the order and the choices are the Radio task's. The firmware calls
 //! these on its bit-banged bus; the tests on a recording bus.
 
-use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk};
+use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk, Squelch};
 use ferrite_core::freq::{mhz, Freq10};
 use ferrite_core::same_rx;
 use ferrite_core::settle::Settle;
@@ -173,6 +173,44 @@ pub fn rx_data<B: Bus>(bk: &mut Bk4829<B>, on: bool) {
             bk.write(r, want);
         }
     }
+}
+
+/// Squelch wide open for a baseband capture: RSSI never closes it, noise and glitch at the top of their scales.
+const ZIF_SQ: Squelch = Squelch {
+    rssi_open: 0,
+    rssi_close: 0,
+    noise_open: 127,
+    noise_close: 127,
+    glitch_open: 255,
+    glitch_close: 255,
+};
+
+/// Zero-IF baseband receive (FT8). `freq` is 10 Hz units, as the rest of the Radio task.
+///
+/// Wake, REG_37 for receive, receive off, the frequency, the narrow filter, squelch wide open, FM (REG_31 bit 0
+/// clear) with flat AF ([`DATA_RX_AF`]), REG_3D cleared, AFC off, stock receive gain, receive on, then raw
+/// baseband on EARO ([`AfOut::Raw`] 5 writes REG_47 `0x6542`, past the FM discriminator).
+///
+/// The Radio task's register shadow only skips a repeated REG_47. REG_3D and REG_73 are written through it.
+pub fn tune_zif<B: Bus>(bk: &mut Bk4829<B>, freq: Freq10) {
+    bk.wake();
+    bk.ldo_rx();
+    bk.rx_off();
+    bk.set_freq(freq * 10);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.squelch(&ZIF_SQ);
+    bk.demod(Demod::Fm);
+    bk.write(bk4829::reg::AF_FILTERS, DATA_RX_AF);
+    bk.zif_enter();
+    bk.af_gain_rx();
+    bk.rx_on();
+    bk.af_out(AfOut::Raw(5));
+}
+
+/// Leave zero-IF: REG_3D and REG_73 back to the chip's stock FM/AM words ([`bk4829::IF_NORMAL`],
+/// [`bk4829::AFC_RESET`]), so the next FM/AM tune is not still direct-conversion.
+pub fn zif_off<B: Bus>(bk: &mut Bk4829<B>) {
+    bk.zif_leave();
 }
 
 /// A wait that lets the rest of the firmware run (the Radio task's `Timer::after_millis`; PWR-21's waits are a few

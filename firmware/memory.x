@@ -112,6 +112,9 @@ SECTIONS
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
     /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
     *(.rodata.*5acars6sample6FRAMES*);
+    /* FT8 parity-check and generator matrices: thread-mode LDPC and waterfall mute only. */
+    *(.rodata.*4uft89constants6CHECKS*);
+    *(.rodata.*4uft89constants9GENERATOR*);
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
@@ -156,6 +159,7 @@ SECTIONS
      * patch streamed by the Radio task, once per switch to a sideband (HF-19). */
     *(.text.*12ferrite_core4part*);
     *(.text.*7ferrite5store9part_read*);
+    *(.text.*7ferrite5store5alloc*);
     *(.text.*4core3str7pattern*);
     *(.text.*4core3str8converts9from_utf8*);
     *(.text.*12ferrite_core4freq6format*);
@@ -181,6 +185,36 @@ SECTIONS
     *(.text.*5Radio10scope_tick*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
+    /* FT8 LDPC and the waterfall search: thread mode only (the UI task's `tasks::ft8`). The per-sample
+     * capture (`push_24k`, the stream receiver) stays in the zero-wait flash. `?*` keeps a core generic
+     * whose symbol ends at the module name in the fast flash (same rule as `5uaprs?*`). */
+    *(.text.*7ferrite5tasks3ft8*);
+    *(.text.*4uft84ldpc?*);
+    *(.text.*4uft87message?*);
+    *(.text.*4uft83crc?*);
+    *(.text.*4uft86encode?*);
+    *(.text.*4uft84hash?*);
+    *(.text.*4uft89waterfall9Candidate*);
+    *(.text.*17WaterfallReceiver6decode*);
+    *(.text.*17WaterfallReceiver11decode_with*);
+    *(.text.*17WaterfallReceiver12enter_decode*);
+    *(.text.*17WaterfallReceiver15find_candidates*);
+    *(.text.*17WaterfallReceiver8consider*);
+    *(.text.*17WaterfallReceiver11decode_heap*);
+    *(.text.*17WaterfallReceiver9sort_heap*);
+    *(.text.*17WaterfallReceiver8remember*);
+    *(.text.*17WaterfallReceiver12sync_metrics*);
+    *(.text.*17WaterfallReceiver8soft_llr*);
+    *(.text.*17WaterfallReceiver12snr_and_mute*);
+    *(.text.*17WaterfallReceiver9mute_tone*);
+    *(.text.*17WaterfallReceiver10tone_level*);
+    *(.text.*17WaterfallReceiver6nibble*);
+    *(.text.*17WaterfallReceiver10set_nibble*);
+    *(.text.*17WaterfallReceiver5level*);
+    *(.text.*17WaterfallReceiver11freq_tenths*);
+    *(.text.*4uft89waterfall9soft_bits*);
+    *(.text.*4uft89waterfall13normalize_llr*);
+    *(.text.*4uft89waterfall10freq_close*);
     . = ALIGN(4);
     __eslow_text = .;
   } > FLASH

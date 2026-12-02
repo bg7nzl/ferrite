@@ -26,6 +26,7 @@ ufmt.workspace = true
 ferrite-core.workspace = true
 ferrite-ui.workspace = true
 uaprs.workspace = true # smart beaconing (APRS-24)
+uft8.workspace = true
 
 [dev-dependencies]
 ferrite-ui = { workspace = true, features = ["std", "clipcheck"] }

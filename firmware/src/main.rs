@@ -226,6 +226,7 @@ fn main() -> ! {
     }
     hal::time::us_init();
 
+    store::alloc();
     hal::sys::paint_stack();
     hal::sys::wake_on_pending();
     hal::time_driver::init(PRIO_TIME);

@@ -208,6 +208,9 @@ pub enum RadioCmd {
     /// the other chip asleep; watch, scans and the other decoders paused. Again with another frequency retunes; 0
     /// leaves, and everything resumes.
     AcarsRx(Freq10),
+    /// FT8 receive (Pure RX). `freq` is 10 Hz units; `0` leaves. `lsb` asks the decoder to flip tones
+    /// (`7 - t`) for lower sideband.
+    Ft8Rx { freq: Freq10, lsb: bool },
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -294,6 +297,29 @@ pub struct SameDecoded {
     pub freq: Freq10,
 }
 
+/// Which FT8 receiver occupies the decoder slot.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ft8Mode {
+    /// Full-passband streaming search.
+    Stream = 0,
+    /// 800 Hz waterfall window.
+    Wide = 1,
+    /// 400 Hz waterfall, 2× frequency zoom.
+    Zoom = 2,
+}
+
+/// FT8 decoder configuration. `seq` changes when the operator presses `0` or changes mode or band,
+/// so the slot does a clean [`crate::decoders::DecoderPool::set_ft8`] reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ft8DspCfg {
+    pub mode: Ft8Mode,
+    pub band: u8,
+    pub center_hz: u16,
+    pub invert: bool,
+    pub seq: u8,
+}
+
 /// To the DSP task: which decoder runs in the shared slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspCmd {
@@ -317,6 +343,9 @@ pub enum DspCmd {
     /// ACARS-11: the ACARS screen is open and the Radio task tuned for it: the decoder slot is the ACARS
     /// receiver's, the capture runs (the other decoders wait).
     Acars(bool),
+    /// FT8 in the shared slot. `None` leaves it. A new `seq` forces [`crate::decoders::DecoderPool::set_ft8`]
+    /// to reset the receiver in place.
+    Ft8(Option<Ft8DspCfg>),
 }
 
 /// PWR-26.9: how long the AFSK capture runs on after the APRS slot's squelch closes (the frame's last flags).
@@ -873,6 +902,9 @@ pub enum ModeLive {
     /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
     /// and squelch.
     Acars { freq: Freq10, rssi: i16, open: bool },
+    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, and how busy the decoder is
+    /// (0 idle).
+    Ft8 { freq: Freq10, rssi: i16, si4732: bool, loading: u8 },
 }
 
 /// The SI4732's receive settings from the UI (BCR-32, HF-35; decision 292), packed to keep [`RadioCmd`] small.

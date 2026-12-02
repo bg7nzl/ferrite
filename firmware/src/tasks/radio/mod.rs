@@ -92,6 +92,7 @@ mod dtmf;
 mod bcast;
 mod hf;
 mod acars;
+mod ft8;
 mod sat;
 mod beep;
 mod counter;
@@ -353,6 +354,8 @@ struct Radio {
     sat: Option<sat::SatRun>,
     /// ACARS-11: the frequency the VHF chip listens on for the decoder while the ACARS screen is open.
     acars: Option<Freq10>,
+    /// FT8 receive while its screen is open (SI4732 below 24 MHz, BK4829 zero-IF from there).
+    ft8: Option<ft8::Ft8On>,
     /// HF-31, BCR-18: an SI4732 seek running (HF mode's or FM broadcast's), polled by the tick (MODE-7: no command
     /// waits for it).
     seek: Option<SiSeek>,
@@ -894,6 +897,7 @@ pub async fn task() {
         hf_resume: false,
         sat: None,
         acars: None,
+        ft8: None,
         seek: None,
         counter: None,
         tsearch: None,

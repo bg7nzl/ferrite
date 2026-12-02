@@ -635,3 +635,52 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
+## 73 B27 FT8
+MENU       -> =
+BACK       -> Home | Ft8Rx { freq: 0, lsb: false }; VoxScreen(true)
+UP         -> =
+DOWN       -> =
+LEFT       -> = | Ft8Rx { freq: 1013600, lsb: false }
+RIGHT      -> = | Ft8Rx { freq: 1810000, lsb: false }
+ABC        -> =
+V/M        -> =
+STAR       -> = | toast "FT8" "Full band"
+HASH       -> =
+0          -> =
+1          -> =
+2          -> =
+3          -> =
+4          -> =
+5          -> =
+6          -> =
+7          -> =
+8          -> =
+9          -> =
+SIDE1      -> = | Monitor { slot: 0, on: true } | toast "Monitor" "on: tap SIDE1 again"
+SIDE2      -> =
+hold MENU  -> = | toast "No options here" ""
+hold BACK  -> Home | Ft8Rx { freq: 0, lsb: false }; VoxScreen(true)
+hold UP    -> =
+hold DOWN  -> =
+hold LEFT  -> = | Ft8Rx { freq: 1013600, lsb: false }; Ft8Rx { freq: 707400, lsb: false }; Ft8Rx { freq: 43217400, lsb: false }; Ft8Rx { freq: 14417400, lsb: false }; Ft8Rx { freq: 5031300, lsb: false }
+hold RIGHT -> = | Ft8Rx { freq: 1810000, lsb: false }; Ft8Rx { freq: 2107400, lsb: false }; Ft8Rx { freq: 2491500, lsb: false }; Ft8Rx { freq: 2807400, lsb: false }; Ft8Rx { freq: 5031300, lsb: false }
+hold ABC   -> =
+hold V/M   -> =
+hold STAR  -> = | Ft8Rx { freq: 1407400, lsb: true }
+hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
+hold 0     -> =
+hold 1     -> =
+hold 2     -> =
+hold 3     -> =
+hold 4     -> =
+hold 5     -> =
+hold 6     -> =
+hold 7     -> =
+hold 8     -> =
+hold 9     -> =
+hold SIDE1 -> = | Monitor { slot: 0, on: true }; Monitor { slot: 0, on: false }
+hold SIDE2 -> =
+PTT        -> =
+knob +1    -> =
+knob -1    -> =
+

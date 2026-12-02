@@ -16,6 +16,8 @@ pub struct RadioData {
     pub aprs: AprsLive,
     /// ACARS (chapter 27b): the messages heard since power-on.
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on.
+    pub ft8: crate::ft8::Ft8Live,
     cfg: Cell<AprsCfg>,
     callsign: Cell<Buf<10>>,
     /// The GPS as the screens read it: the UI task feeds it the GPS task's watches.
@@ -37,6 +39,7 @@ impl RadioData {
         RadioData {
             aprs: AprsLive::new(),
             acars: crate::acars::AcarsLive::new(),
+            ft8: crate::ft8::Ft8Live::new(),
             cfg: Cell::new(AprsCfg::DEFAULT),
             callsign: Cell::new(Buf::new()),
             gps: GpsData::new(),
@@ -92,6 +95,14 @@ impl Data for RadioData {
 
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
         Some(&self.acars)
+    }
+
+    fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
+        Some(&self.ft8)
+    }
+
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
+        Some(&self.gps)
     }
 
     fn stations(&self) -> u16 {
