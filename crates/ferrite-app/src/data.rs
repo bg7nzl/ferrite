@@ -179,6 +179,8 @@ pub struct Notice {
 pub struct Beacon {
     /// One is due but needs the band relay in the other state (APRS-20): it waits for the active slot.
     pub waiting: bool,
+    /// GPS-33: seconds a due beacon has waited so far for a fresh GPS fix (`None` while not waiting).
+    pub fix_wait_s: Option<u16>,
     /// Seconds to the next timed beacon.
     pub next_s: Option<u32>,
     /// APRS-36: the digipeater last heard repeating one of our frames (empty: none since power-on).

@@ -2150,7 +2150,7 @@ impl App {
         // GPS-3.1 (decision 388): the phone's position is never beaconed: the fixed position, or none
         if self.set.aprs_fixed && self.set.fixed_on || gps.is_some_and(|f| f.phone) && self.set.fixed_on {
             let s = &self.set;
-            return Some(data::Fix { pos: s.fixed, three_d: false, alt_m: s.fixed_alt as i32, speed_kmh: 0, heading: 0, hdop_x10: 0, used: 0, age_s: gpsdata::FIXED_AGE, utc_s: 0, phone: false });
+            return Some(data::Fix { pos: s.fixed, three_d: s.fixed_alt != 0, alt_m: s.fixed_alt as i32, speed_kmh: 0, heading: 0, hdop_x10: 0, used: 0, age_s: gpsdata::FIXED_AGE, utc_s: 0, phone: false });
         }
         gps.filter(|f| !f.phone)
     }

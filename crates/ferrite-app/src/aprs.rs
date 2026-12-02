@@ -431,17 +431,18 @@ pub fn retry_wait(n: u8) -> u16 {
     RETRY_S.get((n as usize).wrapping_sub(1)).copied().unwrap_or(LAST_WAIT_S)
 }
 
-/// The last automatic beacon, for the next one's decision: when, and the heading and position then.
+/// The last automatic beacon, for the next one's decision: when, and the heading (while moving) and position then.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LastBeacon {
     pub at_s: u32,
-    pub heading: u16,
+    pub heading: Option<u16>,
     pub pos: Option<Pos>,
 }
 
 impl LastBeacon {
     pub fn new(at_s: u32, fix: Option<Fix>) -> LastBeacon {
-        LastBeacon { at_s, heading: fix.map_or(0, |f| f.heading), pos: fix.map(|f| f.pos) }
+        let moving = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS && f.speed_kmh >= ferrite_core::gpspower::MOVING_KMH);
+        LastBeacon { at_s, heading: moving.map(|f| f.heading), pos: fix.map(|f| f.pos) }
     }
 }
 
@@ -449,17 +450,18 @@ impl LastBeacon {
 /// - timed: `every` minutes since the last;
 /// - smart: [`uaprs::beacon`]'s SmartBeaconing on one curve from walking to driving (decision 271): 10 km/h and
 ///   faster every 3 min, under 3 km/h every 30 min, between them every 500 m, a turn of 28 degrees plus
-///   255 / speed after 30 s; without a fix, the slow rate.
+///   255 / speed after 30 s; without a current fix, the slow rate.
 pub fn beacon_due(c: &AprsCfg, last: Option<LastBeacon>, now_s: u32, fix: Option<Fix>) -> bool {
     if let Some(m) = c.every_min() {
         return last.is_none_or(|l| now_s.wrapping_sub(l.at_s) >= m as u32 * 60);
     }
     if c.smart() {
         let mut b = uaprs::beacon::Beaconer::new(uaprs::beacon::SmartBeacon::default());
+        let live = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS);
+        let (speed, heading) = live.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         if let Some(l) = last {
-            b.sent(l.at_s, l.heading);
+            b.sent(l.at_s, l.heading.unwrap_or(heading));
         }
-        let (speed, heading) = fix.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         return b.due(now_s, speed, heading);
     }
     false

@@ -179,6 +179,8 @@ const DIGI_GAP_S: u32 = 5;
 /// GPS-33: an automatic beacon whose fix is older than its interval waits this long for a fresh one (the GPS
 /// manager wakes the module for it), then is skipped until the next.
 const FIX_WAIT_S: u32 = 120;
+/// Smart or after-voice beacons want a fix at most this old, else wake GPS for a fresh one.
+const SMART_FRESH_S: u32 = 30;
 /// The destination ("tocall") that names the software: APZ is experimental, FER for Ferrite.
 const TOCALL: [u8; 6] = *b"APZFER";
 /// APRS-54.3: an uncompressed position report (APRS 1.0.1 chapter 8) has at most this many characters after its
@@ -554,6 +556,8 @@ pub struct AprsLive {
     now_s: Cell<u32>,
     /// APRS-36: a frame of ours went out and hasn't been heard back yet; who repeated the last one heard back.
     echo: Cell<bool>,
+    /// GPS is on with 0 5 5 4 on GPS: automatic beacons wait [`FIX_WAIT_S`] for a real fix before falling back to [`crate::gpsdata::FIXED_AGE`].
+    gps_on: Cell<bool>,
     echo_by: Cell<Buf<10>>,
     /// APRS-53: the beacons sent, and the last beacon's information field (CRC-16), to know its copies.
     sent: SentLog,
@@ -650,6 +654,7 @@ impl AprsLive {
             on_since: Cell::new(None),
             now_s: Cell::new(0),
             echo: Cell::new(false),
+            gps_on: Cell::new(false),
             echo_by: Cell::new(Buf::new()),
             sent: SentLog::new(),
             sent_key: Cell::new(0),
@@ -967,18 +972,26 @@ impl AprsLive {
         self.readings.set((battery_mv, mcu_c, aprs_f));
     }
 
+    /// Whether the GPS receiver is powered for APRS (0 5 5 4 GPS): automatic beacons wait [`FIX_WAIT_S`] for a
+    /// real fix before falling back to a stand-in fixed position.
+    pub fn set_gps_on(&self, on: bool) {
+        self.gps_on.set(on);
+    }
+
     /// A voice transmission ended (APRS-27): a beacon at the next turn that APRS-9's spacing allows.
     pub fn after_voice(&self) {
         self.after_voice.set(true);
     }
 
-    /// The beacon's state for the APRS card (APRS-17, APRS-20).
+    /// The beacon's state for the APRS card (APRS-17, APRS-20) and GPS demand (GPS-27, GPS-33).
     pub fn beacon(&self, cfg: &AprsCfg) -> Beacon {
+        let now = self.now_s.get();
         let next_s = cfg.every_min().map(|m| match self.beacon_last.get() {
-            Some(l) => (l.at_s + m as u32 * 60).saturating_sub(self.now_s.get()),
+            Some(l) => (l.at_s + m as u32 * 60).saturating_sub(now),
             None => 0,
         });
-        Beacon { waiting: self.waiting.get(), next_s: next_s.filter(|_| self.on_since.get().is_some()), digi: self.echo_by.get() }
+        let fix_wait_s = self.fix_wait.get().map(|s| now.wrapping_sub(s).min(u16::MAX as u32) as u16);
+        Beacon { waiting: self.waiting.get(), fix_wait_s, next_s: next_s.filter(|_| self.on_since.get().is_some()), digi: self.echo_by.get() }
     }
 
     /// APRS-53: the beacon framed last went out (the APRS task calls this as it plays it): a Sent entry. APRS-9.2
@@ -1539,21 +1552,34 @@ impl AprsLive {
         let beacon = beacon || self.after_voice.get() && auto_ok && cfg.mode() != 0;
         if beacon && (auto_ok || self.beacon_now.get()) {
             // GPS-33: never a fix older than the beacon interval as current (the fixed position stands in as
-            // itself, GPS-3). An automatic beacon waits for a fresh fix, then is skipped (the caller logs it); one
-            // asked for now is refused at once.
-            let Some(f) = fresh(fix, cfg) else {
-                if !self.beacon_now.get() {
+            // itself, GPS-3; with GPS on and 0 5 5 4 GPS, automatic beacons wait FIX_WAIT_S for a real fix first).
+            let stand_in = fix.filter(|f| f.age_s == crate::gpsdata::FIXED_AGE);
+            let live_fix = fresh(fix, cfg).filter(|f| !self.gps_on.get() || f.age_s != crate::gpsdata::FIXED_AGE);
+            let ready = if self.beacon_now.get() { live_fix.or(stand_in) } else { live_fix };
+            let f = match ready {
+                Some(f) => f,
+                None if !self.beacon_now.get() => {
                     let since = *self.fix_wait.get().get_or_insert(now_s);
                     self.fix_wait.set(Some(since));
                     if now_s.wrapping_sub(since) < FIX_WAIT_S {
                         return Tick { what: "Beacon: waiting for a fix", ..t };
                     }
-                    self.beacon_last.set(Some(LastBeacon { at_s: now_s, ..self.beacon_last.get().unwrap_or_default() }));
+                    match stand_in {
+                        Some(f) => f,
+                        None => {
+                            self.beacon_last.set(Some(LastBeacon { at_s: now_s, ..self.beacon_last.get().unwrap_or_default() }));
+                            self.fix_wait.set(None);
+                            self.after_voice.set(false);
+                            return Tick { what: if fix.is_some() { "Beacon: old fix" } else { "Beacon: no position" }, ..t };
+                        }
+                    }
                 }
-                self.fix_wait.set(None);
-                self.beacon_now.set(false);
-                self.after_voice.set(false);
-                return Tick { what: if fix.is_some() { "Beacon: old fix" } else { "Beacon: no position" }, ..t };
+                None => {
+                    self.fix_wait.set(None);
+                    self.beacon_now.set(false);
+                    self.after_voice.set(false);
+                    return Tick { what: if fix.is_some() { "Beacon: old fix" } else { "Beacon: no position" }, ..t };
+                }
             };
             self.after_voice.set(false);
             self.fix_wait.set(None);
@@ -1633,7 +1659,7 @@ fn comment_values(r: Readings, power: u8) -> (Buf<24>, [usize; 3], usize) {
 /// GPS-33: the fix a beacon (or a query's answer, APRS-33) may send: never one older than the beacon interval as
 /// current; the fixed position stands in as itself (GPS-3).
 fn fresh(fix: Option<Fix>, cfg: &AprsCfg) -> Option<Fix> {
-    let max_s = cfg.every_min().map_or(u32::MAX, |m| m as u32 * 60);
+    let max_s = cfg.every_min().map_or(SMART_FRESH_S, |m| m as u32 * 60);
     fix.filter(|f| f.age_s == crate::gpsdata::FIXED_AGE || f.age_s as u32 <= max_s)
 }
 
@@ -2715,11 +2741,20 @@ mod tests {
         }
         assert_eq!((skipped, sent), (1, 0), "skipped once after 2 minutes, then the schedule's next");
         assert_eq!(a.tick(400, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix", "no position: waits too");
-        // The fixed position stands in as itself.
+        // The fixed position stands in as itself when GPS isn't seeking; with GPS on (0 5 5 4 GPS), automatic
+        // beacons wait FIX_WAIT_S for a real fix first and fall back to the fixed position indoors.
         let fixed = Some(Fix { age_s: crate::gpsdata::FIXED_AGE, ..fix() });
         assert_eq!(a.tick(401, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon");
         a.beacon_now();
         assert_eq!(a.tick(440, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: old fix", "beacon now: at once");
+        a.set_gps_on(true);
+        assert_eq!(a.tick(500, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.beacon(&cfg).fix_wait_s, Some(0));
+        assert_eq!(a.tick(550, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.beacon(&cfg).fix_wait_s, Some(50));
+        assert_eq!(a.tick(620, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon", "indoors past 120 s: falls back to fixed");
+        a.beacon_now();
+        assert_eq!(a.tick(630, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon", "beacon now uses stand-in immediately");
     }
 
     const DIGI: AprsCfg = AprsCfg { digi: crate::aprs::DIGI_ON, ..AprsCfg::DEFAULT };

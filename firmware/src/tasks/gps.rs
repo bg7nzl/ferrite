@@ -363,9 +363,10 @@ pub async fn task() {
         }
         if powered && fresh {
             let f = nmea.fix(now);
+            let complete = nmea.fix_complete();
             let ignored = if held {
                 false
-            } else if f.has_fix() {
+            } else if complete {
                 mgr.fix(now, ((f.speed_kn10 as u32 * 1852 + 5000) / 10_000) as u16)
             } else {
                 mgr.sentence(now)
@@ -375,7 +376,7 @@ pub async fn task() {
                 crate::bringup::line(b"gps: standby ignored: NMEA still coming");
             }
             let state = (f.has_fix(), f.fix);
-            if state != last_state || now.wrapping_sub(fix_at) >= PUBLISH_MS {
+            if state != last_state || complete || now.wrapping_sub(fix_at) >= PUBLISH_MS {
                 tx.send(f);
                 (fix_at, last_state) = (now, state);
             }
@@ -433,7 +434,7 @@ impl GpsUi {
         }
         g.tick(now);
         let set = app.settings();
-        g.set_fixed(set.fixed_on.then_some(set.fixed));
+        g.set_fixed(set.fixed_on.then_some((set.fixed, set.fixed_alt)));
         // GPS-1.5: Auto powers the module while something needs a position (and a minute after); the arrival
         // alarm armed is one of those needs, as it keeps the module running (GPS-28).
         let alarm = self.arrival.armed(ferrite_app::gpsdata::arrival_radius_m(app.settings()));
