@@ -1069,7 +1069,7 @@ impl Sim {
             Use::Pager => modem(chip::pager_fsk(self.pager_baud).mode),
             Use::Same => modem(chip::SAME_FSK.mode),
             Use::FskBench => modem(Self::bench_fsk().mode),
-            Use::None | Use::Tx => false,
+            Use::None | Use::Tx | Use::Ft8 => false,
         }
     }
 

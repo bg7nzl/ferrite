@@ -566,3 +566,23 @@ fn freq_read_back_never_overflows() {
     bk.write(reg::FREQ_HI, 0x00DD); // 14,506,944 x 10 Hz
     assert_eq!(bk.freq(), 145_069_440);
 }
+
+/// Zero-IF baseband: REG_3D cleared and AFC off, then both restored to the chip's stock words.
+#[test]
+fn zero_if_register_enter_and_leave() {
+    let mut r = Regs::new();
+    r.regs[reg::IF as usize] = bk4829::IF_NORMAL;
+    r.regs[reg::AFC as usize] = bk4829::AFC_RESET;
+    {
+        let mut bk = Bk4829::new(&mut r);
+        bk.zif_enter();
+    }
+    assert_eq!(r.regs[reg::IF as usize], 0, "direct conversion");
+    assert_eq!(r.regs[reg::AFC as usize], 0x4692, "AFC bit 4 set, the reset word's other bits kept");
+    {
+        let mut bk = Bk4829::new(&mut r);
+        bk.zif_leave();
+    }
+    assert_eq!(r.regs[reg::IF as usize], bk4829::IF_NORMAL);
+    assert_eq!(r.regs[reg::AFC as usize], bk4829::AFC_RESET);
+}

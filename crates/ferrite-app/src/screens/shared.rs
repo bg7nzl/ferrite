@@ -376,7 +376,10 @@ impl App {
             return;
         }
         if self.lpm_home() {
-            return; // PWR-24.7: Low Power Mode's home draws its own band
+            // PWR-24.7: Low Power Mode's home draws its own band, over the hint bar. Forget the hint so the
+            // next ordinary frame draws it again (the screen is still Home, so a screen change won't).
+            self.drawn.hash[R_HINT] = 0;
+            return;
         }
         let h = self.screen.hints(self);
         if self.dirty(R_HINT, Mix::new().h(&0u8).any(&h.as_slice()).get()) {

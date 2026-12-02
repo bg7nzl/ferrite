@@ -74,6 +74,8 @@ enum Fake {
     Sat { up: Freq10 },
     /// ACARS (ACARS-11): the VHF chip on this frequency.
     Acars(Freq10),
+    /// FT8 receive: the dial (10 Hz). Below 24 MHz the report says the SI4732 is the receiver.
+    Ft8 { freq: Freq10 },
 }
 
 /// Carriers the scope and counter "hear": frequency and level (dBm).
@@ -470,6 +472,8 @@ impl FakeRadio {
             RadioCmd::Crossband(None) => self.set(Fake::Off),
             RadioCmd::SatRx(0) | RadioCmd::AcarsRx(0) => self.set(Fake::Off),
             RadioCmd::AcarsRx(f) => self.set(Fake::Acars(f)),
+            RadioCmd::Ft8Rx { freq: 0, .. } => self.set(Fake::Off),
+            RadioCmd::Ft8Rx { freq, .. } => self.set(Fake::Ft8 { freq }),
             RadioCmd::SatRx(_) if !matches!(self.mode, Fake::Sat { .. }) => self.set(Fake::Sat { up: 0 }),
             RadioCmd::SatUp(f) => {
                 if let Fake::Sat { up } = &mut self.mode {
@@ -544,7 +548,7 @@ impl FakeRadio {
     }
 
     fn set(&mut self, m: Fake) {
-        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. })) {
+        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. }) | (Fake::Ft8 { .. }, Fake::Ft8 { .. })) {
             self.live.mode = ModeLive::Off;
         }
         self.mode = m;
@@ -630,6 +634,7 @@ impl FakeRadio {
                 ModeLive::Sat { rssi, open: rssi > -100 }
             }
             Fake::Acars(freq) => ModeLive::Acars { freq, rssi: -110, open: false },
+            Fake::Ft8 { freq } => ModeLive::Ft8 { freq, rssi: -105, si4732: freq < 2_400_000, loading: 255 },
         };
         // Transmit: speech, the mic level wandering 30-85%.
         if self.live.tx.keyed {

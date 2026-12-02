@@ -342,6 +342,7 @@ fn keyed_remote_mode(app: &App, live: &LiveAll, l: &mut Line) {
         Mode::Xb => b"xb",
         Mode::Sat => b"sat",
         Mode::Acars => b"acars",
+        Mode::Ft8 => b"ft8",
     });
 }
 
@@ -784,6 +785,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Sat(s) => sat_lines(app, &s, d),
         Screen::Sstv(s) => sstv_lines(app, cx, &s, d),
         Screen::Acars(a) => acars_lines(app, cx, &a, d),
+        Screen::Ft8(s) => ft8_lines(app, cx, &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
             if let Some(l) = d.ln() {
@@ -1014,6 +1016,48 @@ fn acars_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::acars::Acars
         kn(l, "blocks", m.blocks as u32);
         kn(l, "data", m.is_data() as u32);
         kn(l, "line", s.line as u32);
+    }
+}
+
+/// FT8 (MENU 0 3 9): `ft8 n=0 sel=0 freq=14.074 band=20m sb=USB mode=STRM center=1500 seq=1 radio=1`, then one
+/// `row` per decoded line (`"+05 1482"`, the text, `sel` on the cursor).
+fn ft8_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::ft8::Ft8, d: &mut Desc) {
+    ft8_readback(d, s, cx.store.data(), app.ft8_dsp_cfg(cx.live, cx.store).is_some());
+}
+
+fn ft8_readback(d: &mut Desc, s: &screens::ft8::Ft8, data: &dyn crate::data::Data, radio: bool) {
+    let live = data.ft8();
+    let n = live.map_or(0, |a| a.len());
+    let (freq, name) = crate::ft8::band(s.band);
+    if let Some(l) = d.ln() {
+        l.push(b"ft8");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        let mut f = Buf::<16>::new();
+        screens::lists::mhz_text(freq, &mut f);
+        kq(l, "freq", f.as_bytes());
+        kq(l, "band", name.as_bytes());
+        kq(l, "sb", if s.lsb { b"LSB" } else { b"USB" });
+        kq(l, "mode", match s.mode {
+            ferrite_core::msg::Ft8Mode::Stream => b"STRM".as_slice(),
+            ferrite_core::msg::Ft8Mode::Wide => b"WIDE",
+            ferrite_core::msg::Ft8Mode::Zoom => b"ZOOM",
+        });
+        kn(l, "center", crate::ft8::center_hz(s.win) as u32);
+        kn(l, "seq", s.seq as u32);
+        kn(l, "radio", radio as u32);
+    }
+    for i in 0..n {
+        let Some(h) = live.and_then(|a| a.get(i)) else { continue };
+        let mut left = Buf::<16>::new();
+        let sn = h.snr.clamp(-99, 99);
+        left.push(if sn < 0 { b"-" } else { b"+" });
+        let a = sn.unsigned_abs();
+        if a < 10 {
+            left.push(b"0");
+        }
+        let _ = uwrite!(left, "{} {}", a, h.hz);
+        row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
     }
 }
 
@@ -1520,6 +1564,7 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Tones(_) => "Tones",
         Screen::Sstv(_) => "Sstv",
         Screen::Acars(_) => "Acars",
+        Screen::Ft8(_) => "Ft8",
         Screen::Text(_) => "Text",
         Screen::Save(_) => "Save",
         Screen::Confirm(_) => "Confirm",

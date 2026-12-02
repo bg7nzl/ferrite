@@ -66,6 +66,8 @@ pub mod reg {
     pub const INT_EN: u8 = 0x3F;
     pub const DEVIATION: u8 = 0x40;
     pub const RF_FILTER: u8 = 0x43;
+    /// IF. Stock never writes it (the chip comes up at [`IF_NORMAL`]). Zero-IF receive writes 0.
+    pub const IF: u8 = 0x3D;
     pub const AF_OUT: u8 = 0x47;
     pub const AF_GAIN: u8 = 0x48;
     pub const SQ_GLITCH_CLOSE: u8 = 0x4D;
@@ -92,6 +94,8 @@ pub mod reg {
     pub const TONE: u8 = 0x70;
     pub const TONE1_FREQ: u8 = 0x71;
     pub const TONE2_FREQ: u8 = 0x72;
+    /// AFC. Bit 4 set disables it ([`AFC_RESET`] has the bit clear).
+    pub const AFC: u8 = 0x73;
     pub const SQ_RSSI: u8 = 0x78;
     pub const MIC: u8 = 0x7D;
 }
@@ -142,6 +146,14 @@ const DTMF_COEFS: [u16; 16] = [
 
 /// REG_30 values stock uses: receive (VCO calibration, receive chain, AF DAC, PLL, receive DSP).
 const POWER_RX: u16 = 0xBFF1;
+
+/// REG_3D at reset. Not in [`INIT_A`] / [`INIT_B`] (stock never rewrites it). FM/AM receive uses this;
+/// zero-IF writes 0.
+pub const IF_NORMAL: u16 = 0x2AAB;
+/// REG_73 at reset: AFC on (bit 4 clear), widest range. Not in the start-up table.
+pub const AFC_RESET: u16 = 0x4682;
+/// REG_73 bit 4: AFC off.
+const AFC_OFF_BIT: u16 = 1 << 4;
 
 /// REG_37: everything on (stock's start-up and wake value), and the sleep value (enables in bits 4:0 and the DSP
 /// enable, bit 15, cleared; the LDO selections kept).
@@ -637,6 +649,19 @@ impl<B: Bus> Bk4829<B> {
         self.write(0x42, r42);
         self.write(0x2A, r2a);
         self.write(reg::AF_FILTERS, r2b);
+    }
+
+    /// Zero-IF direct conversion: REG_3D cleared, AFC off (REG_73 bit 4). Other AFC bits are kept.
+    /// The caller has already selected FM, the audio route and the frequency.
+    pub fn zif_enter(&mut self) {
+        self.write(reg::IF, 0);
+        self.modify(reg::AFC, AFC_OFF_BIT, AFC_OFF_BIT);
+    }
+
+    /// Back to stock FM/AM: REG_3D [`IF_NORMAL`], REG_73 [`AFC_RESET`].
+    pub fn zif_leave(&mut self) {
+        self.write(reg::IF, IF_NORMAL);
+        self.write(reg::AFC, AFC_RESET);
     }
 
     /// The frequency scan (frequency counter): on, it measures the strongest carrier the chip's front end hears

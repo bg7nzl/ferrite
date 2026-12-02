@@ -94,7 +94,7 @@ impl Radio {
     /// HF-19: the SI4732 in SSB (USB, LSB; CW as USB [`ferrite_core::ssb::CW_PITCH_HZ`] low): powered up with the
     /// patch and the patch streamed in when it isn't in SSB yet (HF-3's progress), then tuned to the whole kHz
     /// with the rest on the BFO; a move within the same kHz and sideband only sets the BFO.
-    async fn si_ssb(&mut self, freq: Freq10, mode: u8) -> Result<(), si4732::Error> {
+    pub(super) async fn si_ssb(&mut self, freq: Freq10, mode: u8) -> Result<(), si4732::Error> {
         let d = &mut BusyDelay;
         let (khz, usb, bfo) = ferrite_core::ssb::tune(freq, mode == MODE_USB, mode == MODE_CW);
         if self.si.mode() != Some(SiMode::Ssb) {
@@ -169,7 +169,12 @@ impl Radio {
                 if off % 256 == 0 {
                     if off % 1024 == 0 {
                         let loading = (off as u64 * 100 / p.len as u64) as u8;
-                        self.live.mode = ModeLive::Hf { freq, rssi: -127, snr: 0, si4732: true, loading };
+                        // FT8 uses the same patch. Its screen reads `ModeLive::Ft8`'s `loading`, not HF's.
+                        self.live.mode = if self.ft8.is_some() {
+                            ModeLive::Ft8 { freq, rssi: -127, si4732: true, loading }
+                        } else {
+                            ModeLive::Hf { freq, rssi: -127, snr: 0, si4732: true, loading }
+                        };
                         live.send(self.live);
                     }
                     Timer::after_millis(1).await;

@@ -1,0 +1,240 @@
+//! FT8 pure receive (MENU 0 3 9): the fixed dial, the decoder switch, and the RAM list.
+
+use super::{store, T};
+use crate::chan::ChannelStore;
+use std::vec::Vec;
+use crate::ft8::{self, Ft8Live};
+use crate::sample::Sample;
+use crate::screens::activity::Mode;
+use crate::screens::ft8::Ft8;
+use crate::screens::nav::Dest;
+use crate::screens::Screen;
+use crate::uistate;
+use ferrite_core::keys::Key;
+use ferrite_core::msg::{Device, Ft8Mode, LiveAll, RadioCmd};
+use ferrite_ui::fb::FrameBuffer;
+use ferrite_ui::gfx::GREEN;
+use ferrite_ui::text::Buf;
+use uft8::encode_message;
+
+fn scr(t: &T) -> Ft8 {
+    match t.app.screen() {
+        Screen::Ft8(s) => s,
+        other => panic!("not FT8: {other:?}"),
+    }
+}
+
+fn cfg(t: &T) -> ferrite_core::msg::Ft8DspCfg {
+    t.app.ft8_dsp_cfg(&t.live, &store()).expect("FT8 decoder claimed")
+}
+
+/// MENU 0 3 9 opens on 14.074 MHz USB, streaming, and claims the decoder.
+#[test]
+fn menu_opens_on_20m_usb_stream() {
+    let mut t = T::new();
+    let slot = t.freq();
+    for k in [Key::Menu, Key::Digit(0), Key::Digit(3), Key::Digit(9)] {
+        t.tap(k);
+    }
+    assert!(matches!(t.app.screen(), Screen::Ft8(_)));
+    assert_eq!(t.app.radio.mode, Mode::Ft8);
+    let s = scr(&t);
+    assert_eq!((s.band, s.lsb, s.mode, s.win), (ft8::BAND_DEFAULT, false, Ft8Mode::Stream, ft8::WINDOW_DEFAULT));
+    assert_eq!(ft8::band(s.band).0, 1_407_400);
+    let c = cfg(&t);
+    assert_eq!((c.mode, c.center_hz, c.invert), (Ft8Mode::Stream, 1_500, false));
+    assert!(t.cmds().contains(&RadioCmd::Ft8Rx { freq: 1_407_400, lsb: false }));
+    assert_eq!(t.freq(), slot, "slot A stays where it was");
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
+}
+
+/// ◀▶ walks the ten dial frequencies and wraps. Slot A is not retuned.
+#[test]
+fn arrows_walk_the_dial_and_wrap() {
+    let mut t = T::new();
+    t.open(Dest::Ft8);
+    let slot = t.freq();
+    let mut got = Vec::new();
+    got.push(ft8::band(scr(&t).band).0);
+    for _ in 0..10 {
+        t.tap(Key::Right);
+        let f = ft8::band(scr(&t).band).0;
+        got.push(f);
+        assert!(!scr(&t).lsb, "a new band starts on USB");
+        assert!(t.cmds().contains(&RadioCmd::Ft8Rx { freq: f, lsb: false }), "{f}");
+    }
+    let mut expect = ft8::BANDS.iter().map(|b| b.0).collect::<Vec<_>>();
+    expect.rotate_left(ft8::BAND_DEFAULT as usize);
+    expect.push(ft8::BANDS[ft8::BAND_DEFAULT as usize].0);
+    assert_eq!(got, expect);
+    t.tap(Key::Left);
+    assert_eq!(ft8::band(scr(&t).band).0, 1_013_600, "◀ from 20 m is 30 m");
+    t.tap(Key::Left);
+    t.tap(Key::Left);
+    assert_eq!(ft8::band(scr(&t).band).0, 43_217_400, "◀ from 40 m wraps to 70 cm");
+    let cmds = t.cmds();
+    assert_eq!(t.freq(), slot);
+    assert!(!cmds.iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
+    assert!(cmds.contains(&RadioCmd::Ft8Rx { freq: 43_217_400, lsb: false }));
+}
+
+/// # cycles the decoder. * moves the waterfall window, and a long press flips the sideband.
+#[test]
+fn hash_and_star() {
+    let mut t = T::new();
+    t.open(Dest::Ft8);
+    assert_eq!(scr(&t).mode, Ft8Mode::Stream);
+    t.tap(Key::Star);
+    assert_eq!(scr(&t).win, ft8::WINDOW_DEFAULT, "stream already covers the band");
+    assert_eq!(t.app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Full band"));
+    t.tap(Key::Hash);
+    assert_eq!(scr(&t).mode, Ft8Mode::Wide);
+    t.tap(Key::Hash);
+    assert_eq!(scr(&t).mode, Ft8Mode::Zoom);
+    t.tap(Key::Hash);
+    assert_eq!(scr(&t).mode, Ft8Mode::Stream);
+    t.tap(Key::Hash); // Wide, so * has a window
+    assert_eq!(cfg(&t).center_hz, 1_500);
+    let seq = cfg(&t).seq;
+    t.tap(Key::Star);
+    assert_eq!(cfg(&t).center_hz, 2_100);
+    assert_ne!(cfg(&t).seq, seq, "moving the window resets the slot");
+    t.tap(Key::Star);
+    assert_eq!(cfg(&t).center_hz, 800);
+    t.tap(Key::Star);
+    assert_eq!(cfg(&t).center_hz, 1_500);
+    // 20 m is below 24 MHz: LSB does not invert.
+    t.hold(Key::Star);
+    assert!(scr(&t).lsb);
+    assert!(!cfg(&t).invert);
+    assert!(t.cmds().contains(&RadioCmd::Ft8Rx { freq: 1_407_400, lsb: true }));
+    t.hold(Key::Star);
+    assert!(!scr(&t).lsb);
+    // 12 m is Zero-IF: LSB inverts tones.
+    for _ in 0..3 {
+        t.tap(Key::Right);
+    }
+    assert_eq!(ft8::band(scr(&t).band).0, 2_491_500);
+    assert!(!scr(&t).lsb, "the band step put USB back");
+    t.hold(Key::Star);
+    assert!(scr(&t).lsb);
+    assert!(cfg(&t).invert);
+    assert!(t.cmds().contains(&RadioCmd::Ft8Rx { freq: 2_491_500, lsb: true }));
+}
+
+/// A real payload is unpacked into the list. 0 clears it. BACK releases the radio and the decoder.
+#[test]
+fn heard_lines_clear_and_back() {
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    while app.pop_cmd().is_some() {}
+    let s = Sample::new();
+    let mut t = 1000u32;
+    let live = LiveAll::default();
+    let tap = |app: &mut crate::App, t: &mut u32, k: Key| {
+        app.key_down(k, *t, &s);
+        *t += 100;
+        app.tick(*t, &live, &s);
+        app.key_up(k, *t, &s);
+        *t += 50;
+        app.tick(*t, &live, &s);
+    };
+    app.open(Dest::Ft8);
+    t += 50;
+    app.tick(t, &live, &s);
+    let mut hash = uft8::CallHashTable::<32>::new();
+    let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
+    app.ft8_heard(&s, &payload, 14_820, 5);
+    let row = s.data().ft8().and_then(|l| l.get(0)).expect("a line");
+    assert_eq!((row.snr, row.hz, row.text()), (5, 1482, b"CQ DX BG7NZL OL63".as_slice()));
+    assert!(row.is_cq());
+    app.ft8_heard(&s, &payload, 14_820, -3);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "the same payload in this slot is one line");
+    assert_eq!(s.data().ft8().and_then(|l| l.get(0)).map(|r| r.snr), Some(5), "a weaker copy does not replace it");
+    let mut fb = FrameBuffer::new();
+    app.render(&mut fb, &live, &Device::default(), &s);
+    let green = (0..320).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| fb.at(x, y) == GREEN).count();
+    assert!(green > 20, "CQ is drawn in green");
+    let mut line = crate::term::cmd::Line::new();
+    let mut i = 0;
+    let mut saw = false;
+    while uistate::line(&app, &s, &Device::default(), &live, i, &mut line) {
+        let text = std::string::String::from_utf8_lossy(line.as_bytes());
+        if text.contains("CQ DX BG7NZL OL63") {
+            saw = true;
+        }
+        i += 1;
+    }
+    assert!(saw, "the readback lists the decode");
+    tap(&mut app, &mut t, Key::Digit(0));
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(0));
+    tap(&mut app, &mut t, Key::Exit);
+    assert_eq!(app.screen(), Screen::Home);
+    assert_eq!(app.radio.mode, Mode::Off);
+    assert!(app.ft8_dsp_cfg(&live, &s).is_none(), "BACK releases the decoder");
+    let mut cmds = Vec::new();
+    while let Some(c) = app.pop_cmd() {
+        cmds.push(c);
+    }
+    assert!(cmds.contains(&RadioCmd::Ft8Rx { freq: 0, lsb: false }), "{cmds:?}");
+    // The list type is the one the radio keeps, not a second buffer.
+    let _ = Ft8Live::new();
+}
+
+/// PTT does not transmit. A keyed radio, or the crossband repeater, refuses to open.
+#[test]
+fn ptt_is_ignored_and_open_can_refuse() {
+    let mut t = T::new();
+    t.app.scan_mask = 1;
+    t.open(Dest::Ft8);
+    assert!(t.cmds().iter().any(|c| matches!(c, RadioCmd::Scan { slot: 0, on: false })), "a scan stops on the way in");
+    let slot = t.freq();
+    t.app.key_down(Key::PTT, t.t, &store());
+    t.app.key_up(Key::PTT, t.t + 200, &store());
+    assert!(matches!(t.app.screen(), Screen::Ft8(_)));
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. } | RadioCmd::TxPlan { .. })));
+    assert_eq!(t.freq(), slot);
+    t.tap(Key::Exit);
+    t.app.radio.keyed = Some(0);
+    t.open(Dest::Ft8);
+    assert_eq!(t.app.screen(), Screen::Home);
+    t.app.radio.keyed = None;
+    t.app.radio.mode = Mode::Xb;
+    t.open(Dest::Ft8);
+    assert_eq!(t.app.screen(), Screen::Home);
+}
+
+/// Crossing a UTC 15 s boundary bumps the decoder sequence.
+#[test]
+fn utc_slot_bumps_seq() {
+    let mut t = T::new();
+    t.open(Dest::Ft8);
+    let seq = scr(&t).seq;
+    t.wait(20_000);
+    assert_ne!(scr(&t).seq, seq);
+}
+
+/// Automatic transmissions pause while FT8 is open, and band/sideband keys in Low Power Mode do not start FT8 behind `reconcile_mode`.
+#[test]
+fn auto_tx_paused_and_lpm_does_not_leak_rx_cmd() {
+    let mut t = T::new();
+    assert!(!t.app.auto_tx_paused());
+    t.open(Dest::Ft8);
+    assert_eq!(t.app.auto_tx_pause(), Some("FT8"));
+    t.app.set.lpm = 1; // Always Low Power Mode
+    t.wait(100);
+    assert_eq!(t.app.radio.mode, Mode::Off);
+    let _ = t.cmds();
+    t.tap(Key::Right);
+    t.hold(Key::Star);
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Ft8Rx { freq, .. } if *freq != 0)), "LPM must not emit Ft8Rx");
+}
+
+/// The list really is not inside the App, and `Ft8Live` stays under 1 KB of RAM.
+#[test]
+fn the_list_is_not_in_the_app() {
+    let n = core::mem::size_of::<crate::App>();
+    assert!(n <= 2440, "App is {n} bytes");
+    assert!(core::mem::size_of::<Ft8>() <= 16, "the screen state is {} bytes", core::mem::size_of::<Ft8>());
+    assert!(core::mem::size_of::<Ft8Live>() <= 1024, "Ft8Live is {} bytes", core::mem::size_of::<Ft8Live>());
+    let _ = Buf::<4>::new();
+}

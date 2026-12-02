@@ -69,6 +69,8 @@ pub mod softsq;
 pub mod sstv;
 /// The SSTV codec, for the App and the firmware.
 pub use usstv;
+/// FT8 codec and the two receivers that share the decoder slot.
+pub use uft8;
 pub mod aprssq;
 pub mod sqcal;
 pub mod sweephold;

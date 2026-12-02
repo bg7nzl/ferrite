@@ -18,6 +18,7 @@ upocsag.workspace = true
 udsc.workspace = true
 udsp.workspace = true
 usstv.workspace = true
+uft8 = { workspace = true }
 
 [dev-dependencies]
 ferrite-fuzzkit.workspace = true

@@ -260,6 +260,8 @@ pub struct Sample {
     pub call: Cell<Option<Buf<10>>>,
     /// ACARS (chapter 27b): the sample traffic, heard just before power-on (ACARS-8).
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on (empty until something is heard).
+    pub ft8: crate::ft8::Ft8Live,
 }
 
 /// A channel's position as set since: its number and the position (None: cleared).
@@ -351,6 +353,7 @@ impl Sample {
             pos_set: core::array::from_fn(|_| Cell::new(None)),
             no_positions: Cell::new(false),
             acars: crate::acars::AcarsLive::new(),
+            ft8: crate::ft8::Ft8Live::new(),
         }
     }
 
@@ -565,6 +568,10 @@ impl Data for Sample {
 
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
         Some(&self.acars)
+    }
+
+    fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
+        Some(&self.ft8)
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {

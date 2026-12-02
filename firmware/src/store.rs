@@ -221,14 +221,25 @@ pub struct Shared(pub &'static Store);
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
-/// Set once the UI task has made the store; the Storage task waits for it.
+/// Allocated in `main` before the stack is painted or tasks run, before the chip is probed.
+static STORE_MEM: OnceLock<Shared> = OnceLock::new();
+/// Set once the UI task has probed the chip and made the store ready; the Storage task waits for it.
 pub static STORE: OnceLock<Shared> = OnceLock::new();
 /// Writes are queued: the Storage task has work.
 pub static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Starts the flash and makes the store (not mounted yet: the caller awaits `mount_async`); the chip's JEDEC ID
-/// and size, or None when it didn't answer (the self-test's SPI flash check).
-#[inline(never)] // SBAR-23: the store is built on this frame's stack before it moves to its static
+/// Builds the store in RAM early in `main` (interrupts masked, empty main stack) so its ~14 KB
+/// construction frame never sits on top of the UI task's frame (ferrite#73). Touches no hardware.
+#[inline(never)]
+pub fn alloc() {
+    let empty = Chip { spi: None, size: 0, active: false, sus: None };
+    let store: &'static Store = cortex_m::singleton!(: Store = FlashStore::new(empty, RadioData::new())).unwrap();
+    let _ = STORE_MEM.init(Shared(store));
+}
+
+/// Starts the flash and attaches it to the pre-allocated store (not mounted yet: the caller awaits `mount_async`);
+/// the chip's JEDEC ID and size, or None when it didn't answer (the self-test's SPI flash check).
+#[inline(never)]
 pub fn make() -> (Option<(u32, u32)>, &'static Store) {
     // SAFE-1.5: a restart (a fault, a hang, the updater) doesn't reset the chip: a program or erase started before it
     // may still be running, and a busy chip ignores the ID read. Woken, then waited for (busy-polled, as stock waits)
@@ -256,7 +267,8 @@ pub fn make() -> (Option<(u32, u32)>, &'static Store) {
     };
     let size = id.map_or(0, |i| i.1);
     let sus = id.and_then(|i| sus_of((i.0 >> 16) as u8)); // SAFE-1.3
-    let store: &'static Store = cortex_m::singleton!(: Store = FlashStore::new(Chip { spi, size, active: false, sus }, RadioData::new())).unwrap();
+    let store = STORE_MEM.try_get().expect("store::alloc").0;
+    *store.nor() = Chip { spi, size, active: false, sus };
     store.set_deferred(true);
     let _ = STORE.init(Shared(store));
     (id, store)

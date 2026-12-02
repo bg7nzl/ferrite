@@ -474,7 +474,8 @@ fn tx_49_4_nobody_left_out() {
         // the key-up ends, the bench stops, the other decoders let go: then any decoder gets each chip
         o.release_tx();
         for n in 0..2u8 {
-            for u in [Use::FskBench, Use::Dtmf, Use::Pager, Use::Same] {
+            // FT8 holds a chip only while its screen is open, then lets go, like the bench's test.
+            for u in [Use::FskBench, Use::Dtmf, Use::Pager, Use::Same, Use::Ft8] {
                 o.release(n, u, true);
             }
             for d in [Use::Dtmf, Use::Pager, Use::Same] {

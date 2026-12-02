@@ -276,8 +276,14 @@ impl GpsData {
     /// UTC seconds since 1970 now from GPS time (None until the module has sent a time and date): the report's
     /// time plus how long ago it came (the last fix's while the module sleeps).
     pub fn utc_now(&self) -> Option<u32> {
+        self.utc_now_ms().map(|(sec, _)| sec)
+    }
+
+    /// [`GpsData::utc_now`] plus the milliseconds within that second.
+    pub fn utc_now_ms(&self) -> Option<(u32, u16)> {
         let f = Some(self.fix.get()).filter(|f| f.unix != 0).or(self.good.get().filter(|g| g.unix != 0))?;
-        Some(f.unix.wrapping_add(self.now.get().wrapping_sub(f.at_ms) / 1000))
+        let elapsed = self.now.get().wrapping_sub(f.at_ms);
+        Some((f.unix.wrapping_add(elapsed / 1000), (elapsed % 1000) as u16))
     }
 
     /// The position users take (GPS-3): a recent fix, else the fixed position, else none.

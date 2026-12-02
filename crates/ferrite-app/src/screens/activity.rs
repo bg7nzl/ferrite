@@ -26,6 +26,8 @@ pub enum Mode {
     Sat,
     /// ACARS (ACARS-11): the VHF chip on the chosen frequency, for the decoder.
     Acars,
+    /// FT8 pure receive: one dial frequency, the other receivers paused.
+    Ft8,
 }
 
 /// One remembered hit: what (a frequency, or a tone word), when it was last heard and when that stop began
@@ -298,6 +300,9 @@ impl App {
                 // ACARS-11: receive only; not in Low Power Mode (PWR-24.4: the capture runs throughout)
                 Screen::Acars(_) if self.low_power() => continue,
                 Screen::Acars(_) => Mode::Acars,
+                // The capture runs the whole time the screen is up, as ACARS does (PWR-24.4).
+                Screen::Ft8(_) if self.low_power() => continue,
+                Screen::Ft8(_) => Mode::Ft8,
                 Screen::Crossband(_) if self.radio.xb_on => Mode::Xb,
                 _ => continue,
             });
@@ -320,6 +325,7 @@ impl App {
             Mode::Counter => Some("counter"),
             Mode::Tone => Some("tone search"),
             Mode::Sat => Some("satellites"),
+            Mode::Ft8 => Some("FT8"),
             _ => None,
         };
         name(self.radio.mode).or_else(|| self.screen_mode().and_then(name)).or_else(|| self.sat_open().then_some("satellites"))
@@ -455,6 +461,7 @@ impl App {
                     self.out.push(RadioCmd::AcarsRx(f));
                 }
             }
+            Mode::Ft8 => super::ft8::send_rx(self),
             Mode::Xb => {
                 super::xb::send_start(self);
                 self.radio.xb_log = Some(super::xb::XbLog { on: true, by: self.radio.xb_by, why: 0 }); // XB-20.6
@@ -494,6 +501,7 @@ impl App {
                 self.radio.acars_own_f = 0; // ACARS-3.2: read again next time
                 self.out.push(RadioCmd::AcarsRx(0));
             }
+            Mode::Ft8 => self.out.push(RadioCmd::Ft8Rx { freq: 0, lsb: false }),
             Mode::Xb => {
                 self.out.push(RadioCmd::Crossband(None));
                 if self.radio.xb_by & super::xb::LISTEN != 0 {
