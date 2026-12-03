@@ -1,5 +1,6 @@
-//! FT8 monitor (MENU 0 3 9). Pure receive: a fixed dial, three decoders, and the lines heard this
-//! power-on. PTT does nothing here. Leaving sends the radio back to normal receive.
+//! FT8 monitor and minimal TX PoC (MENU 0 3 9): a fixed dial, three decoders, and `PTT1` pure-carrier
+//! Vernier transmit (`CQ BG7NZL OL63`, Low power, within the first 5 s of a 15 s UTC slot). Leaving sends
+//! the radio back to normal receive.
 
 use super::lists::{mhz_text, Cursor};
 use super::shared::*;
@@ -8,8 +9,11 @@ use crate::chan::ChannelStore;
 use crate::ft8::{self, Heard, Item};
 use crate::keys::{KeyEvent, Press};
 use crate::{App, Screen};
-use ferrite_core::keys::Key;
+use ferrite_core::freq::mhz;
+use ferrite_core::ft8tx::{pack_tones, FT8_AUDIO_HZ, FT8_MAX_START_MS, FT8_POC_TEXT, FT8_TONES};
+use ferrite_core::keys::{Key, PTT_A};
 use ferrite_core::msg::{Ft8Mode, RadioCmd};
+use ferrite_core::txplan;
 use ferrite_ui::assets::*;
 use ferrite_ui::gfx::*;
 use ferrite_ui::panel::Panel;
@@ -34,12 +38,24 @@ pub struct Ft8 {
     pub slot: u32,
     /// `slot` has been recorded, so the next change is a boundary.
     pub primed: bool,
+    /// An FT8 frame was launched in `slot` and has not yet finished or been cancelled.
+    pub tx: bool,
     pub cur: Cursor,
 }
 
 impl Ft8 {
     pub const fn new() -> Self {
-        Self { band: ft8::BAND_DEFAULT, mode: Ft8Mode::Stream, lsb: false, win: ft8::WINDOW_DEFAULT, seq: 1, slot: 0, primed: false, cur: Cursor { sel: 0, top: 0 } }
+        Self {
+            band: ft8::BAND_DEFAULT,
+            mode: Ft8Mode::Stream,
+            lsb: false,
+            win: ft8::WINDOW_DEFAULT,
+            seq: 1,
+            slot: 0,
+            primed: false,
+            tx: false,
+            cur: Cursor { sel: 0, top: 0 },
+        }
     }
 }
 
@@ -77,15 +93,79 @@ fn put(app: &mut App, s: Ft8) {
     app.screen = Screen::Ft8(s);
 }
 
+/// `PTT1` (`PTT_A`) launches the fixed FT8 PoC frame when inside the 0..5 s slot window on a `>= 18 MHz` band.
+/// `PTT2` and the external PTT are ignored.
+pub(crate) fn on_ptt(s: Ft8, app: &mut App, ptt: u8, down: bool, data: &dyn crate::data::Data) {
+    if !down || ptt != PTT_A || app.qmenu.is_some() || app.remote_tx_refused() {
+        return;
+    }
+    if s.tx {
+        return;
+    }
+    if !app.radio.tx_built {
+        app.show_toast(b"FT8", b"Receive-only build", false);
+        return;
+    }
+    if app.sat_now().is_none() {
+        app.show_toast(b"FT8", b"Waiting for clock", false);
+        return;
+    }
+    let (freq, _) = ft8::band(s.band);
+    if freq < mhz(18) {
+        app.show_toast(b"FT8", b"Receive only here", false);
+        return;
+    }
+    if app.radio.keyed.is_some() || app.radio.data_keyed {
+        app.show_toast(b"FT8", b"In progress", false);
+        return;
+    }
+    if app.radio.batt_cut {
+        app.show_toast(b"FT8", b"Low battery", false);
+        return;
+    }
+    let tx_f = freq + u32::from(FT8_AUDIO_HZ) / 10;
+    if let Err(r) = txplan::check(tx_f, app.set.tx_region(), app.set.extend_tx) {
+        app.show_toast(b"FT8", super::transmit::short(r).as_bytes(), false);
+        return;
+    }
+    let (sec, ms) = ft8::utc_clock(app, data);
+    let elapsed_ms = (sec % 15) * 1000 + u32::from(ms);
+    if elapsed_ms >= u32::from(FT8_MAX_START_MS) {
+        app.show_toast(b"FT8", b"Past 5s window", false);
+        return;
+    }
+    let Ok(payload) = uft8::encode_message(FT8_POC_TEXT, &mut uft8::NoHash) else {
+        return;
+    };
+    let mut tones = [0u8; FT8_TONES];
+    uft8::encode_tones(&payload, &mut tones);
+    let chunks = pack_tones(&tones);
+    for (i, c) in chunks.iter().enumerate() {
+        app.out.push(RadioCmd::Ft8Tones { chunk: i as u8, packed: *c });
+    }
+    let region = txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
+    app.out.push(RadioCmd::TxPlan { tx: tx_f, region, extend: app.set.extend_tx, confirmed: false });
+    app.out.push(RadioCmd::Ft8Tx { elapsed_ms: elapsed_ms as u16, audio_hz: FT8_AUDIO_HZ });
+    app.radio.lease_at = app.now;
+    put(app, Ft8 { tx: true, seq: s.seq.wrapping_add(1), ..s });
+    if let Some(live) = data.ft8() {
+        live.new_slot();
+    }
+    ft8::record_tx(app, data, FT8_AUDIO_HZ, FT8_POC_TEXT.as_bytes());
+}
+
 fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
     use Press::*;
     match (e.key, e.press) {
         (Key::Up | Key::Down, Short | Repeat) => on_knob(s, app, if e.key == Key::Up { -1 } else { 1 }, data),
         (Key::Left | Key::Right, Short | Repeat) => {
+            if s.tx {
+                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 });
+            }
             let d = if e.key == Key::Left { -1 } else { 1 };
             let band = (s.band as i32 + d).rem_euclid(ft8::BANDS.len() as i32) as u8;
             // Every band starts on USB. The decoder slot resets with the dial.
-            put(app, Ft8 { band, lsb: false, ..s });
+            put(app, Ft8 { band, lsb: false, tx: false, ..s });
             ft8::bump_seq(app, data);
             ft8::retitle(app, data);
             send_rx(app);
@@ -121,7 +201,15 @@ fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
             put(app, Ft8 { cur: Cursor::default(), ..s });
             ft8::bump_seq(app, data);
         }
-        (Key::Exit, Short) => app.back(),
+        (Key::Exit, Short) => {
+            if s.tx {
+                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 });
+                put(app, Ft8 { tx: false, ..s });
+                ft8::bump_seq(app, data);
+            } else {
+                app.back();
+            }
+        }
         _ => {}
     }
 }
@@ -141,17 +229,18 @@ fn draw(s: Ft8, app: &mut App, lcd: &mut dyn Panel, cx_live: &ferrite_core::msg:
     let (sec, _) = ft8::utc_clock(app, data);
     // No status-bar clock: the bar stays empty. The decoder may still be turning on the boot clock.
     let slot_s = if clock { (sec % 15) as u8 } else { 0 };
+    let tx_on = s.tx || ft8::tx_live(cx_live);
     let live = data.ft8();
     let n = live.map_or(0, |l| l.len());
     let ver = live.map_or(0, |l| l.version());
     let mode = s.mode as u8;
     let patch = ft8::patch_pct(cx_live);
     let rssi = ft8::rssi(cx_live);
-    if app.dirty(R_TOP, Mix::new().h(&s.band).h(&mode).h(&s.lsb).h(&s.win).h(&patch).h(&rssi).get()) {
-        draw_head(lcd, s, freq, name, cx_live);
+    if app.dirty(R_TOP, Mix::new().h(&s.band).h(&mode).h(&s.lsb).h(&s.win).h(&patch).h(&rssi).h(&tx_on).get()) {
+        draw_head(lcd, s, freq, name, cx_live, tx_on);
     }
-    if app.dirty(R_NOTE, Mix::new().h(&slot_s).get()) {
-        paint_bar(lcd, slot_s);
+    if app.dirty(R_NOTE, Mix::new().h(&slot_s).h(&tx_on).get()) {
+        paint_bar(lcd, slot_s, tx_on);
     }
     if app.dirty(R_ROW, Mix::new().h(&s.cur.sel).h(&s.cur.top).h(&n).h(&ver).h(&clock).get()) {
         draw_rows(lcd, s, live, n, clock);
@@ -162,19 +251,18 @@ fn bar_w(slot_s: u8) -> i32 {
     i32::from(slot_s) * 240 / 15
 }
 
-/// The 15 s bar, green then the rest of the track. The two rectangles do not overlap, so a full redraw
-/// matches an update and no pixel is cleared and painted again.
-fn paint_bar(lcd: &mut dyn Panel, slot_s: u8) {
+/// The 15 s bar, green (or red while transmitting) then the rest of the track.
+fn paint_bar(lcd: &mut dyn Panel, slot_s: u8, tx: bool) {
     let w = bar_w(slot_s);
     if w > 0 {
-        lcd.fill(0, 44, w, 4, GREEN);
+        lcd.fill(0, 44, w, 4, if tx { RED } else { GREEN });
     }
     if w < 240 {
         lcd.fill(w, 44, 240 - w, 4, LINE);
     }
 }
 
-fn draw_head(lcd: &mut dyn Panel, s: Ft8, freq: u32, name: &str, live: &ferrite_core::msg::LiveAll) {
+fn draw_head(lcd: &mut dyn Panel, s: Ft8, freq: u32, name: &str, live: &ferrite_core::msg::LiveAll, tx: bool) {
     lcd.fill(0, 20, 240, 24, BG);
     let mut left = Buf::<28>::new();
     if let Some(pct) = ft8::patch_pct(live) {
@@ -185,13 +273,15 @@ fn draw_head(lcd: &mut dyn Panel, s: Ft8, freq: u32, name: &str, live: &ferrite_
         left.push(f.as_bytes());
         left.push(if s.lsb { b" LSB " } else { b" USB " });
         left.push(name.as_bytes());
-        if let Some(rssi) = ft8::rssi(live) {
+        if tx {
+            left.push(b" TX");
+        } else if let Some(rssi) = ft8::rssi(live) {
             let _ = uwrite!(left, " {}", rssi as i32);
         }
     }
     let badge = badge(s);
     let bw = text4_width(badge.as_bytes(), &UI_12);
-    lcd.text4(8, 36, ferrite_ui::widgets::fit(left.as_bytes(), &UI_12, 220 - bw), &UI_12, TEXT, BG);
+    lcd.text4(8, 36, ferrite_ui::widgets::fit(left.as_bytes(), &UI_12, 220 - bw), &UI_12, if tx { RED } else { TEXT }, BG);
     lcd.text4(232 - bw, 36, badge.as_bytes(), &UI_12, BLUE, BG);
 }
 
@@ -227,6 +317,7 @@ fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16, c
         match live.and_then(|l| l.at(i)) {
             Some(Item::Title(text, len)) => paint_title(lcd, y, &text[..len as usize], i == s.cur.sel),
             Some(Item::Heard(h)) => paint_row(lcd, y, &h, i == s.cur.sel),
+            Some(Item::Tx { hz, text, len }) => paint_tx(lcd, y, hz, &text[..len as usize], i == s.cur.sel),
             None => lcd.fill(0, y, 240, ROW_H, BG),
         }
     }
@@ -238,6 +329,17 @@ fn paint_title(lcd: &mut dyn Panel, y: i32, text: &[u8], sel: bool) {
     lcd.fill(0, y, 240, ROW_H - 1, bg);
     lcd.fill(0, y + ROW_H - 1, 240, 1, LINE);
     lcd.text4(8, y + 13, ferrite_ui::widgets::fit(text, &UI_12, 224), &UI_12, fg, bg);
+}
+
+fn paint_tx(lcd: &mut dyn Panel, y: i32, hz: u16, text: &[u8], sel: bool) {
+    let bg = if sel { BLUE } else { BG };
+    let fg = if sel { BLUE_FG } else { RED };
+    lcd.fill(0, y, 240, ROW_H - 1, bg);
+    lcd.fill(0, y + ROW_H - 1, 240, 1, LINE);
+    let mut line = Buf::<48>::new();
+    let _ = uwrite!(line, "TX {} ", hz);
+    line.push(text);
+    lcd.text4(8, y + 13, ferrite_ui::widgets::fit(line.as_bytes(), &UI_12, 224), &UI_12, fg, bg);
 }
 
 fn paint_row(lcd: &mut dyn Panel, y: i32, h: &Heard, sel: bool) {
@@ -290,7 +392,6 @@ impl View for Ft8 {
         on_knob(self, app, d, st.data());
     }
 
-    /// Pure RX: PTT never transmits from this screen.
     fn ptt(self, _app: &mut App, _down: bool) {}
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {

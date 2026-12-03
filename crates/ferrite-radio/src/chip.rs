@@ -520,10 +520,16 @@ pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
 /// REG_50 as V0.29 writes it at a key-up (TX-46.1).
 #[cfg(feature = "tx")]
 pub const REG50_TX: u16 = 0x3B18;
+/// REG_50 with bit 15 set (TX mic muted), for pure-carrier Vernier FSK transmit.
+#[cfg(feature = "tx")]
+pub const REG50_TX_MUTE: u16 = 0xBB18;
 
 /// REG_30 read back after a key-up with the microphone (TX-7): stock's transmit value.
 #[cfg(feature = "tx")]
 pub const REG30_TX_MIC: u16 = 0xC1FE;
+/// REG_30 read back after a pure-carrier / tone key-up (`Source::Tones`, mic ADC off).
+#[cfg(feature = "tx")]
+pub const REG30_TX_TONE: u16 = 0xC3FA;
 
 /// What the keyed chip must hold before the PA is driven (TX-7): the TX frequency word Ferrite wrote (10 Hz units,
 /// REG_38/39, trimmed: CAL-13) and REG_3B (the crystal register Ferrite never writes: the value read after the chip's start-up).
@@ -564,6 +570,46 @@ pub fn key_mic<B: Bus>(bk: &mut Bk4829<B>, high: bool, want: &TxExpect) -> Resul
         return Err(ReadBack::Freq);
     }
     if bk.read(0x3B) != want.reg3b {
+        return Err(ReadBack::Xtal);
+    }
+    let bias = if high { 0x7F } else { 0x57 };
+    bk.write(0x36, bias);
+    if bk.read(0x36) != bias {
+        return Err(ReadBack::Bias);
+    }
+    Ok(())
+}
+
+/// Set up `bk` for a pure-carrier Vernier FSK transmission (CW-style: AF muted, tone generators and FSK modem off,
+/// sub-tones off, mic gain zeroed and `REG_50` muted, `REG_38/39/3B` loaded from `tune`).
+#[cfg(feature = "tx")]
+pub fn tx_vernier_setup<B: Bus>(bk: &mut Bk4829<B>, tune: bk4829::VernierTune) {
+    bk.wake();
+    bk.tx_start();
+    bk.zif_leave();
+    bk.fsk_off();
+    bk.write(bk4829::reg::TONE1_FREQ, 0);
+    bk.af_out(AfOut::Mute);
+    bk.set_vernier(tune);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.subtone_off();
+    bk.mic_gain(0);
+    bk.write(0x50, REG50_TX_MUTE);
+}
+
+/// Key `bk` as an unmodulated carrier (`Source::Tones`, narrow) and verify `TX-7` read-back against `tune`
+/// (`REG_30 == REG30_TX_TONE`, `REG_38/39 == tune.freq_word`, `REG_3B == tune.reg3b`, and `REG_36` bias).
+#[cfg(feature = "tx")]
+pub fn key_carrier<B: Bus>(bk: &mut Bk4829<B>, high: bool, tune: bk4829::VernierTune) -> Result<(), ReadBack> {
+    bk.tx_on(bk4829::tx::Source::Tones, false);
+    if bk.read(0x30) != REG30_TX_TONE {
+        return Err(ReadBack::Power);
+    }
+    let word = bk.read(0x38) as u32 | (bk.read(0x39) as u32) << 16;
+    if word != tune.freq_word {
+        return Err(ReadBack::Freq);
+    }
+    if bk.read(0x3B) != tune.reg3b {
         return Err(ReadBack::Xtal);
     }
     let bias = if high { 0x7F } else { 0x57 };

@@ -288,8 +288,13 @@ impl Radio {
             }
             RadioCmd::SatRx(f) => self.sat_rx(f).await,
             RadioCmd::AcarsRx(f) => self.acars_rx(f).await,
-            // Pure receive. `freq == 0` leaves; nothing here transmits.
             RadioCmd::Ft8Rx { freq, lsb } => self.ft8_rx(freq, lsb).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::Ft8Tones { chunk, packed } => self.ft8_tones(chunk, packed),
+            #[cfg(feature = "tx")]
+            RadioCmd::Ft8Tx { elapsed_ms, audio_hz } => self.ft8_tx_cmd(elapsed_ms, audio_hz).await,
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::Ft8Tones { .. } | RadioCmd::Ft8Tx { .. } => {}
             RadioCmd::SatUp(f) => self.sat_up(f).await,
             RadioCmd::SatTone { tone, hd, power } => self.sat_tone(tone, hd, power),
             #[cfg(feature = "tx")]

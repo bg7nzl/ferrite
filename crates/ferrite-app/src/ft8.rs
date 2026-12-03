@@ -1,6 +1,6 @@
-//! FT8 pure receive (MENU 0 3 9). The dial is a fixed table of standard FT8 frequencies, kept in RAM
-//! with the screen. Decoded text lives in [`Ft8Live`] beside the ACARS list (the store's `extra`), never
-//! in the App and never in flash.
+//! FT8 monitor and minimal TX PoC (MENU 0 3 9). The dial is a fixed table of standard FT8 frequencies,
+//! kept in RAM with the screen. Decoded and transmitted lines live in [`Ft8Live`] beside the ACARS list
+//! (the store's `extra`), never in the App and never in flash.
 
 use core::cell::RefCell;
 use ferrite_core::freq::Freq10;
@@ -15,7 +15,7 @@ use crate::App;
 
 /// Rows kept, oldest first (the screen shows 13 at once). The newest title is rewritten until a line lands under it.
 pub const KEEP: usize = 16;
-/// Characters kept per decoded FT8 line (`<11-char> <11-char> R-15` is 28).
+/// Characters kept per FT8 line (`<11-char> <11-char> R-15` is 28).
 pub const TEXT_CAP: usize = 28;
 /// Callsigns remembered in the 22-bit hash ring (`CallHashTable<16>` is 242 B).
 const HASH_CAP: usize = 16;
@@ -42,6 +42,10 @@ pub const BAND_DEFAULT: u8 = 2;
 /// BK4829 Zero-IF starts here (10 Hz units). Below it the SI4732 sideband is already upright.
 const ZIF_HZ: Freq10 = 2_400_000;
 
+const KIND_HEARD: u8 = 0;
+const KIND_TITLE: u8 = 1;
+const KIND_TX: u8 = 2;
+
 /// Band `i` of [`BANDS`], wrapping.
 pub fn band(i: u8) -> (Freq10, &'static str) {
     BANDS[i as usize % BANDS.len()]
@@ -57,11 +61,12 @@ pub fn invert(lsb: bool, freq: Freq10) -> bool {
     lsb && freq >= ZIF_HZ
 }
 
-/// One list row: a title (`hh:mm:ss 20m RX`) or a decoded line.
+/// One list row: a slot title (`hh:mm:ss 20m RX` / `TX`), a decoded line, or a transmitted line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Title([u8; TEXT_CAP], u8),
     Heard(Heard),
+    Tx { hz: u16, text: [u8; TEXT_CAP], len: u8 },
 }
 
 /// One decoded line.
@@ -94,13 +99,12 @@ struct Msg {
     dt: i8,
     len: u8,
     hz: u16,
-    /// A slot title, not a decode. Its text is `hh:mm:ss 20m RX`.
-    title: bool,
+    kind: u8,
     text: [u8; TEXT_CAP],
 }
 
 impl Msg {
-    const EMPTY: Self = Self { snr: 0, dt: 0, len: 0, hz: 0, title: false, text: [0; TEXT_CAP] };
+    const EMPTY: Self = Self { snr: 0, dt: 0, len: 0, hz: 0, kind: KIND_HEARD, text: [0; TEXT_CAP] };
 
     fn heard(self) -> Heard {
         Heard { snr: self.snr, dt: self.dt, hz: self.hz, text: self.text, len: self.len }
@@ -117,7 +121,7 @@ struct Inner {
     this_slot: u8,
 }
 
-/// Decodes since power-on, and the callsign hash the unpacker fills as it goes. RAM only (< 1 KB).
+/// Decodes and TX entries since power-on, and the callsign hash the unpacker fills as it goes. RAM only (< 1 KB).
 pub struct Ft8Live(RefCell<Inner>);
 
 const _: () = assert!(core::mem::size_of::<Ft8Live>() <= 1024);
@@ -158,27 +162,39 @@ impl Ft8Live {
             return None;
         }
         let m = s.msg[i as usize];
-        Some(if m.title { Item::Title(m.text, m.len) } else { Item::Heard(m.heard()) })
+        Some(match m.kind {
+            KIND_TITLE => Item::Title(m.text, m.len),
+            KIND_TX => Item::Tx { hz: m.hz, text: m.text, len: m.len },
+            _ => Item::Heard(m.heard()),
+        })
     }
 
     fn ends_with_title(&self) -> bool {
         let s = self.0.borrow();
-        s.n > 0 && s.msg[s.n as usize - 1].title
+        s.n > 0 && s.msg[s.n as usize - 1].kind == KIND_TITLE
     }
 
-    /// `hh:mm:ss`, the band, and RX. The last row is already a title: rewrite it. Otherwise add one.
-    fn put_title(&self, sec: u32, band: u8) {
+    /// `hh:mm:ss`, the band, and `RX` or `TX`. The last row is already a title: rewrite it. Otherwise add one.
+    fn put_title(&self, sec: u32, band: u8, tx: bool) {
         let mut text = [0u8; TEXT_CAP];
-        let len = format_title(sec, band, &mut text);
+        let len = format_title(sec, band, tx, &mut text);
         let mut s = self.0.borrow_mut();
-        if s.n > 0 && s.msg[s.n as usize - 1].title {
+        if s.n > 0 && s.msg[s.n as usize - 1].kind == KIND_TITLE {
             let i = s.n as usize - 1;
             s.msg[i].text = text;
             s.msg[i].len = len;
             s.ver = s.ver.wrapping_add(1);
             return;
         }
-        append(&mut s, Msg { snr: 0, dt: 0, len, hz: 0, title: true, text }, 0, false);
+        append(&mut s, Msg { snr: 0, dt: 0, len, hz: 0, kind: KIND_TITLE, text }, 0, false);
+    }
+
+    fn put_tx(&self, hz: u16, line: &[u8]) {
+        let mut text = [0u8; TEXT_CAP];
+        let n = line.len().min(TEXT_CAP);
+        text[..n].copy_from_slice(&line[..n]);
+        let mut s = self.0.borrow_mut();
+        append(&mut s, Msg { snr: 0, dt: 0, len: n as u8, hz, kind: KIND_TX, text }, 0, false);
     }
 
     /// Drop the list. The callsign hash stays, so a later hashed call can still be resolved.
@@ -226,7 +242,7 @@ fn payload_tag(payload: &[u8; 10]) -> u32 {
 fn push_line(s: &mut Inner, tag: u32, hz: u16, snr: i8, dt: i8, text: [u8; TEXT_CAP], len: u8) {
     let n = s.n as usize;
     let start = n - s.this_slot as usize;
-    if let Some(at) = (start..n).find(|&i| !s.msg[i].title && s.tag[i] == tag) {
+    if let Some(at) = (start..n).find(|&i| s.msg[i].kind == KIND_HEARD && s.tag[i] == tag) {
         if snr > s.msg[at].snr {
             s.msg[at].snr = snr;
             s.msg[at].dt = dt;
@@ -234,7 +250,7 @@ fn push_line(s: &mut Inner, tag: u32, hz: u16, snr: i8, dt: i8, text: [u8; TEXT_
         }
         return;
     }
-    append(s, Msg { snr, dt, len, hz, title: false, text }, tag, true);
+    append(s, Msg { snr, dt, len, hz, kind: KIND_HEARD, text }, tag, true);
 }
 
 /// WSJT-X DT in tenths of a second. `0` is 0.5 s after the UTC slot. `start_hop` is symbol 0 in 80 ms hops
@@ -277,8 +293,8 @@ fn append(s: &mut Inner, row: Msg, tag: u32, in_window: bool) {
     s.ver = s.ver.wrapping_add(1);
 }
 
-/// `hh:mm:ss 20m RX` at UTC `sec`. The mark stays RX until a transmission writes this row.
-fn format_title(sec: u32, band_i: u8, text: &mut [u8; TEXT_CAP]) -> u8 {
+/// `hh:mm:ss 20m RX` (or `TX`) at UTC `sec`.
+fn format_title(sec: u32, band_i: u8, tx: bool, text: &mut [u8; TEXT_CAP]) -> u8 {
     let tod = sec % 86_400;
     let mut n = 0;
     put2(text, &mut n, tod / 3_600);
@@ -295,7 +311,7 @@ fn format_title(sec: u32, band_i: u8, text: &mut [u8; TEXT_CAP]) -> u8 {
     n += name.len();
     text[n] = b' ';
     n += 1;
-    text[n] = b'R';
+    text[n] = if tx { b'T' } else { b'R' };
     text[n + 1] = b'X';
     (n + 2) as u8
 }
@@ -342,18 +358,24 @@ fn write_view(app: &mut App, s: Ft8) {
 }
 
 /// A 15 s boundary crossed: bump `seq` so the decoder starts the new slot, and allow the payload again.
-/// Opening the screen, a boundary, and an empty list are title writes. The list itself only rewrites its
-/// last row when that row is already a title.
+/// Once a transmission reaches `13.14 s` (or the slot boundary), `s.tx` clears so receive capture resumes.
 pub fn slot_tick(app: &mut App, data: &dyn Data) {
     let Some(mut s) = view(app) else { return };
-    let (sec, _) = utc_clock(app, data);
+    let (sec, ms) = utc_clock(app, data);
     let slot = sec / 15;
     let started = !s.primed;
     let boundary = s.primed && s.slot != slot;
     if boundary {
+        s.tx = false;
         s.seq = s.seq.wrapping_add(1);
         if let Some(live) = data.ft8() {
             live.new_slot();
+        }
+    } else if s.tx && app.sat_now().is_some() {
+        let into_ms = (sec % 15) * 1000 + u32::from(ms);
+        if into_ms >= u32::from(ferrite_core::ft8tx::FT8_END_MS) {
+            s.tx = false;
+            s.seq = s.seq.wrapping_add(1);
         }
     }
     s.primed = true;
@@ -364,8 +386,12 @@ pub fn slot_tick(app: &mut App, data: &dyn Data) {
     }
 }
 
-/// Write the title for the band on screen, at this UTC second. Nothing is written without a status-bar clock.
+/// Write the `RX` title for the band on screen, at this UTC second. Nothing is written without a status-bar clock.
 pub(crate) fn retitle(app: &mut App, data: &dyn Data) {
+    retitle_as(app, data, false);
+}
+
+fn retitle_as(app: &mut App, data: &dyn Data, tx: bool) {
     if app.sat_now().is_none() {
         return;
     }
@@ -374,10 +400,19 @@ pub(crate) fn retitle(app: &mut App, data: &dyn Data) {
     let (sec, _) = utc_clock(app, data);
     let before = live.len();
     let overwrite = live.ends_with_title();
-    live.put_title(sec, screen.band);
+    live.put_title(sec, screen.band, tx);
     if !overwrite {
         follow(app, before, live.len());
     }
+}
+
+/// Mark the current slot's title as `TX` and append `TX <hz> <msg>` underneath it.
+pub(crate) fn record_tx(app: &mut App, data: &dyn Data, hz: u16, msg: &[u8]) {
+    retitle_as(app, data, true);
+    let Some(live) = data.ft8() else { return };
+    let before = live.len();
+    live.put_tx(hz, msg);
+    follow(app, before, live.len());
 }
 
 /// The highlight stays on its row. One that is already on the last row follows a row added below it.
@@ -417,7 +452,7 @@ pub fn bump_seq(app: &mut App, data: &dyn Data) {
 }
 
 impl App {
-    /// What the DSP task should install. `None` once the screen has left: the claim is released.
+    /// What the DSP task should install. `None` once the screen has left or while transmitting: the claim is released.
     pub fn ft8_dsp_cfg(&self, live: &LiveAll, store: &impl crate::chan::ChannelStore) -> Option<Ft8DspCfg> {
         dsp_cfg(self, live, store.data())
     }
@@ -429,13 +464,14 @@ impl App {
 }
 
 fn dsp_cfg(app: &App, live: &LiveAll, data: &dyn Data) -> Option<Ft8DspCfg> {
-    // The snapshot is the firmware task's. The claim follows the screen, not whether the radio has
-    // reported `ModeLive::Ft8` yet (it does, a turn later). The list's version is not part of the claim.
     let _ = (live.mode, data.ft8().map(|l| l.version()));
     if app.radio.mode != Mode::Ft8 {
         return None;
     }
     let s = view(app)?;
+    if s.tx {
+        return None;
+    }
     let (freq, _) = band(s.band);
     Some(Ft8DspCfg { mode: s.mode, band: s.band, center_hz: center_hz(s.win), invert: invert(s.lsb, freq), seq: s.seq })
 }
@@ -443,6 +479,9 @@ fn dsp_cfg(app: &App, live: &LiveAll, data: &dyn Data) -> Option<Ft8DspCfg> {
 fn heard(app: &mut App, data: &dyn Data, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8, start_hop: i16, origin_ms: u16) {
     // The decoder keeps running on the boot clock. Nothing is listed until the status bar has a time.
     if app.sat_now().is_none() {
+        return;
+    }
+    if view(app).is_some_and(|s| s.tx) {
         return;
     }
     let Some(live) = data.ft8() else { return };
@@ -467,7 +506,12 @@ pub fn patch_pct(live: &LiveAll) -> Option<u8> {
 /// RSSI (dBm) once the radio reports FT8 receive.
 pub fn rssi(live: &LiveAll) -> Option<i16> {
     match live.mode {
-        ModeLive::Ft8 { rssi, .. } => Some(rssi),
+        ModeLive::Ft8 { rssi, tx: false, .. } => Some(rssi),
         _ => None,
     }
+}
+
+/// True while the Radio task reports an armed or active FT8 transmission.
+pub fn tx_live(live: &LiveAll) -> bool {
+    matches!(live.mode, ModeLive::Ft8 { tx: true, .. })
 }

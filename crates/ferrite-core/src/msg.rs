@@ -208,9 +208,14 @@ pub enum RadioCmd {
     /// the other chip asleep; watch, scans and the other decoders paused. Again with another frequency retunes; 0
     /// leaves, and everything resumes.
     AcarsRx(Freq10),
-    /// FT8 receive (Pure RX). `freq` is 10 Hz units; `0` leaves. `lsb` asks the decoder to flip tones
-    /// (`7 - t`) for lower sideband.
+    /// FT8 receive. `freq` is 10 Hz units; `0` leaves. `lsb` asks the decoder to flip tones (`7 - t`) for lower
+    /// sideband.
     Ft8Rx { freq: Freq10, lsb: bool },
+    /// Five packed bytes (`chunk` 0..6) of the 79 three-bit FT8 tones (`30` bytes total) for the next [`RadioCmd::Ft8Tx`].
+    Ft8Tones { chunk: u8, packed: [u8; 5] },
+    /// FT8 pure-carrier Vernier 8-FSK transmit on the current FT8 dial at Low power: `elapsed_ms` (`< 5000`) is
+    /// how far into the 15 s UTC slot this request was made; `audio_hz == 0` cancels/stops immediately.
+    Ft8Tx { elapsed_ms: u16, audio_hz: u16 },
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -902,9 +907,9 @@ pub enum ModeLive {
     /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
     /// and squelch.
     Acars { freq: Freq10, rssi: i16, open: bool },
-    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, and how busy the decoder is
-    /// (0 idle).
-    Ft8 { freq: Freq10, rssi: i16, si4732: bool, loading: u8 },
+    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, patch progress (`255` idle), and
+    /// whether an FT8 frame is armed or transmitting now.
+    Ft8 { freq: Freq10, rssi: i16, si4732: bool, loading: u8, tx: bool },
 }
 
 /// The SI4732's receive settings from the UI (BCR-32, HF-35; decision 292), packed to keep [`RadioCmd`] small.
