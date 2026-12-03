@@ -14,6 +14,8 @@ pub struct Ft8 {
     /// The config the DSP task was last given (`None`: the slot was released, or not yet told).
     last: Option<Ft8DspCfg>,
     wf_decoding: bool,
+    /// Milliseconds into the 15 s slot when hop 0 of the current capture began.
+    origin_ms: u16,
 }
 
 /// Time budget per UI pass for waterfall Costas search and LDPC, matching `SAT_SLICE_US` (8 ms).
@@ -21,7 +23,7 @@ const WF_SLICE_US: u32 = 8_000;
 
 impl Ft8 {
     pub const fn new() -> Self {
-        Ft8 { last: None, wf_decoding: false }
+        Ft8 { last: None, wf_decoding: false, origin_ms: 0 }
     }
 
     /// True while a stepped waterfall decode or queued stream candidates still need another turn.
@@ -45,6 +47,8 @@ impl Ft8 {
         let want = app.ft8_dsp_cfg(live, store);
         let keep = same_passband(self.last, want);
         let mut got = false;
+        // Hits already queued belong to the capture that is running now. A reset sent below starts the next one.
+        let origin = self.origin_ms;
         // `THREAD_OWNS` is cleared immediately if the passband changed so `DspCmd::Ft8` applies at once;
         // otherwise decode runs in bounded slices so the UI loop and watchdog keep running.
         if FT8_WF_STATE.load(Acquire) == THREAD_OWNS {
@@ -61,7 +65,7 @@ impl Ft8 {
                 let mut more = true;
                 while more {
                     more = wf.decode_step(|hit| {
-                        app.ft8_heard(store, &hit.payload, hit.freq_hz_tenths, hit.snr_db);
+                        app.ft8_heard(store, &hit.payload, hit.freq_hz_tenths, hit.snr_db, hit.start_hop, origin);
                         got = true;
                     });
                     if crate::hal::time::cycles().wrapping_sub(c0) >= budget {
@@ -81,9 +85,10 @@ impl Ft8 {
         }
         if FT8_WF_STATE.load(Acquire) != THREAD_OWNS && self.last != want && DSP.try_send(DspCmd::Ft8(want)).is_ok() {
             self.last = want;
+            self.origin_ms = slot_origin(app, store);
         }
         if !FT8_CANDS.is_empty() {
-            got |= decode_cands(app, store, keep);
+            got |= decode_cands(app, store, keep, origin);
         }
         // Past 14.4 s of a Wide/Zoom period (after a full 178-hop capture would have finished at 14.24 s):
         // a slot opened mid-period still has its >= 100 hops decoded before `:15` resets the waterfall.
@@ -94,18 +99,25 @@ impl Ft8 {
 
 /// Drains queued streaming candidates on its own frame (930 B `Ldpc` on the thread stack, zero permanent `.bss`).
 #[inline(never)]
-fn decode_cands(app: &mut App, store: &Store, keep: bool) -> bool {
+fn decode_cands(app: &mut App, store: &Store, keep: bool, origin: u16) -> bool {
     let mut got = false;
     let mut ldpc = ferrite_core::uft8::Ldpc::new();
     while let Ok(cand) = FT8_CANDS.try_receive() {
         if keep {
             if let Some(payload) = ferrite_core::uft8::decode_stream_cand(&mut ldpc, &cand, 20) {
-                app.ft8_heard(store, &payload, cand.freq_hz_tenths, cand.snr_db);
+                app.ft8_heard(store, &payload, cand.freq_hz_tenths, cand.snr_db, cand.start_row as i16, origin);
                 got = true;
             }
         }
     }
     got
+}
+
+/// Where hop 0 sits in the current 15 s slot, measured when the reset command is sent.
+fn slot_origin(app: &App, store: &Store) -> u16 {
+    let (sec, ms) = ferrite_app::ft8::utc_clock(app, store.data());
+    let into = (sec % 15) * 1000 + u32::from(ms);
+    into.min(14_999) as u16
 }
 
 fn same_passband(a: Option<Ft8DspCfg>, b: Option<Ft8DspCfg>) -> bool {

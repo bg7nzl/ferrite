@@ -1020,7 +1020,8 @@ fn acars_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::acars::Acars
 }
 
 /// FT8 (MENU 0 3 9): `ft8 n=0 sel=0 freq=14.074 band=20m sb=USB mode=STRM center=1500 seq=1 radio=1`, then one
-/// `row` per decoded line (`"+05 1482"`, the text, `sel` on the cursor).
+/// `row` per list line. A title is `row 0 "" "14:23:00 20m RX" grey`; a decode is `"+0.5 +05 1482"` and its text,
+/// with `sel` on the cursor.
 fn ft8_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::ft8::Ft8, d: &mut Desc) {
     ft8_readback(d, s, cx.store.data(), app.ft8_dsp_cfg(cx.live, cx.store).is_some());
 }
@@ -1048,16 +1049,25 @@ fn ft8_readback(d: &mut Desc, s: &screens::ft8::Ft8, data: &dyn crate::data::Dat
         kn(l, "radio", radio as u32);
     }
     for i in 0..n {
-        let Some(h) = live.and_then(|a| a.get(i)) else { continue };
-        let mut left = Buf::<16>::new();
-        let sn = h.snr.clamp(-99, 99);
-        left.push(if sn < 0 { b"-" } else { b"+" });
-        let a = sn.unsigned_abs();
-        if a < 10 {
-            left.push(b"0");
+        match live.and_then(|a| a.at(i)) {
+            Some(crate::ft8::Item::Title(text, len)) => row(d, 0, b"", &text[..len as usize], i == s.cur.sel, false, true),
+            Some(crate::ft8::Item::Heard(h)) => {
+                let mut left = Buf::<20>::new();
+                let mut dt = [0u8; 4];
+                crate::ft8::dt_text(h.dt, &mut dt);
+                left.push(&dt);
+                left.push(b" ");
+                let sn = h.snr.clamp(-99, 99);
+                left.push(if sn < 0 { b"-" } else { b"+" });
+                let a = sn.unsigned_abs();
+                if a < 10 {
+                    left.push(b"0");
+                }
+                let _ = uwrite!(left, "{} {}", a, h.hz);
+                row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
+            }
+            None => {}
         }
-        let _ = uwrite!(left, "{} {}", a, h.hz);
-        row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
     }
 }
 

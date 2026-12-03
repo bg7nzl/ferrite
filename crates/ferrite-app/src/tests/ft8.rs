@@ -144,13 +144,19 @@ fn heard_lines_clear_and_back() {
     app.sat_clock(Some(1_700_000_000), false, None);
     let mut hash = uft8::CallHashTable::<32>::new();
     let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
-    app.ft8_heard(&s, &payload, 14_820, 5);
-    let row = s.data().ft8().and_then(|l| l.get(0)).expect("a line");
-    assert_eq!((row.snr, row.hz, row.text()), (5, 1482, b"CQ DX BG7NZL OL63".as_slice()));
+    app.ft8_heard(&s, &payload, 14_820, 5, 13, 0);
+    let row = match s.data().ft8().and_then(|l| l.at(1)) {
+        Some(ft8::Item::Heard(h)) => h,
+        other => panic!("the decode sits under the title, got {other:?}"),
+    };
+    assert_eq!((row.snr, row.dt, row.hz, row.text()), (5, 5, 1482, b"CQ DX BG7NZL OL63".as_slice()));
     assert!(row.is_cq());
-    app.ft8_heard(&s, &payload, 14_820, -3);
-    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "the same payload in this slot is one line");
-    assert_eq!(s.data().ft8().and_then(|l| l.get(0)).map(|r| r.snr), Some(5), "a weaker copy does not replace it");
+    app.ft8_heard(&s, &payload, 14_820, -3, 0, 0);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(2), "the same payload in this slot is one line under the title");
+    assert_eq!(s.data().ft8().and_then(|l| l.at(1)).map(|r| match r {
+        ft8::Item::Heard(h) => h.snr,
+        ft8::Item::Title(_, _) => i8::MIN,
+    }), Some(5), "a weaker copy does not replace it");
     let mut fb = FrameBuffer::new();
     app.render(&mut fb, &live, &Device::default(), &s);
     let green = (0..320).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| fb.at(x, y) == GREEN).count();
@@ -160,14 +166,15 @@ fn heard_lines_clear_and_back() {
     let mut saw = false;
     while uistate::line(&app, &s, &Device::default(), &live, i, &mut line) {
         let text = std::string::String::from_utf8_lossy(line.as_bytes());
-        if text.contains("CQ DX BG7NZL OL63") {
+        if text.contains("+0.5") && text.contains("CQ DX BG7NZL OL63") {
             saw = true;
         }
         i += 1;
     }
-    assert!(saw, "the readback lists the decode");
+    assert!(saw, "the readback lists the decode with its DT");
     tap(&mut app, &mut t, Key::Digit(0));
-    assert_eq!(s.data().ft8().map(|l| l.len()), Some(0));
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "clear drops the decode and puts the title back");
+    assert!(matches!(s.data().ft8().and_then(|l| l.at(0)), Some(ft8::Item::Title(_, _))));
     tap(&mut app, &mut t, Key::Exit);
     assert_eq!(app.screen(), Screen::Home);
     assert_eq!(app.radio.mode, Mode::Off);
@@ -226,7 +233,7 @@ fn no_clock_drops_lines_and_utc_owns_the_slot() {
     app.tick(1_050, &live, &s);
     let mut hash = uft8::CallHashTable::<32>::new();
     let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
-    app.ft8_heard(&s, &payload, 14_820, 5);
+    app.ft8_heard(&s, &payload, 14_820, 5, 13, 0);
     assert_eq!(s.data().ft8().map(|l| l.len()), Some(0), "no clock: the line is dropped");
     assert!(app.ft8_dsp_cfg(&live, &s).is_some(), "the decoder still runs");
 
@@ -238,8 +245,9 @@ fn no_clock_drops_lines_and_utc_owns_the_slot() {
         Screen::Ft8(v) => v.seq,
         other => panic!("not FT8: {other:?}"),
     };
-    app.ft8_heard(&s, &payload, 14_820, 5);
-    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "a clock lists the line");
+    assert!(matches!(s.data().ft8().and_then(|l| l.at(0)), Some(ft8::Item::Title(_, _))), "the clock puts up a title");
+    app.ft8_heard(&s, &payload, 14_820, 5, 13, 0);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(2), "a clock lists the line under the title");
 
     // 15_100 ms crosses the boot boundary. UTC has only moved 200 ms, still second 1000.
     app.tick(15_100, &live, &s);
@@ -272,6 +280,92 @@ fn auto_tx_paused_and_lpm_does_not_leak_rx_cmd() {
     t.tap(Key::Right);
     t.hold(Key::Star);
     assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Ft8Rx { freq, .. } if *freq != 0)), "LPM must not emit Ft8Rx");
+}
+
+/// A title is the UTC second, the band and RX. While it is the last row, the next write replaces it.
+/// A decoded line keeps it, and the next write is a new row underneath.
+#[test]
+fn titles_replace_until_a_line_then_append() {
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    while app.pop_cmd().is_some() {}
+    let s = Sample::new();
+    let live = LiveAll::default();
+    let mut t = 1000u32;
+    let tap = |app: &mut crate::App, t: &mut u32, k: Key| {
+        app.key_down(k, *t, &s);
+        *t += 100;
+        app.tick(*t, &live, &s);
+        app.key_up(k, *t, &s);
+        *t += 50;
+        app.tick(*t, &live, &s);
+    };
+    let text = |i: u16| -> std::string::String {
+        match s.data().ft8().and_then(|l| l.at(i)) {
+            Some(ft8::Item::Title(buf, n)) => std::string::String::from_utf8_lossy(&buf[..n as usize]).into_owned(),
+            Some(ft8::Item::Heard(h)) => std::string::String::from_utf8_lossy(h.text()).into_owned(),
+            None => std::string::String::new(),
+        }
+    };
+    app.open(Dest::Ft8);
+    t += 50;
+    app.tick(t, &live, &s);
+    app.sat_clock(Some(1_700_000_000), false, None);
+    t += 50;
+    app.tick(t, &live, &s);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1));
+    assert_eq!(text(0), "22:13:20 20m RX");
+    let ver = s.data().ft8().map(|l| l.version()).unwrap();
+    t += 200;
+    app.tick(t, &live, &s);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "the same slot does not write the title again");
+    assert_eq!(s.data().ft8().map(|l| l.version()), Some(ver));
+    tap(&mut app, &mut t, Key::Hash);
+    assert_eq!(s.data().ft8().map(|l| l.version()), Some(ver), "mode is not a title write");
+    assert_eq!(text(0), "22:13:20 20m RX");
+
+    app.sat_clock(Some(1_700_000_010), false, None);
+    t += 50;
+    app.tick(t, &live, &s);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "an empty title is replaced at the next slot");
+    assert_eq!(text(0), "22:13:30 20m RX");
+
+    tap(&mut app, &mut t, Key::Right);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "a band change with nothing under the title rewrites it");
+    assert_eq!(text(0), "22:13:30 17m RX");
+
+    let mut hash = uft8::CallHashTable::<32>::new();
+    let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
+    app.ft8_heard(&s, &payload, 14_820, 5, 13, 0);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(2));
+    assert!(matches!(s.data().ft8().and_then(|l| l.at(1)), Some(ft8::Item::Heard(_))));
+
+    tap(&mut app, &mut t, Key::Right);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(3), "a band change after a decode appends");
+    assert_eq!(text(0), "22:13:30 17m RX");
+    assert_eq!(text(2), "22:13:30 15m RX");
+
+    app.sat_clock(Some(1_700_000_025), false, None);
+    t += 50;
+    app.tick(t, &live, &s);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(3), "the newest row is still a title, so the boundary rewrites it");
+    assert_eq!(text(2), "22:13:45 15m RX");
+}
+
+/// DT is tenths of a second from the nominal start, 0.5 s after the slot, with a sign and one decimal.
+#[test]
+fn dt_is_tenths_from_the_nominal_half_second() {
+    assert_eq!(ft8::dt_tenths(0, 0), -5, "the slot boundary is -0.5 s");
+    assert_eq!(ft8::dt_tenths(6, 0), 0, "0.48 s rounds to +0.0");
+    assert_eq!(ft8::dt_tenths(13, 0), 5, "1.04 s rounds to +0.5");
+    assert_eq!(ft8::dt_tenths(-4, 0), -8, "-0.32 s rounds to -0.8");
+    assert_eq!(ft8::dt_tenths(2, 320), ft8::dt_tenths(6, 0), "a late reset does not move the same signal");
+    let mut b = [0u8; 4];
+    ft8::dt_text(5, &mut b);
+    assert_eq!(&b, b"+0.5");
+    ft8::dt_text(-12, &mut b);
+    assert_eq!(&b, b"-1.2");
+    ft8::dt_text(0, &mut b);
+    assert_eq!(&b, b"+0.0");
 }
 
 /// The list really is not inside the App, and `Ft8Live` stays under 1 KB of RAM.
