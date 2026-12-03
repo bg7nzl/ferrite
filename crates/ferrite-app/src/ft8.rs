@@ -13,7 +13,7 @@ use crate::screens::ft8::Ft8;
 use crate::screens::Screen;
 use crate::App;
 
-/// Messages kept, newest first (the screen shows 13 rows at once).
+/// Rows kept, oldest first (the screen shows 13 at once). The newest title is rewritten until a line lands under it.
 pub const KEEP: usize = 16;
 /// Characters kept per decoded FT8 line (`<11-char> <11-char> R-15` is 28).
 pub const TEXT_CAP: usize = 28;
@@ -57,10 +57,19 @@ pub fn invert(lsb: bool, freq: Freq10) -> bool {
     lsb && freq >= ZIF_HZ
 }
 
+/// One list row: a title (`hh:mm:ss 20m RX`) or a decoded line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Title([u8; TEXT_CAP], u8),
+    Heard(Heard),
+}
+
 /// One decoded line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heard {
     pub snr: i8,
+    /// WSJT-X DT in tenths of a second. `0` is the nominal start, 0.5 s after the UTC slot.
+    pub dt: i8,
     /// Audio frequency in hertz (the decoder reports tenths).
     pub hz: u16,
     pub text: [u8; TEXT_CAP],
@@ -81,23 +90,27 @@ impl Heard {
 #[derive(Clone, Copy)]
 struct Msg {
     snr: i8,
+    /// [`Heard::dt`].
+    dt: i8,
     len: u8,
     hz: u16,
+    /// A slot title, not a decode. Its text is `hh:mm:ss 20m RX`.
+    title: bool,
     text: [u8; TEXT_CAP],
 }
 
 impl Msg {
-    const EMPTY: Self = Self { snr: 0, len: 0, hz: 0, text: [0; TEXT_CAP] };
+    const EMPTY: Self = Self { snr: 0, dt: 0, len: 0, hz: 0, title: false, text: [0; TEXT_CAP] };
 
     fn heard(self) -> Heard {
-        Heard { snr: self.snr, hz: self.hz, text: self.text, len: self.len }
+        Heard { snr: self.snr, dt: self.dt, hz: self.hz, text: self.text, len: self.len }
     }
 }
 
 struct Inner {
     hash: CallHashTable<HASH_CAP>,
     msg: [Msg; KEEP],
-    /// FNV-1a tags of `msg[0..n]`; `msg[0..this_slot]` were heard in the current 15 s slot.
+    /// FNV-1a tags of `msg`. The last `this_slot` rows are the current dedup window.
     tag: [u32; KEEP],
     ver: u32,
     n: u8,
@@ -139,9 +152,33 @@ impl Ft8Live {
         self.0.borrow().ver
     }
 
-    pub fn get(&self, i: u16) -> Option<Heard> {
+    pub fn at(&self, i: u16) -> Option<Item> {
         let s = self.0.borrow();
-        (i < s.n as u16).then(|| s.msg[i as usize].heard())
+        if i >= s.n as u16 {
+            return None;
+        }
+        let m = s.msg[i as usize];
+        Some(if m.title { Item::Title(m.text, m.len) } else { Item::Heard(m.heard()) })
+    }
+
+    fn ends_with_title(&self) -> bool {
+        let s = self.0.borrow();
+        s.n > 0 && s.msg[s.n as usize - 1].title
+    }
+
+    /// `hh:mm:ss`, the band, and RX. The last row is already a title: rewrite it. Otherwise add one.
+    fn put_title(&self, sec: u32, band: u8) {
+        let mut text = [0u8; TEXT_CAP];
+        let len = format_title(sec, band, &mut text);
+        let mut s = self.0.borrow_mut();
+        if s.n > 0 && s.msg[s.n as usize - 1].title {
+            let i = s.n as usize - 1;
+            s.msg[i].text = text;
+            s.msg[i].len = len;
+            s.ver = s.ver.wrapping_add(1);
+            return;
+        }
+        append(&mut s, Msg { snr: 0, dt: 0, len, hz: 0, title: true, text }, 0, false);
     }
 
     /// Drop the list. The callsign hash stays, so a later hashed call can still be resolved.
@@ -160,7 +197,9 @@ impl Ft8Live {
     }
 
     /// Unpack `payload` and keep the line, unless this slot already has that payload.
-    pub fn push(&self, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8) {
+    /// `start_hop` is symbol 0 in 80 ms hops from the capture. `origin_ms` is how far that capture's hop 0
+    /// sits into the UTC slot.
+    pub fn push(&self, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8, start_hop: i16, origin_ms: u16) {
         let mut s = self.0.borrow_mut();
         let (bytes, len) = match decode_message(payload, &mut s.hash) {
             Ok(t) if !t.is_empty() => {
@@ -171,7 +210,7 @@ impl Ft8Live {
             }
             _ => return,
         };
-        push_line(&mut s, payload_tag(payload), freq_hz_tenths / 10, snr_db, bytes, len);
+        push_line(&mut s, payload_tag(payload), freq_hz_tenths / 10, snr_db, dt_tenths(i32::from(start_hop), i32::from(origin_ms)), bytes, len);
     }
 }
 
@@ -184,27 +223,87 @@ fn payload_tag(payload: &[u8; 10]) -> u32 {
     h
 }
 
-fn push_line(s: &mut Inner, tag: u32, hz: u16, snr: i8, text: [u8; TEXT_CAP], len: u8) {
-    if let Some(at) = (0..s.this_slot as usize).find(|&i| s.tag[i] == tag) {
+fn push_line(s: &mut Inner, tag: u32, hz: u16, snr: i8, dt: i8, text: [u8; TEXT_CAP], len: u8) {
+    let n = s.n as usize;
+    let start = n - s.this_slot as usize;
+    if let Some(at) = (start..n).find(|&i| !s.msg[i].title && s.tag[i] == tag) {
         if snr > s.msg[at].snr {
             s.msg[at].snr = snr;
+            s.msg[at].dt = dt;
             s.ver = s.ver.wrapping_add(1);
         }
         return;
     }
-    let n = s.n as usize;
-    let last = n.min(KEEP - 1);
-    for i in (1..=last).rev() {
-        s.msg[i] = s.msg[i - 1];
-        s.tag[i] = s.tag[i - 1];
+    append(s, Msg { snr, dt, len, hz, title: false, text }, tag, true);
+}
+
+/// WSJT-X DT in tenths of a second. `0` is 0.5 s after the UTC slot. `start_hop` is symbol 0 in 80 ms hops
+/// from the capture, and `origin_ms` is where that capture's hop 0 sits in the slot. Rounded to the nearest tenth.
+pub fn dt_tenths(start_hop: i32, origin_ms: i32) -> i8 {
+    let ms = origin_ms + start_hop.saturating_mul(80) - 500;
+    let tenths = if ms >= 0 { (ms + 50) / 100 } else { -((50 - ms) / 100) };
+    tenths.clamp(-99, 99) as i8
+}
+
+/// `+0.5`, `-1.2`, `+0.0`. Four bytes, sign and one decimal place.
+pub fn dt_text(tenths: i8, out: &mut [u8; 4]) {
+    let t = tenths.clamp(-99, 99);
+    let a = t.unsigned_abs();
+    out[0] = if t < 0 { b'-' } else { b'+' };
+    out[1] = b'0' + a / 10;
+    out[2] = b'.';
+    out[3] = b'0' + a % 10;
+}
+
+/// Add `row` at the bottom. A full list drops the oldest row first.
+fn append(s: &mut Inner, row: Msg, tag: u32, in_window: bool) {
+    if s.n as usize == KEEP {
+        for i in 1..KEEP {
+            s.msg[i - 1] = s.msg[i];
+            s.tag[i - 1] = s.tag[i];
+        }
+        if s.this_slot == s.n {
+            s.this_slot -= 1;
+        }
+        s.n -= 1;
     }
-    s.msg[0] = Msg { snr, len, hz, text };
-    s.tag[0] = tag;
-    if n < KEEP {
-        s.n = (n + 1) as u8;
+    let i = s.n as usize;
+    s.msg[i] = row;
+    s.tag[i] = tag;
+    s.n += 1;
+    if in_window {
+        s.this_slot = (s.this_slot + 1).min(s.n);
     }
-    s.this_slot = (s.this_slot + 1).min(KEEP as u8);
     s.ver = s.ver.wrapping_add(1);
+}
+
+/// `hh:mm:ss 20m RX` at UTC `sec`. The mark stays RX until a transmission writes this row.
+fn format_title(sec: u32, band_i: u8, text: &mut [u8; TEXT_CAP]) -> u8 {
+    let tod = sec % 86_400;
+    let mut n = 0;
+    put2(text, &mut n, tod / 3_600);
+    text[n] = b':';
+    n += 1;
+    put2(text, &mut n, (tod % 3_600) / 60);
+    text[n] = b':';
+    n += 1;
+    put2(text, &mut n, tod % 60);
+    text[n] = b' ';
+    n += 1;
+    let name = band(band_i).1.as_bytes();
+    text[n..n + name.len()].copy_from_slice(name);
+    n += name.len();
+    text[n] = b' ';
+    n += 1;
+    text[n] = b'R';
+    text[n + 1] = b'X';
+    (n + 2) as u8
+}
+
+fn put2(text: &mut [u8], n: &mut usize, v: u32) {
+    text[*n] = b'0' + (v / 10) as u8;
+    text[*n + 1] = b'0' + (v % 10) as u8;
+    *n += 2;
 }
 
 /// UTC now as (unix seconds, milliseconds within that second). The status-bar clock (`sat.utc`: GPS, the
@@ -243,11 +342,15 @@ fn write_view(app: &mut App, s: Ft8) {
 }
 
 /// A 15 s boundary crossed: bump `seq` so the decoder starts the new slot, and allow the payload again.
+/// Opening the screen, a boundary, and an empty list are title writes. The list itself only rewrites its
+/// last row when that row is already a title.
 pub fn slot_tick(app: &mut App, data: &dyn Data) {
     let Some(mut s) = view(app) else { return };
     let (sec, _) = utc_clock(app, data);
     let slot = sec / 15;
-    if s.primed && s.slot != slot {
+    let started = !s.primed;
+    let boundary = s.primed && s.slot != slot;
+    if boundary {
         s.seq = s.seq.wrapping_add(1);
         if let Some(live) = data.ft8() {
             live.new_slot();
@@ -255,6 +358,51 @@ pub fn slot_tick(app: &mut App, data: &dyn Data) {
     }
     s.primed = true;
     s.slot = slot;
+    write_view(app, s);
+    if started || boundary || data.ft8().is_some_and(|live| live.is_empty()) {
+        retitle(app, data);
+    }
+}
+
+/// Write the title for the band on screen, at this UTC second. Nothing is written without a status-bar clock.
+pub(crate) fn retitle(app: &mut App, data: &dyn Data) {
+    if app.sat_now().is_none() {
+        return;
+    }
+    let Some(screen) = view(app) else { return };
+    let Some(live) = data.ft8() else { return };
+    let (sec, _) = utc_clock(app, data);
+    let before = live.len();
+    let overwrite = live.ends_with_title();
+    live.put_title(sec, screen.band);
+    if !overwrite {
+        follow(app, before, live.len());
+    }
+}
+
+/// The highlight stays on its row. One that is already on the last row follows a row added below it.
+fn follow(app: &mut App, before: u16, after: u16) {
+    let Some(mut s) = view(app) else { return };
+    let dropped = before == KEEP as u16 && after == before;
+    let at_tail = before == 0 || s.cur.sel.saturating_add(1) >= before;
+    if dropped {
+        s.cur.sel = s.cur.sel.saturating_sub(1);
+        s.cur.top = s.cur.top.saturating_sub(1);
+    }
+    if at_tail && after > 0 {
+        s.cur.sel = after - 1;
+    } else if s.cur.sel >= after {
+        s.cur.sel = after.saturating_sub(1);
+    }
+    const PAGE: u16 = 13;
+    if after == 0 {
+        s.cur.sel = 0;
+        s.cur.top = 0;
+    } else if s.cur.sel < s.cur.top {
+        s.cur.top = s.cur.sel;
+    } else if s.cur.top + PAGE <= s.cur.sel {
+        s.cur.top = s.cur.sel + 1 - PAGE;
+    }
     write_view(app, s);
 }
 
@@ -274,9 +422,9 @@ impl App {
         dsp_cfg(self, live, store.data())
     }
 
-    /// A payload the decoder just finished. Unpacked into the RAM list, newest first.
-    pub fn ft8_heard(&mut self, store: &impl crate::chan::ChannelStore, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8) {
-        heard(self, store.data(), payload, freq_hz_tenths, snr_db)
+    /// A payload the decoder just finished. Unpacked into the RAM list, under the current title.
+    pub fn ft8_heard(&mut self, store: &impl crate::chan::ChannelStore, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8, start_hop: i16, origin_ms: u16) {
+        heard(self, store.data(), payload, freq_hz_tenths, snr_db, start_hop, origin_ms)
     }
 }
 
@@ -292,13 +440,19 @@ fn dsp_cfg(app: &App, live: &LiveAll, data: &dyn Data) -> Option<Ft8DspCfg> {
     Some(Ft8DspCfg { mode: s.mode, band: s.band, center_hz: center_hz(s.win), invert: invert(s.lsb, freq), seq: s.seq })
 }
 
-fn heard(app: &mut App, data: &dyn Data, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8) {
+fn heard(app: &mut App, data: &dyn Data, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8, start_hop: i16, origin_ms: u16) {
     // The decoder keeps running on the boot clock. Nothing is listed until the status bar has a time.
     if app.sat_now().is_none() {
         return;
     }
-    if let Some(live) = data.ft8() {
-        live.push(payload, freq_hz_tenths, snr_db);
+    let Some(live) = data.ft8() else { return };
+    if live.is_empty() {
+        retitle(app, data);
+    }
+    let before = live.len();
+    live.push(payload, freq_hz_tenths, snr_db, start_hop, origin_ms);
+    if live.len() != before {
+        follow(app, before, live.len());
     }
 }
 
