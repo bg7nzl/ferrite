@@ -152,7 +152,7 @@ fn closed_tool_clears_and_old_record_reads_home() {
     let mut v = V(Vec::new());
     s.save(&mut v);
     let mut old = crate::settings::Settings::DEFAULT;
-    old.load(&mut SliceSource(&v.0[..v.0.len() - 2])); // before the tool and 0 7 1 2's colour
+    old.load(&mut SliceSource(&v.0[..v.0.len() - 2 - crate::persist::FT8_SETTINGS_TAIL])); // before the tool, 0 7 1 2's colour and the FT8 tail
     assert_eq!(old.resume_tool, 0);
 }
 

@@ -131,6 +131,7 @@ SECTIONS
     *(.text.*11ferrite_app?*);
     *(.text.*10ferrite_ui?*);
     *(.text.*13ferrite_store?*);
+    *(.text.*12ferrite_core6ft8qso?*);
     *(.text.*7ferrite5tasks2ui*);
     /* The APRS task (run by the UI task) and the APRS library it parses and builds frames with; the modem
      * (uafsk) stays fast: the DSP task runs it. `5uaprs?*`, not `5uaprs*`: a core generic made for uaprs ends in

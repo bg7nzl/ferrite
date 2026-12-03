@@ -34,6 +34,8 @@ pub(super) enum Ft8TxRun {
         tx_f: Freq10,
         audio_hz: u16,
         pa: u8,
+        /// TX-9 level the PA byte was looked up at (0 Low, 1 Mid, 2 High).
+        power: u8,
         region: Region,
         extend: bool,
     },
@@ -273,7 +275,7 @@ impl Radio {
         if !tx {
             self.ft8_speaker();
         }
-        self.live.mode = ModeLive::Ft8 { freq: on.freq, rssi, si4732: on.si, loading: 255, tx };
+        self.live.mode = ModeLive::Ft8 { freq: on.freq, rssi, si4732: on.si, loading: 255, tx, tx_done: self.ft8_tx_done };
     }
 }
 
@@ -314,7 +316,7 @@ impl Radio {
         }
     }
 
-    pub(super) async fn ft8_tx_cmd(&mut self, elapsed_ms: u16, audio_hz: u16) {
+    pub(super) async fn ft8_tx_cmd(&mut self, elapsed_ms: u16, audio_hz: u16, power: u8) {
         if audio_hz == 0 {
             self.ft8_tx_stop().await;
             return;
@@ -344,11 +346,12 @@ impl Radio {
         if plan_f != tx_f {
             return self.refuse(0, Refusal::Locked);
         }
-        let req = self.ft8_tx_req(tx_f, on.freq, region, extend);
+        let power = power.min(2);
+        let req = self.ft8_tx_req(tx_f, on.freq, region, extend, power);
         if let Err(r) = self.tx.seq.check(&req, &self.path, now_ms() as u32) {
             return self.refuse(0, r);
         }
-        let pa = match self.tx.cal.map(|c| c.pa(tx_f, 0)) {
+        let pa = match self.tx.cal.map(|c| c.pa(tx_f, power)) {
             Some(Ok(pa)) => pa,
             Some(Err(why)) => return self.refuse(0, why),
             None => return self.refuse(0, Refusal::NotCalibrated),
@@ -360,15 +363,15 @@ impl Radio {
         let slot_t0_us = cmd_us.saturating_sub(u64::from(elapsed_ms) * 1_000);
         let start_us = slot_t0_us + ferrite_core::ft8tx::FT8_NOM_START_US;
         if Instant::now().as_micros() < start_us {
-            self.ft8_tx = Some(Ft8TxRun::Armed { slot_t0_us, due_us: start_us, tx_f, audio_hz, pa, region, extend });
+            self.ft8_tx = Some(Ft8TxRun::Armed { slot_t0_us, due_us: start_us, tx_f, audio_hz, pa, power, region, extend });
             self.ft8_report();
             log(b"ft8 tx armed ms ", elapsed_ms as u32);
         } else {
-            self.ft8_tx_begin(slot_t0_us, tx_f, audio_hz, pa, region, extend).await;
+            self.ft8_tx_begin(slot_t0_us, tx_f, audio_hz, pa, power, region, extend).await;
         }
     }
 
-    fn ft8_tx_req(&mut self, tx_f: Freq10, rx_f: Freq10, region: Region, extend: bool) -> Req {
+    fn ft8_tx_req(&mut self, tx_f: Freq10, rx_f: Freq10, region: Region, extend: bool, power: u8) -> Req {
         Req {
             tx: tx_f,
             rx: rx_f,
@@ -385,11 +388,11 @@ impl Radio {
             cal_ok: self.tx.cal.is_some(),
             cal_window: self.tx.cal.is_some_and(|c| c.in_window(tx_f)),
             batt_ok: self.battery_ok(),
-            power: 0,
+            power,
         }
     }
 
-    async fn ft8_tx_begin(&mut self, slot_t0_us: u64, tx_f: Freq10, audio_hz: u16, pa: u8, region: Region, extend: bool) {
+    async fn ft8_tx_begin(&mut self, slot_t0_us: u64, tx_f: Freq10, audio_hz: u16, pa: u8, power: u8, region: Region, extend: bool) {
         let Some(on) = self.ft8 else {
             self.ft8_tx = None;
             return;
@@ -417,7 +420,7 @@ impl Radio {
             return;
         };
 
-        let req = self.ft8_tx_req(tx_f, on.freq, region, extend);
+        let req = self.ft8_tx_req(tx_f, on.freq, region, extend, power);
         let dial_trimmed = self.tx.cal.map_or(on.freq, |c| c.tx_word(on.freq));
         let base_mhz = u64::from(dial_trimmed) * 10_000 + u64::from(audio_hz) * 1_000;
         let base_3b = self.tx.reg3b[n as usize];
@@ -485,9 +488,9 @@ impl Radio {
         match self.ft8_tx {
             None => false,
             Some(Ft8TxRun::Keying { .. }) => true,
-            Some(Ft8TxRun::Armed { slot_t0_us, due_us, tx_f, audio_hz, pa, region, extend }) => {
+            Some(Ft8TxRun::Armed { slot_t0_us, due_us, tx_f, audio_hz, pa, power, region, extend }) => {
                 if Instant::now().as_micros() >= due_us {
-                    self.ft8_tx_begin(slot_t0_us, tx_f, audio_hz, pa, region, extend).await;
+                    self.ft8_tx_begin(slot_t0_us, tx_f, audio_hz, pa, power, region, extend).await;
                 } else {
                     self.ft8_report();
                 }
@@ -503,6 +506,7 @@ impl Radio {
                 while Instant::now().as_micros() >= due_us {
                     if next_sym as usize >= ferrite_core::ft8tx::FT8_TONES {
                         log(b"ft8 tx done", 0);
+                        self.ft8_tx_done = self.ft8_tx_done.wrapping_add(1);
                         self.ft8_tx_stop().await;
                         return true;
                     }

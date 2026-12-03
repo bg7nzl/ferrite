@@ -639,7 +639,7 @@ impl FakeRadio {
                 ModeLive::Sat { rssi, open: rssi > -100 }
             }
             Fake::Acars(freq) => ModeLive::Acars { freq, rssi: -110, open: false },
-            Fake::Ft8 { freq, tx } => ModeLive::Ft8 { freq, rssi: -105, si4732: freq < 2_400_000, loading: 255, tx },
+            Fake::Ft8 { freq, tx } => ModeLive::Ft8 { freq, rssi: -105, si4732: freq < 2_400_000, loading: 255, tx, tx_done: 0 },
         };
         // Transmit: speech, the mic level wandering 30-85%.
         if self.live.tx.keyed {

@@ -358,6 +358,7 @@ struct Radio {
     ft8: Option<ft8::Ft8On>,
     #[cfg(feature = "tx")]
     ft8_tx: Option<ft8::Ft8TxRun>,
+    ft8_tx_done: u8,
     /// HF-31, BCR-18: an SI4732 seek running (HF mode's or FM broadcast's), polled by the tick (MODE-7: no command
     /// waits for it).
     seek: Option<SiSeek>,
@@ -905,6 +906,7 @@ pub async fn task() {
         ft8: None,
         #[cfg(feature = "tx")]
         ft8_tx: None,
+        ft8_tx_done: 0,
         seek: None,
         counter: None,
         tsearch: None,

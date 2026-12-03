@@ -369,21 +369,23 @@ fn dt_is_tenths_from_the_nominal_half_second() {
     assert_eq!(&b, b"+0.0");
 }
 
-/// The list really is not inside the App, and `Ft8Live` stays under 1 KB of RAM.
+/// The list really is not inside the App, `Ft8` stays <= 16 B, and `Ft8Live` (with `Ft8Engine`) stays <= 2 KB.
 #[test]
 fn the_list_is_not_in_the_app() {
     let n = core::mem::size_of::<crate::App>();
     assert!(n <= 2440, "App is {n} bytes");
     assert!(core::mem::size_of::<Ft8>() <= 16, "the screen state is {} bytes", core::mem::size_of::<Ft8>());
-    assert!(core::mem::size_of::<Ft8Live>() <= 1024, "Ft8Live is {} bytes", core::mem::size_of::<Ft8Live>());
+    assert!(core::mem::size_of::<Ft8Live>() <= 2048, "Ft8Live is {} bytes", core::mem::size_of::<Ft8Live>());
     let _ = Buf::<4>::new();
 }
 
-/// PTT1 (`PTT_A`) launches the fixed PoC frame inside `0..5.0 s`, rewrites the slot title to `TX`, appends
-/// `TX 1500 CQ BG7NZL OL63`, pauses DSP until `13.14 s`, and refuses after `5.0 s` or on receive-only bands.
+/// PTT1 (`PTT_A`) requires configured callsign, toggles CQ Even/Odd by current slot parity (launches inside
+/// `0..5.0 s`, schedules next same-parity slot when `>= 5.0 s`), rewrites title to `TX`, pauses DSP until
+/// `13.14 s`, and `PTT2` (`PTT_B`) cycles Auto `OFF -> RES -> FULL -> PRE -> OFF`.
 #[test]
 fn ptt1_tx_poc_window_title_row_and_recovery() {
-    use ferrite_core::ft8tx::{set_chunk, unpack_tone, FT8_AUDIO_HZ, FT8_PACKED_BYTES, FT8_POC_TEXT, FT8_TONES};
+    use ferrite_core::ft8qso::{AutoLevel, CqState};
+    use ferrite_core::ft8tx::{set_chunk, unpack_tone, FT8_AUDIO_HZ, FT8_PACKED_BYTES, FT8_TONES};
     use ferrite_core::keys::{PTT_A, PTT_B};
 
     let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
@@ -402,12 +404,19 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
     app.key_up(Key::Ptt(PTT_A), now + 50, &s);
     assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Waiting for clock"));
 
-    // Stamp UTC 1_800_000_000 (exact 15 s boundary: 00:00:00). Still on 20 m (< 18 MHz): refuses.
+    // Stamp UTC 1_800_000_000 (exact 15 s even boundary: 00:00:00). Empty callsign refuses first.
     now = 2_000;
     app.tick(now, &live, &s);
     app.sat_clock(Some(1_800_000_000), false, None);
     now += 100;
     app.tick(now, &live, &s);
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 50, &s);
+    assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Set callsign"));
+
+    // Configure callsign and manual grid OL63. Still on 20 m (< 18 MHz): refuses.
+    app.set_callsign(b"BG7NZL");
+    app.set.ft8_grid = crate::settings::Text(*b"OL63\0\0");
     app.key_down(Key::Ptt(PTT_A), now, &s);
     app.key_up(Key::Ptt(PTT_A), now + 50, &s);
     assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Receive only here"));
@@ -422,7 +431,6 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
     }
     while app.pop_cmd().is_some() {}
 
-    // Past 5.0 s into the slot (5_200 ms after 2_000 ms stamp): PTT1 refuses.
     let drain_tx_cmds = |app: &mut crate::App| -> bool {
         let mut any = false;
         while let Some(c) = app.pop_cmd() {
@@ -432,26 +440,38 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
         }
         any
     };
+
+    // Past 5.0 s into even slot (5_200 ms): PTT1 arms CQ EVEN for the next even slot (does not TX immediately).
     now = 2_000 + 5_200;
     app.tick(now, &live, &s);
     app.key_down(Key::Ptt(PTT_A), now, &s);
     app.key_up(Key::Ptt(PTT_A), now + 50, &s);
-    assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Past 5s window"));
-    assert!(!drain_tx_cmds(&mut app));
+    assert!(!drain_tx_cmds(&mut app), "past 5s defers to next same-parity slot");
+    assert_eq!(s.data().ft8().unwrap().cq_state().0, CqState::Even);
+    assert_eq!(s.data().ft8().unwrap().auto_level(), AutoLevel::Res);
 
-    // Advance to the next 15 s slot (+15.0 s + 1.2 s = 17_200 ms -> 1_200 ms into slot).
+    // Pressing PTT1 again turns CQ OFF.
+    app.key_down(Key::Ptt(PTT_A), now + 100, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 150, &s);
+    assert_eq!(s.data().ft8().unwrap().cq_state().0, CqState::Off);
+
+    // PTT2 cycles Auto: RES -> FULL -> PRE -> OFF (note PTT1 had set RES).
+    app.key_down(Key::Ptt(PTT_B), now + 200, &s);
+    app.key_up(Key::Ptt(PTT_B), now + 240, &s);
+    assert_eq!(s.data().ft8().unwrap().auto_level(), AutoLevel::Full);
+    app.key_down(Key::Ptt(PTT_B), now + 300, &s);
+    app.key_up(Key::Ptt(PTT_B), now + 340, &s);
+    assert_eq!(s.data().ft8().unwrap().auto_level(), AutoLevel::Pre);
+    app.key_down(Key::Ptt(PTT_B), now + 400, &s);
+    app.key_up(Key::Ptt(PTT_B), now + 440, &s);
+    assert_eq!(s.data().ft8().unwrap().auto_level(), AutoLevel::Off);
+
+    // Advance to the next 15 s odd slot (+15.0 s + 1.2 s = 16_200 ms -> 1_200 ms into slot).
     now = 2_000 + 16_200;
     app.tick(now, &live, &s);
     let _ = drain_tx_cmds(&mut app);
 
-    // PTT2 (`PTT_B`) and external `Key::PTT` are ignored.
-    for k in [Key::Ptt(PTT_B), Key::PTT] {
-        app.key_down(k, now, &s);
-        app.key_up(k, now + 40, &s);
-        assert!(!drain_tx_cmds(&mut app));
-    }
-
-    // PTT1 launches TX!
+    // PTT1 inside 0..5.0 s launches CQ ODD immediately!
     app.key_down(Key::Ptt(PTT_A), now, &s);
     app.key_up(Key::Ptt(PTT_A), now + 40, &s);
 
@@ -468,14 +488,14 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
         }
     }
     assert_eq!(tone_chunks, 6);
-    let want_payload = encode_message(FT8_POC_TEXT, &mut uft8::NoHash).unwrap();
+    let want_payload = encode_message("CQ BG7NZL OL63", &mut uft8::NoHash).unwrap();
     let mut want_tones = [0u8; FT8_TONES];
     uft8::encode_tones(&want_payload, &mut want_tones);
     for (i, &wt) in want_tones.iter().enumerate() {
         assert_eq!(unpack_tone(&packed, i), wt, "tone {i}");
     }
     assert!(cmds.iter().any(|c| matches!(c, RadioCmd::TxPlan { tx: 5_031_450, confirmed: false, .. })));
-    assert!(cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 1_200, audio_hz: FT8_AUDIO_HZ }));
+    assert!(cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 1_200, audio_hz: FT8_AUDIO_HZ, power: 0 }));
 
     // DSP claim is paused during TX; list has rewritten title to TX and added TX 1500 CQ BG7NZL OL63.
     assert!(app.ft8_dsp_cfg(&live, &s).is_none());
@@ -490,7 +510,7 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
     match ft8_list.at(ft8_list.len() - 1) {
         Some(ft8::Item::Tx { hz, text, len }) => {
             assert_eq!(hz, 1_500);
-            assert_eq!(&text[..len as usize], FT8_POC_TEXT.as_bytes());
+            assert_eq!(&text[..len as usize], b"CQ BG7NZL OL63");
         }
         other => panic!("expected TX line, got {other:?}"),
     }
@@ -524,7 +544,8 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
         other => panic!("expected new RX title, got {other:?}"),
     }
 
-    // Starting another TX and pressing BACK cancels TX without leaving the FT8 screen.
+    // Cancel CQ, start another TX and pressing BACK cancels TX without leaving the FT8 screen.
+    ft8_list.cancel_all();
     while app.pop_cmd().is_some() {}
     app.key_down(Key::Ptt(PTT_A), now, &s);
     app.key_up(Key::Ptt(PTT_A), now + 40, &s);
@@ -536,5 +557,133 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
     while let Some(c) = app.pop_cmd() {
         cancel_cmds.push(c);
     }
-    assert!(cancel_cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 }));
+    assert!(cancel_cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0, power: 0 }));
+}
+
+/// Long OK opens the 5-row FT8 settings page (Grid / TX offset / Hold offset / Power / Records),
+/// short OK selects a heard row for a sticky QSO, and `tx_done` commits the QSO to persistent Records.
+#[test]
+fn settings_click_qso_commit_and_records_screen() {
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    app.radio.tx_built = true;
+    app.set_callsign(b"BG7NZL");
+    app.set.ft8_grid = crate::settings::Text(*b"OL63\0\0");
+    let s = Sample::new();
+    let mut live = LiveAll::default();
+    let mut now = 1_000u32;
+
+    app.open(Dest::Ft8);
+    app.sat_clock(Some(1_800_000_000), false, None);
+    now += 100;
+    app.tick(now, &live, &s);
+    // Move to 10m (index 6: 28.074 MHz).
+    for _ in 0..4 {
+        app.key_down(Key::Right, now, &s);
+        now += 50;
+        app.key_up(Key::Right, now, &s);
+        now += 50;
+        app.tick(now, &live, &s);
+    }
+
+    // Prime `tx_done` counter.
+    live.mode = ferrite_core::msg::ModeLive::Ft8 { freq: 2_807_400, rssi: -100, si4732: false, loading: 255, tx: false, tx_done: 0 };
+    app.tick(now, &live, &s);
+
+    // Long OK opens FT8 settings page (`opt == 1`).
+    app.key_down(Key::Menu, now, &s);
+    now += 700;
+    app.tick(now, &live, &s);
+    app.key_up(Key::Menu, now, &s);
+    assert!(matches!(app.screen(), Screen::Ft8(v) if v.opt == 1), "Long OK opens settings");
+
+    // Step down to TX offset (row 2) and bump +50 Hz -> 1550 Hz.
+    app.key_down(Key::Down, now + 50, &s);
+    app.key_up(Key::Down, now + 100, &s);
+    app.key_down(Key::Right, now + 150, &s);
+    app.key_up(Key::Right, now + 200, &s);
+    assert_eq!(app.set.ft8_tx_hz, 1550);
+
+    // Step down to Hold offset (row 3) and toggle On -> Off (back to Off so reply follows peer Hz).
+    app.key_down(Key::Down, now + 250, &s);
+    app.key_up(Key::Down, now + 300, &s);
+    app.key_down(Key::Menu, now + 350, &s);
+    app.key_up(Key::Menu, now + 400, &s);
+    assert!(app.set.ft8_hold_tx);
+    app.key_down(Key::Menu, now + 450, &s);
+    app.key_up(Key::Menu, now + 500, &s);
+    assert!(!app.set.ft8_hold_tx);
+
+    // Step down to Power (row 4): Right moves Low -> Mid, # returns to Low.
+    app.key_down(Key::Down, now + 510, &s);
+    app.key_up(Key::Down, now + 520, &s);
+    assert_eq!(app.set.ft8_power, 0);
+    app.key_down(Key::Right, now + 530, &s);
+    app.key_up(Key::Right, now + 540, &s);
+    assert_eq!(app.set.ft8_power, 1, "Power steps Low to Mid");
+    app.key_down(Key::Hash, now + 545, &s);
+    app.key_up(Key::Hash, now + 548, &s);
+    assert_eq!(app.set.ft8_power, 0, "# resets Power to Low");
+
+    // Exit settings back to live monitor.
+    app.key_down(Key::Exit, now + 550, &s);
+    app.key_up(Key::Exit, now + 600, &s);
+    assert!(matches!(app.screen(), Screen::Ft8(v) if v.opt == 0));
+
+    // Receive `BG7NZL K1ABC -12` at 1320 Hz in even slot 0, then click OK on it!
+    let p_rep = encode_message("BG7NZL K1ABC -12", &mut uft8::NoHash).unwrap();
+    app.ft8_heard(&s, &p_rep, 13_200, -8, 6, 0);
+    // Advance into odd slot 1 (+15.5 s from stamp at 1_000 -> 16_500 ms, 500 ms into odd slot).
+    now = 1_000 + 15_500;
+    app.tick(now, &live, &s);
+    // Highlight the heard row (second-to-last, above the new odd slot title).
+    app.key_down(Key::Up, now + 20, &s);
+    app.key_up(Key::Up, now + 40, &s);
+    // Click OK -> follows peer Hz 1320 (Hold Off) and transmits `K1ABC BG7NZL R-08` immediately in odd slot!
+    app.key_down(Key::Menu, now + 60, &s);
+    app.key_up(Key::Menu, now + 80, &s);
+    assert_eq!(app.set.ft8_tx_hz, 1320, "Hold Off follows peer audio Hz");
+    assert!(matches!(app.screen(), Screen::Ft8(v) if v.tx));
+
+    // Hardware finishes 79 symbols (`tx_done: 0 -> 1`): commits `R-08`, upserts unfinished QSO (doubtful=true).
+    now += 13_200;
+    live.mode = ferrite_core::msg::ModeLive::Ft8 { freq: 2_807_400, rssi: -100, si4732: false, loading: 255, tx: false, tx_done: 1 };
+    app.tick(now, &live, &s);
+    assert_eq!(s.data().ft8_qsos(), 1);
+    let q_unfin = s.data().ft8_qso(0).unwrap();
+    assert!(q_unfin.doubtful);
+    assert_eq!(q_unfin.peer_call.as_str(), "K1ABC");
+    assert_eq!(q_unfin.rst_sent, -8);
+    assert_eq!(q_unfin.rst_rcvd, -12);
+
+    // Next even slot receives `BG7NZL K1ABC RR73` -> completes QSO in place (`doubtful=false`) on slot end!
+    now = 1_000 + 30_500;
+    app.tick(now, &live, &s);
+    let p_rr73 = encode_message("BG7NZL K1ABC RR73", &mut uft8::NoHash).unwrap();
+    app.ft8_heard(&s, &p_rr73, 13_200, -6, 6, 0);
+    now = 1_000 + 45_200;
+    app.tick(now, &live, &s);
+    assert_eq!(s.data().ft8_qsos(), 1, "completed QSO updated in place");
+    let q_done = s.data().ft8_qso(0).unwrap();
+    assert!(!q_done.doubtful);
+    assert_eq!(q_done.stage, 5);
+
+    // Follow-up `73` finishes on air (`tx_done: 1 -> 2`) -> bumps stage to 6!
+    now += 13_200;
+    live.mode = ferrite_core::msg::ModeLive::Ft8 { freq: 2_807_400, rssi: -100, si4732: false, loading: 255, tx: false, tx_done: 2 };
+    app.tick(now, &live, &s);
+    assert_eq!(s.data().ft8_qso(0).unwrap().stage, 6);
+
+    // Open settings -> row 5 Records -> list & detail view.
+    app.key_down(Key::Menu, now + 50, &s);
+    now += 750;
+    app.tick(now, &live, &s);
+    app.key_up(Key::Menu, now, &s);
+    app.key_down(Key::Digit(5), now + 50, &s);
+    app.key_up(Key::Digit(5), now + 80, &s);
+    app.key_down(Key::Menu, now + 100, &s);
+    app.key_up(Key::Menu, now + 130, &s);
+    assert!(matches!(app.screen(), Screen::Ft8Records(r) if !r.detail));
+    app.key_down(Key::Menu, now + 160, &s);
+    app.key_up(Key::Menu, now + 190, &s);
+    assert!(matches!(app.screen(), Screen::Ft8Records(r) if r.detail));
 }

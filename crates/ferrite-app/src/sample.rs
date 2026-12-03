@@ -262,6 +262,8 @@ pub struct Sample {
     pub acars: crate::acars::AcarsLive,
     /// FT8 pure receive: decoded lines since power-on (empty until something is heard).
     pub ft8: crate::ft8::Ft8Live,
+    /// In-memory FT8 QSO records for simulator & unit tests (newest first).
+    ft8_qsos: core::cell::RefCell<([ferrite_core::ft8qso::Ft8Qso; 32], usize)>,
 }
 
 /// A channel's position as set since: its number and the position (None: cleared).
@@ -354,6 +356,7 @@ impl Sample {
             no_positions: Cell::new(false),
             acars: crate::acars::AcarsLive::new(),
             ft8: crate::ft8::Ft8Live::new(),
+            ft8_qsos: core::cell::RefCell::new(([ferrite_core::ft8qso::Ft8Qso::EMPTY; 32], 0)),
         }
     }
 
@@ -572,6 +575,19 @@ impl Data for Sample {
 
     fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
         Some(&self.ft8)
+    }
+
+    fn ft8_qsos(&self) -> u16 {
+        self.ft8_qsos.borrow().1 as u16
+    }
+
+    fn ft8_qso(&self, i: u16) -> Option<ferrite_core::ft8qso::Ft8Qso> {
+        let g = self.ft8_qsos.borrow();
+        let n = g.1;
+        if (i as usize) >= n {
+            return None;
+        }
+        Some(g.0[n - 1 - i as usize])
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
@@ -833,6 +849,46 @@ impl Data for Sample {
             Op::PagerName(i, n) => self.pager_names.get(i as usize).map(|c| c.set(n)).is_some(),
             Op::AcarsOwn(own) => {
                 self.acars_own.set(own);
+                true
+            }
+            Op::PutFt8Qso(q) => {
+                let mut g = self.ft8_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                let b_id = ferrite_core::ft8qso::band_id(q.freq);
+                if let Some(pos) = (0..*n).rev().find(|&i| {
+                    arr[i].start_time == q.start_time
+                        && ferrite_core::ft8qso::band_id(arr[i].freq) == b_id
+                        && ferrite_core::ft8qso::ieq(arr[i].my_call.as_bytes(), q.my_call.as_bytes())
+                        && ferrite_core::ft8qso::ieq(arr[i].peer_call.as_bytes(), q.peer_call.as_bytes())
+                }) {
+                    let old = arr[pos];
+                    let mut m = q;
+                    m.stage = m.stage.max(old.stage);
+                    m.doubtful = old.doubtful && q.doubtful;
+                    if m.my_grid == [0; 4] {
+                        m.my_grid = old.my_grid;
+                    }
+                    if m.peer_grid == [0; 4] {
+                        m.peer_grid = old.peer_grid;
+                    }
+                    if m.tx_hz == 0 {
+                        m.tx_hz = old.tx_hz;
+                    }
+                    if m.rx_hz == 0 {
+                        m.rx_hz = old.rx_hz;
+                    }
+                    if m.end_time < old.end_time {
+                        m.end_time = old.end_time;
+                    }
+                    arr[pos] = m;
+                } else {
+                    if *n == arr.len() {
+                        arr.copy_within(1.., 0);
+                        *n -= 1;
+                    }
+                    arr[*n] = q;
+                    *n += 1;
+                }
                 true
             }
             Op::NewPreset => match self.presets.iter().find(|p| p.get().is_none()) {

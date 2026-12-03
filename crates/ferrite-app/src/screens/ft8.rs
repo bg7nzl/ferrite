@@ -1,19 +1,22 @@
-//! FT8 monitor and minimal TX PoC (MENU 0 3 9): a fixed dial, three decoders, and `PTT1` pure-carrier
-//! Vernier transmit (`CQ BG7NZL OL63`, Low power, within the first 5 s of a 15 s UTC slot). Leaving sends
-//! the radio back to normal receive.
+//! FT8 monitor, `ft8d`-aligned QSO control, and settings page (MENU 0 3 9).
+//!
+//! - `PTT1` (`PTT_A`): toggle CQ Even/Odd matching the current slot's parity (Auto → RES, 12 repeats).
+//! - `PTT2` (`PTT_B`): cycle Auto level (`OFF → RES → FULL → PRE → OFF`).
+//! - Short `OK`: select highlighted decoded row to start a manual sticky QSO (`on_user_message`).
+//! - Long `OK`: open FT8 settings (`Grid`, `TX offset`, `Hold offset`, `Power`, `Records`).
 
 use super::lists::{mhz_text, Cursor};
+use super::opts::OPTS_ROW_H;
 use super::shared::*;
+use super::text::TextFor;
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::ft8::{self, Heard, Item};
 use crate::keys::{KeyEvent, Press};
 use crate::{App, Screen};
-use ferrite_core::freq::mhz;
-use ferrite_core::ft8tx::{pack_tones, FT8_AUDIO_HZ, FT8_MAX_START_MS, FT8_POC_TEXT, FT8_TONES};
-use ferrite_core::keys::{Key, PTT_A};
+use ferrite_core::ft8qso::{parse_rx_text, TX_DELTA_MAX_HZ, TX_DELTA_MIN_HZ};
+use ferrite_core::keys::{Key, PTT_A, PTT_B};
 use ferrite_core::msg::{Ft8Mode, RadioCmd};
-use ferrite_core::txplan;
 use ferrite_ui::assets::*;
 use ferrite_ui::gfx::*;
 use ferrite_ui::panel::Panel;
@@ -24,6 +27,26 @@ use ufmt::uwrite;
 const ROWS: u16 = 13;
 const ROW_H: i32 = 18;
 const LIST_Y: i32 = 52;
+
+/// `ft8d`-aligned row colours (`ft8.html` / `MainScreen.kt`).
+const BG_TX: u16 = rgb565(0x3B, 0x30, 0x10);
+const BG_TO_ME: u16 = rgb565(0x16, 0x4A, 0x22);
+const BG_WK_CALL: u16 = rgb565(0x1E, 0x88, 0xE5);
+const BG_WK_GRID: u16 = rgb565(0x2E, 0x7D, 0x32);
+const BG_WK_NEW: u16 = rgb565(0x7B, 0x1F, 0xA2);
+const BG_SLOT_ODD: u16 = rgb565(0x16, 0x1B, 0x26);
+const WHITE: u16 = rgb565(0xFF, 0xFF, 0xFF);
+
+const OPT_ROWS: [(&str, &str); 5] = [
+    ("Grid", "4-char locator, or blank for GPS"),
+    ("TX offset", "Base audio tone (100-2600 Hz)"),
+    ("Hold offset", "Off follows reply; On holds TX Hz"),
+    ("Power", "Low, Mid or High on 18 MHz and up"),
+    ("Records", "Saved FT8 QSO log"),
+];
+
+/// TX-9 names for [`crate::settings::Settings::ft8_power`].
+const POWER_NAMES: [&str; 3] = ["Low", "Mid", "High"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ft8 {
@@ -40,6 +63,8 @@ pub struct Ft8 {
     pub primed: bool,
     /// An FT8 frame was launched in `slot` and has not yet finished or been cancelled.
     pub tx: bool,
+    /// `0` = live monitor; `1..=5` = FT8 settings page row (fills the struct's alignment pad: 16 B total).
+    pub opt: u8,
     pub cur: Cursor,
 }
 
@@ -54,6 +79,7 @@ impl Ft8 {
             slot: 0,
             primed: false,
             tx: false,
+            opt: 0,
             cur: Cursor { sel: 0, top: 0 },
         }
     }
@@ -93,74 +119,33 @@ fn put(app: &mut App, s: Ft8) {
     app.screen = Screen::Ft8(s);
 }
 
-/// `PTT1` (`PTT_A`) launches the fixed FT8 PoC frame when inside the 0..5 s slot window on a `>= 18 MHz` band.
-/// `PTT2` and the external PTT are ignored.
+/// `PTT1` (`PTT_A`) toggles CQ Even/Odd for the current slot parity; `PTT2` (`PTT_B`) cycles Auto `OFF/RES/FULL/PRE`.
 pub(crate) fn on_ptt(s: Ft8, app: &mut App, ptt: u8, down: bool, data: &dyn crate::data::Data) {
-    if !down || ptt != PTT_A || app.qmenu.is_some() || app.remote_tx_refused() {
+    if !down || s.opt != 0 || app.qmenu.is_some() || app.remote_tx_refused() {
         return;
     }
-    if s.tx {
-        return;
+    match ptt {
+        PTT_A => ft8::on_ptt_a(s, app, data),
+        PTT_B => ft8::on_ptt_b(app, data),
+        _ => {}
     }
-    if !app.radio.tx_built {
-        app.show_toast(b"FT8", b"Receive-only build", false);
-        return;
-    }
-    if app.sat_now().is_none() {
-        app.show_toast(b"FT8", b"Waiting for clock", false);
-        return;
-    }
-    let (freq, _) = ft8::band(s.band);
-    if freq < mhz(18) {
-        app.show_toast(b"FT8", b"Receive only here", false);
-        return;
-    }
-    if app.radio.keyed.is_some() || app.radio.data_keyed {
-        app.show_toast(b"FT8", b"In progress", false);
-        return;
-    }
-    if app.radio.batt_cut {
-        app.show_toast(b"FT8", b"Low battery", false);
-        return;
-    }
-    let tx_f = freq + u32::from(FT8_AUDIO_HZ) / 10;
-    if let Err(r) = txplan::check(tx_f, app.set.tx_region(), app.set.extend_tx) {
-        app.show_toast(b"FT8", super::transmit::short(r).as_bytes(), false);
-        return;
-    }
-    let (sec, ms) = ft8::utc_clock(app, data);
-    let elapsed_ms = (sec % 15) * 1000 + u32::from(ms);
-    if elapsed_ms >= u32::from(FT8_MAX_START_MS) {
-        app.show_toast(b"FT8", b"Past 5s window", false);
-        return;
-    }
-    let Ok(payload) = uft8::encode_message(FT8_POC_TEXT, &mut uft8::NoHash) else {
-        return;
-    };
-    let mut tones = [0u8; FT8_TONES];
-    uft8::encode_tones(&payload, &mut tones);
-    let chunks = pack_tones(&tones);
-    for (i, c) in chunks.iter().enumerate() {
-        app.out.push(RadioCmd::Ft8Tones { chunk: i as u8, packed: *c });
-    }
-    let region = txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
-    app.out.push(RadioCmd::TxPlan { tx: tx_f, region, extend: app.set.extend_tx, confirmed: false });
-    app.out.push(RadioCmd::Ft8Tx { elapsed_ms: elapsed_ms as u16, audio_hz: FT8_AUDIO_HZ });
-    app.radio.lease_at = app.now;
-    put(app, Ft8 { tx: true, seq: s.seq.wrapping_add(1), ..s });
-    if let Some(live) = data.ft8() {
-        live.new_slot();
-    }
-    ft8::record_tx(app, data, FT8_AUDIO_HZ, FT8_POC_TEXT.as_bytes());
 }
 
-fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
+fn on_key(s: Ft8, app: &mut App, e: KeyEvent, st: &impl ChannelStore) {
     use Press::*;
+    let data = st.data();
+    if s.opt != 0 {
+        on_opt_key(s, app, e, st);
+        return;
+    }
     match (e.key, e.press) {
         (Key::Up | Key::Down, Short | Repeat) => on_knob(s, app, if e.key == Key::Up { -1 } else { 1 }, data),
         (Key::Left | Key::Right, Short | Repeat) => {
             if s.tx {
-                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 });
+                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0, power: 0 });
+            }
+            if let Some(live) = data.ft8() {
+                live.cancel_all();
             }
             let d = if e.key == Key::Left { -1 } else { 1 };
             let band = (s.band as i32 + d).rem_euclid(ft8::BANDS.len() as i32) as u8;
@@ -169,6 +154,9 @@ fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
             ft8::bump_seq(app, data);
             ft8::retitle(app, data);
             send_rx(app);
+        }
+        (Key::Menu, Short) => {
+            ft8::on_click_row(s, app, data);
         }
         (Key::Hash, Short) => {
             let mode = match s.mode {
@@ -184,7 +172,6 @@ fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
                 app.show_toast(b"FT8", b"Full band", false);
             } else {
                 let win = (s.win + 1) % ft8::WINDOWS.len() as u8;
-                // A new centre must not keep the previous window's rows (two centres in one waterfall).
                 put(app, Ft8 { win, ..s });
                 ft8::bump_seq(app, data);
             }
@@ -197,15 +184,26 @@ fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
         (Key::Digit(0), Short) => {
             if let Some(live) = data.ft8() {
                 live.clear();
+                if !s.tx {
+                    live.cancel_all();
+                }
             }
             put(app, Ft8 { cur: Cursor::default(), ..s });
             ft8::bump_seq(app, data);
         }
         (Key::Exit, Short) => {
             if s.tx {
-                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 });
+                app.out.push(RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0, power: 0 });
+                if let Some(live) = data.ft8() {
+                    live.cancel_all();
+                }
                 put(app, Ft8 { tx: false, ..s });
                 ft8::bump_seq(app, data);
+            } else if data.ft8().is_some_and(|l| l.has_pending_or_target()) {
+                if let Some(live) = data.ft8() {
+                    live.cancel_all();
+                }
+                app.show_toast(b"FT8", b"Stopped", false);
             } else {
                 app.back();
             }
@@ -214,7 +212,71 @@ fn on_key(s: Ft8, app: &mut App, e: KeyEvent, data: &dyn crate::data::Data) {
     }
 }
 
+fn on_opt_key(s: Ft8, app: &mut App, e: KeyEvent, st: &impl ChannelStore) {
+    use Press::*;
+    let n = OPT_ROWS.len() as u8;
+    match (e.key, e.press) {
+        (Key::Up, Short | Repeat) => put(app, Ft8 { opt: if s.opt > 1 { s.opt - 1 } else { n }, ..s }),
+        (Key::Down, Short | Repeat) => put(app, Ft8 { opt: if s.opt < n { s.opt + 1 } else { 1 }, ..s }),
+        (Key::Left | Key::Right, Short | Repeat) => {
+            opt_step(app, s.opt, if e.key == Key::Right { 1 } else { -1 });
+        }
+        (Key::Digit(0), Short) => {
+            put(app, Ft8 { opt: 0, ..s });
+            app.open(super::nav::Dest::Advanced);
+        }
+        (Key::Digit(d), Short) if d >= 1 && d <= n => put(app, Ft8 { opt: d, ..s }),
+        (Key::Hash, Short) => match s.opt {
+            1 => {
+                app.set.ft8_grid = crate::settings::Text::EMPTY;
+                app.show_toast(b"FT8 grid", b"Auto (GPS)", false);
+            }
+            2 => app.set.ft8_tx_hz = 1500,
+            3 => app.set.ft8_hold_tx = false,
+            4 => app.set.ft8_power = 0,
+            _ => {}
+        },
+        (Key::Menu, Short) => match s.opt {
+            1 => {
+                app.text = TextFor::GridFt8.current(app, st);
+                app.open_screen(Screen::Text(super::text::Text::new(TextFor::GridFt8)));
+            }
+            2 => opt_step(app, 2, 1),
+            3 => app.set.ft8_hold_tx = !app.set.ft8_hold_tx,
+            4 => opt_step(app, 4, 1),
+            5 => {
+                let next = super::ft8_rec::open(app);
+                app.open_screen(next);
+            }
+            _ => {}
+        },
+        (Key::Exit, Short) => put(app, Ft8 { opt: 0, ..s }),
+        _ => {}
+    }
+}
+
+fn opt_step(app: &mut App, row: u8, d: i32) {
+    match row {
+        2 => {
+            let v = (i32::from(app.set.ft8_tx_hz) + d * 50).clamp(i32::from(TX_DELTA_MIN_HZ), i32::from(TX_DELTA_MAX_HZ));
+            app.set.ft8_tx_hz = v as u16;
+        }
+        3 => app.set.ft8_hold_tx = !app.set.ft8_hold_tx,
+        4 => {
+            let n = POWER_NAMES.len() as i32;
+            app.set.ft8_power = (i32::from(app.set.ft8_power.min(2)) + d).rem_euclid(n) as u8;
+        }
+        _ => {}
+    }
+}
+
 fn on_knob(s: Ft8, app: &mut App, d: i32, data: &dyn crate::data::Data) {
+    if s.opt != 0 {
+        let n = OPT_ROWS.len() as i32;
+        let next = ((s.opt as i32 - 1 + d).rem_euclid(n) + 1) as u8;
+        put(app, Ft8 { opt: next, ..s });
+        return;
+    }
     let n = data.ft8().map_or(0, |l| l.len());
     if n == 0 {
         return;
@@ -223,11 +285,16 @@ fn on_knob(s: Ft8, app: &mut App, d: i32, data: &dyn crate::data::Data) {
     put(app, Ft8 { cur, ..s });
 }
 
-fn draw(s: Ft8, app: &mut App, lcd: &mut dyn Panel, cx_live: &ferrite_core::msg::LiveAll, data: &dyn crate::data::Data) {
+fn draw(s: Ft8, app: &mut App, lcd: &mut impl Panel, cx_live: &ferrite_core::msg::LiveAll, data: &dyn crate::data::Data) {
+    // Monitor (false) and settings (true) are the two pages; moving `s.opt` within 1..=5 must NOT clear the page.
+    app.page(lcd, s.opt != 0);
+    if s.opt != 0 {
+        draw_opts(s, app, lcd, data);
+        return;
+    }
     let (freq, name) = ft8::band(s.band);
     let clock = app.sat_now().is_some();
     let (sec, _) = ft8::utc_clock(app, data);
-    // No status-bar clock: the bar stays empty. The decoder may still be turning on the boot clock.
     let slot_s = if clock { (sec % 15) as u8 } else { 0 };
     let tx_on = s.tx || ft8::tx_live(cx_live);
     let live = data.ft8();
@@ -236,15 +303,89 @@ fn draw(s: Ft8, app: &mut App, lcd: &mut dyn Panel, cx_live: &ferrite_core::msg:
     let mode = s.mode as u8;
     let patch = ft8::patch_pct(cx_live);
     let rssi = ft8::rssi(cx_live);
-    if app.dirty(R_TOP, Mix::new().h(&s.band).h(&mode).h(&s.lsb).h(&s.win).h(&patch).h(&rssi).h(&tx_on).get()) {
-        draw_head(lcd, s, freq, name, cx_live, tx_on);
+    let auto_lvl = live.map_or(0u8, |l| l.auto_level() as u8);
+    if app.dirty(
+        R_TOP,
+        Mix::new()
+            .h(&s.band)
+            .h(&mode)
+            .h(&s.lsb)
+            .h(&s.win)
+            .h(&patch)
+            .h(&rssi)
+            .h(&tx_on)
+            .h(&auto_lvl)
+            .h(&ver)
+            .get(),
+    ) {
+        draw_head(lcd, s, freq, name, cx_live, live, tx_on);
     }
     if app.dirty(R_NOTE, Mix::new().h(&slot_s).h(&tx_on).get()) {
         paint_bar(lcd, slot_s, tx_on);
     }
     if app.dirty(R_ROW, Mix::new().h(&s.cur.sel).h(&s.cur.top).h(&n).h(&ver).h(&clock).get()) {
-        draw_rows(lcd, s, live, n, clock);
+        draw_rows(lcd, s, app, live, n, clock);
     }
+}
+
+#[inline(never)]
+fn draw_opts(s: Ft8, app: &mut App, lcd: &mut dyn Panel, data: &dyn crate::data::Data) {
+    let qso_n = data.ft8_qsos();
+    let mut vals = [Buf::<16>::new(); OPT_ROWS.len()];
+    // Row 1: Grid
+    if !app.set.ft8_grid.is_empty() {
+        vals[0].set(app.set.ft8_grid.as_bytes());
+    } else if let Some(g) = ft8::effective_grid4(app, data) {
+        vals[0].push(b"Auto ");
+        vals[0].push(&g);
+    } else {
+        vals[0].set(b"None");
+    }
+    // Row 2: TX offset
+    let _ = uwrite!(vals[1], "{} Hz", app.set.ft8_tx_hz);
+    // Row 3: Hold offset
+    vals[2].set(if app.set.ft8_hold_tx { b"On" } else { b"Off" });
+    // Row 4: Power
+    vals[3].set(POWER_NAMES[app.set.ft8_power as usize % POWER_NAMES.len()].as_bytes());
+    // Row 5: Records count
+    let _ = uwrite!(vals[4], "{}", qso_n);
+
+    // Draw rows directly (zero off-screen band buffer on the main stack while FT8 DSP runs every 8 ms).
+    let sel = s.opt.saturating_sub(1);
+    for i in 0..OPT_ROWS.len() {
+        let selected = i as u8 == sel;
+        let label = OPT_ROWS[i].0.as_bytes();
+        let val = vals[i].as_bytes();
+        if app.dirty(R_ROW + i, Mix::new().h(&selected).h(&label).h(&val).get()) {
+            draw_opt_row(lcd, 23 + OPTS_ROW_H * i as i32, i as u8 + 1, label, val, selected);
+        }
+    }
+    let full_i = OPT_ROWS.len();
+    if app.dirty(R_ROW + full_i, Mix::new().h(&0u8).get()) {
+        draw_opt_row(lcd, 23 + OPTS_ROW_H * full_i as i32, 0, b"Full menu", b">", false);
+    }
+    let help = OPT_ROWS[sel as usize % OPT_ROWS.len()].1;
+    let y = super::opts::opts_help_y(OPT_ROWS.len());
+    if app.dirty(R_HELP, Mix::new().h(&s.opt).get()) {
+        lcd.fill(0, y, 240, 56, BG);
+        lcd.fill(8, y, 224, 1, LINE);
+        lcd.text4(8, y + 18, b"FT8 SETTINGS", &UI_12, BLUE, BG);
+        lcd.text4(8, y + 36, help.as_bytes(), &UI_12, SUB, BG);
+    }
+}
+
+fn draw_opt_row(lcd: &mut dyn Panel, y: i32, num: u8, name: &[u8], val: &[u8], sel: bool) {
+    let bg = if sel { BLUE } else { BG };
+    let fg = if sel { BLUE_FG } else { TEXT };
+    let sub = if sel { BLUE_FG } else { SUB };
+    let base = y + OPTS_ROW_H / 2 + 6;
+    lcd.fill(0, y, 240, OPTS_ROW_H - 1, bg);
+    lcd.fill(0, y + OPTS_ROW_H - 1, 240, 1, LINE);
+    let digit = [b'0' + (num % 10)];
+    lcd.text4(9, base, &digit, &UI_14, sub, bg);
+    lcd.text4(26, base, name, &UI_14, fg, bg);
+    let vw = text4_width(val, &UI_14);
+    lcd.text4(232 - vw, base, val, &UI_14, sub, bg);
 }
 
 fn bar_w(slot_s: u8) -> i32 {
@@ -262,44 +403,68 @@ fn paint_bar(lcd: &mut dyn Panel, slot_s: u8, tx: bool) {
     }
 }
 
-fn draw_head(lcd: &mut dyn Panel, s: Ft8, freq: u32, name: &str, live: &ferrite_core::msg::LiveAll, tx: bool) {
+fn draw_head(
+    lcd: &mut dyn Panel,
+    s: Ft8,
+    freq: u32,
+    name: &str,
+    live_all: &ferrite_core::msg::LiveAll,
+    live: Option<&ft8::Ft8Live>,
+    tx: bool,
+) {
     lcd.fill(0, 20, 240, 24, BG);
     let mut left = Buf::<28>::new();
-    if let Some(pct) = ft8::patch_pct(live) {
+    let mut armed = false;
+    if let Some(pct) = ft8::patch_pct(live_all) {
         let _ = uwrite!(left, "Patch {}%", pct);
     } else {
         let mut f = Buf::<16>::new();
         mhz_text(freq, &mut f);
         left.push(f.as_bytes());
-        left.push(if s.lsb { b" LSB " } else { b" USB " });
+        left.push(b" ");
         left.push(name.as_bytes());
         if tx {
             left.push(b" TX");
-        } else if let Some(rssi) = ft8::rssi(live) {
-            let _ = uwrite!(left, " {}", rssi as i32);
+        } else {
+            let mut arm = Buf::<16>::new();
+            if live.is_some_and(|l| l.arm_badge(&mut arm)) {
+                left.push(b" ");
+                left.push(arm.as_bytes());
+                armed = true;
+            } else if let Some(rssi) = ft8::rssi(live_all) {
+                let _ = uwrite!(left, " {}", rssi as i32);
+            }
         }
     }
-    let badge = badge(s);
+    let badge = badge(s, live);
     let bw = text4_width(badge.as_bytes(), &UI_12);
-    lcd.text4(8, 36, ferrite_ui::widgets::fit(left.as_bytes(), &UI_12, 220 - bw), &UI_12, if tx { RED } else { TEXT }, BG);
+    let lc = if tx { RED } else if armed { AMBER } else { TEXT };
+    lcd.text4(8, 36, ferrite_ui::widgets::fit(left.as_bytes(), &UI_12, 220 - bw), &UI_12, lc, BG);
     lcd.text4(232 - bw, 36, badge.as_bytes(), &UI_12, BLUE, BG);
 }
 
-fn badge(s: Ft8) -> Buf<12> {
+fn badge(s: Ft8, live: Option<&ft8::Ft8Live>) -> Buf<16> {
     let mut b = Buf::new();
     match s.mode {
         Ft8Mode::Stream => b.set(b"STRM"),
         Ft8Mode::Wide => {
-            let _ = uwrite!(b, "WIDE {}", ft8::center_hz(s.win));
+            let _ = uwrite!(b, "W{}", ft8::center_hz(s.win) / 100);
         }
         Ft8Mode::Zoom => {
-            let _ = uwrite!(b, "ZOOM {}", ft8::center_hz(s.win));
+            let _ = uwrite!(b, "Z{}", ft8::center_hz(s.win) / 100);
+        }
+    }
+    if let Some(l) = live {
+        let lvl = l.auto_level();
+        if lvl != ferrite_core::ft8qso::AutoLevel::Off {
+            b.push(b" ");
+            b.push(lvl.short().as_bytes());
         }
     }
     b
 }
 
-fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16, clock: bool) {
+fn draw_rows(lcd: &mut dyn Panel, s: Ft8, app: &App, live: Option<&ft8::Ft8Live>, n: u16, clock: bool) {
     if n == 0 {
         lcd.fill(0, LIST_Y, 240, ROW_H * ROWS as i32, BG);
         let t: &[u8] = if clock { b"Listening..." } else { b"Waiting for clock" };
@@ -307,6 +472,7 @@ fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16, c
         lcd.text4(x, LIST_Y + 16, t, &UI_12, SUB, BG);
         return;
     }
+    let my_call = app.set.callsign.as_bytes();
     for row in 0..ROWS {
         let y = LIST_Y + row as i32 * ROW_H;
         let i = s.cur.top.saturating_add(row);
@@ -316,7 +482,7 @@ fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16, c
         }
         match live.and_then(|l| l.at(i)) {
             Some(Item::Title(text, len)) => paint_title(lcd, y, &text[..len as usize], i == s.cur.sel),
-            Some(Item::Heard(h)) => paint_row(lcd, y, &h, i == s.cur.sel),
+            Some(Item::Heard(h)) => paint_row(lcd, y, &h, my_call, i == s.cur.sel),
             Some(Item::Tx { hz, text, len }) => paint_tx(lcd, y, hz, &text[..len as usize], i == s.cur.sel),
             None => lcd.fill(0, y, 240, ROW_H, BG),
         }
@@ -332,9 +498,12 @@ fn paint_title(lcd: &mut dyn Panel, y: i32, text: &[u8], sel: bool) {
 }
 
 fn paint_tx(lcd: &mut dyn Panel, y: i32, hz: u16, text: &[u8], sel: bool) {
-    let bg = if sel { BLUE } else { BG };
-    let fg = if sel { BLUE_FG } else { RED };
+    let bg = if sel { BLUE } else { BG_TX };
+    let fg = if sel { BLUE_FG } else { AMBER };
     lcd.fill(0, y, 240, ROW_H - 1, bg);
+    if sel {
+        lcd.fill(0, y, 3, ROW_H - 1, AMBER);
+    }
     lcd.fill(0, y + ROW_H - 1, 240, 1, LINE);
     let mut line = Buf::<48>::new();
     let _ = uwrite!(line, "TX {} ", hz);
@@ -342,33 +511,99 @@ fn paint_tx(lcd: &mut dyn Panel, y: i32, hz: u16, text: &[u8], sel: bool) {
     lcd.text4(8, y + 13, ferrite_ui::widgets::fit(line.as_bytes(), &UI_12, 224), &UI_12, fg, bg);
 }
 
-fn paint_row(lcd: &mut dyn Panel, y: i32, h: &Heard, sel: bool) {
-    let bg = if sel { BLUE } else { BG };
-    let fg = if sel {
-        BLUE_FG
-    } else if h.is_cq() {
-        GREEN
-    } else if h.snr < 0 {
-        AMBER
+/// `ft8d`-aligned row colours (`listTone()`) + odd/even slot stripe + call/grid/text strikethrough.
+fn paint_row(lcd: &mut dyn Panel, y: i32, h: &Heard, my_call: &[u8], sel: bool) {
+    let (tone_bg, tone_fg) = if h.to_me {
+        (BG_TO_ME, WHITE)
+    } else if h.call_worked && !h.grid_worked && h.has_grid {
+        (BG_WK_CALL, WHITE)
+    } else if !h.call_worked && h.grid_worked {
+        (BG_WK_GRID, WHITE)
+    } else if !h.call_worked && !h.grid_worked {
+        (BG_WK_NEW, WHITE)
     } else {
-        TEXT
+        (if h.odd { BG_SLOT_ODD } else { BG }, SUB)
     };
+    let bg = if sel { BLUE } else { tone_bg };
+    let fg = if sel { BLUE_FG } else { tone_fg };
     lcd.fill(0, y, 240, ROW_H - 1, bg);
+    if sel {
+        // Keep a 3 px semantic colour bar on the left so the worked/to-me tone stays visible under selection.
+        lcd.fill(0, y, 3, ROW_H - 1, tone_bg);
+    }
     lcd.fill(0, y + ROW_H - 1, 240, 1, LINE);
-    let mut line = Buf::<48>::new();
+
+    let mut prefix = Buf::<24>::new();
     let mut dt = [0u8; 4];
     ft8::dt_text(h.dt, &mut dt);
-    line.push(&dt);
-    line.push(b" ");
+    prefix.push(&dt);
+    prefix.push(b" ");
     let sn = h.snr.clamp(-99, 99);
-    line.push(if sn < 0 { b"-" } else { b"+" });
+    prefix.push(if sn < 0 { b"-" } else { b"+" });
     let a = sn.unsigned_abs();
     if a < 10 {
-        line.push(b"0");
+        prefix.push(b"0");
     }
-    let _ = uwrite!(line, "{} {} ", a, h.hz);
+    let _ = uwrite!(prefix, "{} {} ", a, h.hz);
+
+    let mut line = Buf::<48>::new();
+    line.push(prefix.as_bytes());
+    let text_off = line.len();
     line.push(h.text());
-    lcd.text4(8, y + 13, ferrite_ui::widgets::fit(line.as_bytes(), &UI_12, 224), &UI_12, fg, bg);
+    let fitted = ferrite_ui::widgets::fit(line.as_bytes(), &UI_12, 224);
+    lcd.text4(8, y + 13, fitted, &UI_12, fg, bg);
+
+    // Draw horizontal strikethroughs matching `ft8.html` (`both` = whole text, `call_worked` = call, `grid_worked` = grid).
+    let both = h.call_worked && h.grid_worked;
+    let y_mid = y + 9;
+    if fitted.len() > text_off {
+        let text_x = 8 + text4_width(&fitted[..text_off], &UI_12);
+        let vis_text = &fitted[text_off..];
+        if both {
+            let w = text4_width(vis_text, &UI_12);
+            if w > 0 {
+                lcd.fill(text_x, y_mid, w, 1, fg);
+            }
+        } else if h.call_worked || h.grid_worked {
+            let meta = parse_rx_text(my_call, h.text(), h.snr, h.hz);
+            if h.call_worked && !meta.call_de.is_empty() {
+                strike_token(lcd, text_x, y_mid, vis_text, meta.call_de.as_bytes(), fg);
+            }
+            if h.grid_worked && meta.has_grid {
+                strike_token(lcd, text_x, y_mid, vis_text, &meta.grid, fg);
+            }
+        }
+    }
+}
+
+fn strike_token(lcd: &mut dyn Panel, base_x: i32, y_mid: i32, vis_text: &[u8], tok: &[u8], fg: u16) {
+    if tok.is_empty() || vis_text.len() < tok.len() {
+        return;
+    }
+    let mut i = 0usize;
+    while i < vis_text.len() {
+        while i < vis_text.len() && vis_text[i] == b' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < vis_text.len() && vis_text[i] != b' ' {
+            i += 1;
+        }
+        let word = &vis_text[start..i];
+        let bare = if word.len() >= 2 && word[0] == b'<' && word[word.len() - 1] == b'>' {
+            &word[1..word.len() - 1]
+        } else {
+            word
+        };
+        if ferrite_core::ft8qso::ieq(bare, tok) {
+            let x0 = base_x + text4_width(&vis_text[..start], &UI_12);
+            let w = text4_width(word, &UI_12);
+            if w > 0 {
+                lcd.fill(x0, y_mid, w, 1, fg);
+            }
+            return;
+        }
+    }
 }
 
 impl View for Ft8 {
@@ -384,8 +619,21 @@ impl View for Ft8 {
         true
     }
 
+    /// MENU-25: hold OK opens FT8 settings (`opt = 1`) unless transmitting.
+    fn options(self, app: &mut App) -> bool {
+        if self.opt != 0 {
+            return true;
+        }
+        if self.tx {
+            app.show_toast(b"FT8", b"In progress", false);
+            return true;
+        }
+        put(app, Ft8 { opt: 1, ..self });
+        true
+    }
+
     fn key(self, app: &mut App, e: KeyEvent, st: &impl ChannelStore) {
-        on_key(self, app, e, st.data());
+        on_key(self, app, e, st);
     }
 
     fn knob(self, app: &mut App, d: i32, st: &impl ChannelStore) {
@@ -399,6 +647,10 @@ impl View for Ft8 {
     }
 
     fn hints(self, _: &App) -> Hints {
-        Hints::new(&[(ARROWS_LR, "Band"), ("#", "Mode"), ("*", "Win/SB")])
+        if self.opt != 0 {
+            Hints::new(&[("OK", "Edit"), ("#", "Reset"), ("BACK", "Close")])
+        } else {
+            Hints::new(&[(ARROWS_LR, "Band"), ("OK", "Reply/Set"), ("*", "Win/SB")])
+        }
     }
 }

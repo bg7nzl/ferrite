@@ -7,11 +7,12 @@
 //!
 //! It holds the parts of layout 3 Ferrite uses (decision 333): the low part, from the layout header to the end of
 //! the packet mailbox, the high part, the event log and the scratch ring, and the SPI parts' slots in the boot
-//! screens region (decision 335: the logo and the terminal's templates), and the airline table (ACARS-6). The rest of the 4 MB reads erased and
+//! screens region (decision 335: the logo and the terminal's templates), the airline table (ACARS-6), and the FT8 QSO
+//! log. The rest of the 4 MB reads erased and
 //! refuses writes (a link's raw write there fails in the simulator).
 
 use crate::{Nor, NorError, Result, SECTOR};
-use ferrite_core::layout::{AIRLINES, EVENT_LOG, MAILBOX, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
+use ferrite_core::layout::{AIRLINES, EVENT_LOG, FT8_QSO, MAILBOX, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
 
 /// The low part: the chip from 0 to the end of the packet mailbox.
 pub const LOW: usize = MAILBOX.end as usize;
@@ -21,7 +22,9 @@ pub const HIGH: core::ops::Range<u32> = EVENT_LOG.start..SCRATCH_RING.end;
 pub const PARTS: core::ops::Range<u32> = SCREENS.start..SCREENS.start + 0x1_0000;
 /// The airline table (ACARS-6), after the parts' slots.
 const AIR_AT: usize = LOW + (HIGH.end - HIGH.start) as usize + (PARTS.end - PARTS.start) as usize;
-pub const SIZE: usize = AIR_AT + (AIRLINES.end - AIRLINES.start) as usize;
+/// The FT8 QSO log, after the airline table. Kept in the live chip, not in the saved image.
+const FT8_AT: usize = AIR_AT + (AIRLINES.end - AIRLINES.start) as usize;
+pub const SIZE: usize = FT8_AT + (FT8_QSO.end - FT8_QSO.start) as usize;
 /// What the simulator keeps between runs ([`SimFlash::image`]): the low part and the event log (not the scratch
 /// ring, empty whenever nothing is being written).
 pub const IMAGE_LEN: usize = LOW + (EVENT_LOG.end - EVENT_LOG.start) as usize;
@@ -58,6 +61,7 @@ impl SimFlash {
             a if HIGH.contains(&a) => Some(LOW + (a - HIGH.start) as usize),
             a if PARTS.contains(&a) => Some(LOW + (HIGH.end - HIGH.start) as usize + (a - PARTS.start) as usize),
             a if AIRLINES.contains(&a) => Some(AIR_AT + (a - AIRLINES.start) as usize),
+            a if FT8_QSO.contains(&a) => Some(FT8_AT + (a - FT8_QSO.start) as usize),
             _ => None,
         }
     }

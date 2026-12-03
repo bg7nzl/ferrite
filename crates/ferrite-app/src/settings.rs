@@ -384,6 +384,15 @@ pub struct Settings {
     /// 0 7 1 2 (DISP-18.2): the Colour theme's colour, an index into [`COLORS`]. Stored at the record's end: an
     /// older record reads 0, Terminal.
     pub theme_color: u8,
+    /// FT8 manual grid override (4 or 6 chars; empty falls back to GPS/fixed or gridless).
+    pub ft8_grid: Text<6>,
+    /// FT8 TX base audio offset (Hz, 100..=2600, default 1500).
+    pub ft8_tx_hz: u16,
+    /// FT8 Hold TX offset: `false` (default, matching `ft8d`) follows reply audio Hz; `true` keeps `ft8_tx_hz`.
+    pub ft8_hold_tx: bool,
+    /// FT8 TX power (TX-9): 0 Low, 1 Mid, 2 High. Default Low, the level FT8 keyed at before this choice.
+    /// Stored at the record's end: an older record reads 0.
+    pub ft8_power: u8,
 }
 
 /// 0 7 9's choices, seconds (0 never; MENU-28) and names. 30 s by default.
@@ -638,6 +647,10 @@ impl Settings {
         kiss_via: 2,
         resume_tool: 0,
         theme_color: 0,
+        ft8_grid: Text::EMPTY,
+        ft8_tx_hz: 1500,
+        ft8_hold_tx: false,
+        ft8_power: 0,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
@@ -692,6 +705,12 @@ impl Settings {
         }
         if self.local as usize >= crate::local::RANGES.len() {
             self.local = Self::DEFAULT.local; // CHAN-34
+        }
+        if self.ft8_tx_hz < ferrite_core::ft8qso::TX_DELTA_MIN_HZ || self.ft8_tx_hz > ferrite_core::ft8qso::TX_DELTA_MAX_HZ {
+            self.ft8_tx_hz = Self::DEFAULT.ft8_tx_hz;
+        }
+        if self.ft8_power > 2 {
+            self.ft8_power = Self::DEFAULT.ft8_power;
         }
         if self.sat_min_el as usize >= SAT_MIN_EL.len() {
             self.sat_min_el = SAT_MIN_EL_START; // SAT-22
