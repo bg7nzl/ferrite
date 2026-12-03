@@ -156,8 +156,12 @@ struct DecodeScratch {
     ldpc: Ldpc,
     heap: [Candidate; HEAP],
     seen: [[u8; 10]; SEEN],
+    step_off: i16,
     heap_len: u8,
     seen_len: u8,
+    step_stage: u8,
+    step_sub: u8,
+    step_idx: u8,
 }
 
 /// Capture DSP and the decoder, one phase at a time.
@@ -439,6 +443,21 @@ impl WaterfallReceiver {
         }
     }
 
+    /// Begin a stepped waterfall decode. Follow with [`Self::decode_step`] until it returns `false`.
+    pub fn start_decode(&mut self) {
+        self.enter_decode();
+        // SAFETY: `enter_decode` just switched to and zeroed `DecodeScratch`.
+        unsafe {
+            (*self.scratch.decode).step_off = -9;
+        }
+    }
+
+    /// Run one bounded unit of waterfall search or LDPC decode. Returns `true` while work remains.
+    #[inline]
+    pub fn decode_step(&mut self, mut emit: impl FnMut(WaterfallHit)) -> bool {
+        self.decode_step_with(&mut emit)
+    }
+
     /// Search the waterfall and emit each new CRC-checked payload.
     ///
     /// `emit` runs synchronously and must not call back into this receiver. Stronger sync scores
@@ -446,20 +465,78 @@ impl WaterfallReceiver {
     /// underneath can still decode.
     #[inline]
     pub fn decode(&mut self, mut emit: impl FnMut(WaterfallHit)) {
-        self.decode_with(&mut emit);
+        self.start_decode();
+        while self.decode_step_with(&mut emit) {}
     }
 
-    fn decode_with(&mut self, emit: &mut dyn FnMut(WaterfallHit)) {
-        self.enter_decode();
-        self.find_candidates();
-        self.decode_heap(emit);
-        // Pass 1 mutes every station it emits. A second search on that waterfall pulls weak
-        // signals out from under the strong ones. `seen` stays, so a payload is not emitted twice.
-        let again = unsafe { (*self.scratch.decode).seen_len } > 0;
-        if again {
-            unsafe { (*self.scratch.decode).heap_len = 0 };
-            self.find_candidates();
-            self.decode_heap(emit);
+    fn decode_step_with(&mut self, emit: &mut dyn FnMut(WaterfallHit)) -> bool {
+        if self.phase != PHASE_DECODE {
+            self.start_decode();
+        }
+        // `-9` is about `DT = -2.1 s`. The upper end lets the last data symbols fall off the
+        // 14.24 s capture; `soft_llr` writes erasures there, and Costas scoring still wants 12 tones.
+        let max_off = (self.hops as i16) / 2 - 68;
+        if max_off < -9 {
+            unsafe { (*self.scratch.decode).step_stage = 4 };
+            return false;
+        }
+        let (stage, sym_offset, time_sub, idx, len, seen_len) = unsafe {
+            let dec = &*self.scratch.decode;
+            (
+                dec.step_stage,
+                dec.step_off,
+                dec.step_sub,
+                usize::from(dec.step_idx),
+                usize::from(dec.heap_len).min(HEAP),
+                dec.seen_len,
+            )
+        };
+        match stage {
+            0 | 2 => {
+                if sym_offset > max_off {
+                    let _ = self.sort_heap();
+                    unsafe {
+                        let dec = &mut *self.scratch.decode;
+                        dec.step_idx = 0;
+                        dec.step_stage = stage + 1;
+                    }
+                    return true;
+                }
+                self.search_offset(sym_offset, time_sub);
+                unsafe {
+                    let dec = &mut *self.scratch.decode;
+                    if time_sub == 0 {
+                        dec.step_sub = 1;
+                    } else {
+                        dec.step_sub = 0;
+                        dec.step_off = sym_offset + 1;
+                    }
+                }
+                true
+            }
+            1 | 3 => {
+                if idx >= len {
+                    // Pass 1 mutes every station it emits. A second search on that waterfall pulls weak
+                    // signals out from under the strong ones. `seen` stays, so a payload is not emitted twice.
+                    if stage == 1 && seen_len > 0 {
+                        unsafe {
+                            let dec = &mut *self.scratch.decode;
+                            dec.heap_len = 0;
+                            dec.step_off = -9;
+                            dec.step_sub = 0;
+                            dec.step_idx = 0;
+                            dec.step_stage = 2;
+                        }
+                        return true;
+                    }
+                    unsafe { (*self.scratch.decode).step_stage = 4 };
+                    return false;
+                }
+                unsafe { (*self.scratch.decode).step_idx = (idx + 1) as u8 };
+                self.decode_one(idx, emit);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -636,37 +713,27 @@ impl WaterfallReceiver {
         self.wf[hop] = packed;
     }
 
-    fn find_candidates(&mut self) {
-        // `-9` is about `DT = -2.1 s`. The upper end lets the last data symbols fall off the
-        // 14.24 s capture; `soft_llr` writes erasures there, and `sync_metrics` still wants 12 tones.
-        let max_off = (self.hops as i16) / 2 - 68;
-        if max_off < -9 {
+    #[inline(never)]
+    fn search_offset(&mut self, sym_offset: i16, time_sub: u8) {
+        let mut score = [0i16; WF_BINS * 2];
+        if !self.search_scores(sym_offset, time_sub, &mut score) {
             return;
         }
         let steps = self.freq_steps();
-        for sym_offset in -9..=max_off {
-            for time_sub in 0..2u8 {
-                let mut score = [i16::MIN; WF_BINS * 2];
-                for pos in 0..steps {
-                    let (bin, freq_sub) = self.pos_bin(pos);
-                    score[pos] = self.sync_metrics(sym_offset, time_sub, bin, freq_sub);
-                }
-                for pos in 0..steps {
-                    if score[pos] < self.min_score {
-                        continue;
-                    }
-                    let left = if pos == 0 { i16::MIN } else { score[pos - 1] };
-                    let right = if pos + 1 >= steps { i16::MIN } else { score[pos + 1] };
-                    if score[pos] > left && score[pos] >= right {
-                        let (bin, freq_sub) = self.pos_bin(pos);
-                        self.consider(Candidate {
-                            score: score[pos],
-                            sym_offset,
-                            bin: bin as u8,
-                            time_sub: time_sub | (freq_sub << 7),
-                        });
-                    }
-                }
+        for pos in 0..steps {
+            if score[pos] < self.min_score {
+                continue;
+            }
+            let left = if pos == 0 { i16::MIN } else { score[pos - 1] };
+            let right = if pos + 1 >= steps { i16::MIN } else { score[pos + 1] };
+            if score[pos] > left && score[pos] >= right {
+                let (bin, freq_sub) = self.pos_bin(pos);
+                self.consider(Candidate {
+                    score: score[pos],
+                    sym_offset,
+                    bin: bin as u8,
+                    time_sub: time_sub | (freq_sub << 7),
+                });
             }
         }
     }
@@ -716,32 +783,29 @@ impl WaterfallReceiver {
         }
     }
 
-    fn decode_heap(&mut self, emit: &mut dyn FnMut(WaterfallHit)) {
-        let len = self.sort_heap();
+    fn decode_one(&mut self, index: usize, emit: &mut dyn FnMut(WaterfallHit)) {
         let iters = self.max_iters;
-        for index in 0..len {
-            // SAFETY: decode phase. `heap` is not aliased with `wf`. The candidate is copied out
-            // before `Ldpc::decode` borrows the scratch.
-            let cand = unsafe { (*self.scratch.decode).heap[index] };
-            let llr = self.soft_llr(&cand);
-            let found = unsafe { (*self.scratch.decode).ldpc.decode(&llr, iters) };
-            let Some(payload) = found else {
-                continue;
-            };
-            if !self.remember(&payload) {
-                continue;
-            }
-            let mut tones = [0u8; FT8_NN];
-            encode_tones(&payload, &mut tones);
-            let snr_db = self.snr_and_mute(&cand, &tones);
-            emit(WaterfallHit {
-                payload,
-                freq_hz_tenths: self.freq_tenths(cand.bin, cand.time_sub >> 7),
-                start_hop: cand.sym_offset * 2 + i16::from(cand.time_sub & 1),
-                sync_score: cand.score,
-                snr_db,
-            });
+        // SAFETY: decode phase. `heap` is not aliased with `wf`. The candidate is copied out
+        // before `Ldpc::decode` borrows the scratch.
+        let cand = unsafe { (*self.scratch.decode).heap[index] };
+        let llr = self.soft_llr(&cand);
+        let found = unsafe { (*self.scratch.decode).ldpc.decode(&llr, iters) };
+        let Some(payload) = found else {
+            return;
+        };
+        if !self.remember(&payload) {
+            return;
         }
+        let mut tones = [0u8; FT8_NN];
+        encode_tones(&payload, &mut tones);
+        let snr_db = self.snr_and_mute(&cand, &tones);
+        emit(WaterfallHit {
+            payload,
+            freq_hz_tenths: self.freq_tenths(cand.bin, cand.time_sub >> 7),
+            start_hop: cand.sym_offset * 2 + i16::from(cand.time_sub & 1),
+            sync_score: cand.score,
+            snr_db,
+        });
     }
 
     fn sort_heap(&mut self) -> usize {
@@ -767,23 +831,33 @@ impl WaterfallReceiver {
         true
     }
 
-    /// Costas contrast, `total * 8 / diffs`, or [`i16::MIN`] when fewer than 12 sync symbols
-    /// fall inside the capture.
+    /// Costas contrast across every frequency step of one `(sym_offset, time_sub)`, or `false`
+    /// when fewer than 12 sync symbols fall inside the capture.
     ///
-    /// Frequency contrast is the worst neighbour, `2 * (expected - max(tone ± 1))`. Averaging
-    /// both neighbours scores a Hann skirt above the tone itself: `(S - 0) + (S - P)` beats
-    /// `(P - S) + (P - S)` once `S` is only 6 dB down. The worst neighbour is negative on every
-    /// skirt symbol, so the search can peak-pick `score` directly.
-    fn sync_metrics(&self, sym_offset: i16, time_sub: u8, base: usize, freq_sub: u8) -> i16 {
-        let stride = self.stride();
-        let extra = if freq_sub == 1 && stride == 1 { 1 } else { 0 };
-        if base + 7 * stride + extra >= WF_BINS {
-            return i16::MIN;
-        }
+    /// Unpacks each active hop row once (including Wide's half-bin blend) instead of re-unpacking
+    /// nibbles per bin, keeping leaf loops in zero-wait flash on the radio.
+    /// Frequency contrast is the worst neighbour, `2 * (expected - max(tone ± 1))`.
+    #[inline(never)]
+    fn search_scores(&self, sym_offset: i16, time_sub: u8, score: &mut [i16; WF_BINS * 2]) -> bool {
         let hops = self.hops as i16;
-        let mut total = 0i32;
-        let mut diffs = 0i32;
         let mut symbols = 0i32;
+        for m in 0..3 {
+            for k in 0..7 {
+                let sym = (36 * m + k) as i16;
+                let hop = (sym_offset + sym) * 2 + i16::from(time_sub);
+                if hop >= 0 && hop < hops {
+                    symbols += 1;
+                }
+            }
+        }
+        if symbols < 12 {
+            return false;
+        }
+        let steps = self.freq_steps();
+        score[..steps].fill(0);
+        let mut diffs = 0i32;
+        let mut cur = [0i16; WF_BINS * 2];
+        let mut aux = [0i16; WF_BINS * 2];
         for m in 0..3 {
             for k in 0..7 {
                 let sym = (36 * m + k) as i16;
@@ -791,44 +865,75 @@ impl WaterfallReceiver {
                 if hop < 0 || hop >= hops {
                     continue;
                 }
-                symbols += 1;
-                let tone = usize::from(COSTAS[k]);
                 let hop_u = hop as usize;
-                let expected = self.tone_level(hop_u, base, self.air_tone(tone), stride, freq_sub);
-                let mut neighbor = i16::MIN;
-                let mut have = false;
-                if tone > 0 {
-                    neighbor = self.tone_level(hop_u, base, self.air_tone(tone - 1), stride, freq_sub);
-                    have = true;
-                }
-                if tone < 7 {
-                    let right = self.tone_level(hop_u, base, self.air_tone(tone + 1), stride, freq_sub);
-                    if !have || right > neighbor {
-                        neighbor = right;
+                self.unpack_hop(hop_u, &mut cur);
+                let tone = usize::from(COSTAS[k]);
+                let exp_off = 2 * self.air_tone(tone);
+                let (l_off, r_off) = match (tone > 0, tone < 7) {
+                    (true, true) => (2 * self.air_tone(tone - 1), 2 * self.air_tone(tone + 1)),
+                    (true, false) => {
+                        let l = 2 * self.air_tone(tone - 1);
+                        (l, l)
                     }
-                    have = true;
+                    (false, true) => {
+                        let r = 2 * self.air_tone(tone + 1);
+                        (r, r)
+                    }
+                    (false, false) => (0, 0),
+                };
+                let has_prev = k > 0 && hop >= 2;
+                let has_next = k < 6 && hop + 2 < hops;
+                diffs += 2 + i32::from(has_prev) + i32::from(has_next);
+                for pos in 0..steps {
+                    let expected = cur[pos + exp_off];
+                    let neighbor = cur[pos + l_off].max(cur[pos + r_off]);
+                    score[pos] += 2 * (expected - neighbor);
                 }
-                if have {
-                    total += 2 * (i32::from(expected) - i32::from(neighbor));
-                    diffs += 2;
+                if has_prev {
+                    self.unpack_hop(hop_u - 2, &mut aux);
+                    for pos in 0..steps {
+                        score[pos] += cur[pos + exp_off] - aux[pos + exp_off];
+                    }
                 }
-                if k > 0 && hop >= 2 {
-                    let prev = self.tone_level(hop_u - 2, base, self.air_tone(tone), stride, freq_sub);
-                    total += i32::from(expected) - i32::from(prev);
-                    diffs += 1;
-                }
-                if k < 6 && hop + 2 < hops {
-                    let next = self.tone_level((hop as usize) + 2, base, self.air_tone(tone), stride, freq_sub);
-                    total += i32::from(expected) - i32::from(next);
-                    diffs += 1;
+                if has_next {
+                    self.unpack_hop(hop_u + 2, &mut aux);
+                    for pos in 0..steps {
+                        score[pos] += cur[pos + exp_off] - aux[pos + exp_off];
+                    }
                 }
             }
         }
-        if symbols < 12 || diffs <= 0 {
-            return i16::MIN;
+        if diffs <= 0 {
+            return false;
         }
-        let score = (total * 8) / diffs;
-        score.clamp(i32::from(i16::MIN + 1), i32::from(i16::MAX)) as i16
+        for pos in 0..steps {
+            let s = (i32::from(score[pos]) * 8) / diffs;
+            score[pos] = s.clamp(i32::from(i16::MIN + 1), i32::from(i16::MAX)) as i16;
+        }
+        true
+    }
+
+    fn unpack_hop(&self, hop: usize, out: &mut [i16; WF_BINS * 2]) {
+        let packed = &self.wf[hop];
+        if self.mode == WaterfallMode::Wide {
+            for b in 0..WF_PACK {
+                let byte = packed[b];
+                out[4 * b] = UNCOMPAND[usize::from(byte >> 4)];
+                out[4 * b + 2] = UNCOMPAND[usize::from(byte & 0x0f)];
+            }
+            for b in 0..(WF_BINS - 1) {
+                let a = out[2 * b];
+                let c = out[2 * b + 2];
+                let lo = a.min(c);
+                out[2 * b + 1] = ((i32::from(a) + i32::from(c) + 2 * i32::from(lo)) / 4) as i16;
+            }
+        } else {
+            for b in 0..WF_PACK {
+                let byte = packed[b];
+                out[2 * b] = UNCOMPAND[usize::from(byte >> 4)];
+                out[2 * b + 1] = UNCOMPAND[usize::from(byte & 0x0f)];
+            }
+        }
     }
 
     fn soft_llr(&self, cand: &Candidate) -> [i8; LDPC_N] {

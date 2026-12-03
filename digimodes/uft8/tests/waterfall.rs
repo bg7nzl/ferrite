@@ -147,6 +147,33 @@ fn weak_signal_half_bin_off_grid() {
 }
 
 #[test]
+fn strong_and_weak_stepped_matches_batch() {
+    let strong_amp = 8_000.0;
+    let weak_amp = strong_amp * 10f64.powf((-15.0 - 30.0) / 20.0);
+    let stations = [
+        Station::new("CQ DX BG7NZL OL63", 1_250.0, 0.4, strong_amp),
+        Station::new("K1ABC BG7NZL FN42", 1_650.0, 0.9, weak_amp),
+    ];
+    let pcm = synthesize(&stations, Some(30.0), 15.0);
+    let batch = decode_mode(WaterfallMode::Wide, 1_500, &pcm, false);
+
+    let mut rx = WaterfallReceiver::new();
+    rx.init_in_place();
+    rx.set_mode(WaterfallMode::Wide);
+    rx.set_center_hz(1_500);
+    rx.push_24k(&pcm);
+    let mut stepped = Vec::new();
+    let mut steps = 0usize;
+    rx.start_decode();
+    while rx.decode_step(|hit| stepped.push(hit)) {
+        steps += 1;
+        assert!(steps < 500, "decode_step did not terminate");
+    }
+    assert!(steps > 60, "expected incremental steps, got {steps}");
+    assert_eq!(stepped, batch);
+}
+
+#[test]
 fn pure_noise_decodes_nothing() {
     let mut pcm = vec![0.0; (15.0 * FS) as usize];
     add_awgn(&mut pcm, 2_000.0, 0.0, 0xA11CE);
