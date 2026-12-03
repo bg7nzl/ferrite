@@ -4,7 +4,7 @@
 //! module only does what it is told. [`Bk4829::tx_on`] keys the chip on the frequency already set;
 //! [`Bk4829::tx_off`] takes it out of transmit (receive is the next tune's).
 
-use crate::{dcs_codeword, int, reg, tone_word, Bk4829, Bus, Fsk};
+use crate::{dcs_codeword, int, reg, tone_word, Bk4829, Bus, Fsk, VernierCache, VernierTune};
 
 /// REG_30 values stock uses for transmit: VCO calibration, PLL, PA gain, transmit DSP, with the microphone ADC
 /// (voice) or with the AF DAC (tones and data, microphone off).
@@ -74,6 +74,24 @@ impl<B: Bus> Bk4829<B> {
     pub fn tx_start(&mut self) {
         self.write(reg::POWER, 0);
         self.bus.delay_us(TX_ON_GAP_US);
+    }
+
+    /// Re-latch `REG_38` / `REG_39` / `REG_3B` while already keyed by pulsing `REG_30` through 0 and back to its
+    /// active word (recalibrating the VCO). Does nothing when `REG_30` is 0.
+    pub fn tx_relock(&mut self) {
+        let p = self.read(reg::POWER);
+        if p != 0 {
+            self.write(reg::POWER, 0);
+            self.write(reg::POWER, p);
+        }
+    }
+
+    /// Step to `mhz` (millihertz) while keyed: resolves and writes `REG_38`, `REG_39` and `REG_3B` via `cache`,
+    /// then pulses `REG_30` ([`Bk4829::tx_relock`]) so the PLL locks to the new frequency.
+    pub fn tx_set_freq_mhz(&mut self, mhz: u64, base_3b: u16, cache: &mut VernierCache) -> VernierTune {
+        let t = self.set_freq_mhz(mhz, base_3b, cache);
+        self.tx_relock();
+        t
     }
 
     /// Out of transmit as stock's unkey leaves it (0x0801D224, TX audit F4): PA control off, then REG_30 = 0. The

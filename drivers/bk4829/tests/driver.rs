@@ -233,6 +233,10 @@ fn receive_never_keys() {
     let mut bk = Bk4829::new(&mut r);
     bk.init();
     bk.set_freq(446_006_250);
+    let mut vc = bk4829::VernierCache::new();
+    bk.set_freq_mhz(144_175_506_250, 22_656, &mut vc);
+    let _ = bk.xtal();
+    bk.set_xtal(22_656);
     bk.rx_on();
     bk.bandwidth(Bandwidth::Wide);
     bk.af_out(AfOut::Tone);
@@ -435,6 +439,37 @@ mod tx {
             [(0x3F, 0x8000), (0x59, 0xA028), (0x59, 0x2028), (0x5F, 0x1234), (0x5F, 0x5678), (0x59, 0x2828), (0x02, 0), (0x3F, 0), (0x59, 0x2028)]
         );
     }
+
+    #[test]
+    fn vernier_tx_step_and_relock() {
+        let mut r = Regs::new();
+        let mut vc = bk4829::VernierCache::new();
+        let base_3b = 22_656u16;
+        let mhz = 50_314_506_250u64;
+
+        // Unkeyed (REG_30 == 0): tx_relock does not pulse REG_30.
+        Bk4829::new(&mut r).tx_relock();
+        assert!(r.writes.is_empty());
+
+        Bk4829::new(&mut r).tx_on(Source::Tones, false);
+        r.writes.clear();
+
+        let t = Bk4829::new(&mut r).tx_set_freq_mhz(mhz, base_3b, &mut vc);
+        assert_eq!(
+            r.writes,
+            [
+                (0x38, t.freq_word as u16),
+                (0x39, (t.freq_word >> 16) as u16),
+                (0x3B, t.reg3b),
+                (0x30, 0),
+                (0x30, 0xC3FA),
+            ]
+        );
+
+        let mut bk = Bk4829::new(&mut r);
+        bk.set_xtal(base_3b);
+        assert_eq!(bk.xtal(), base_3b);
+    }
 }
 
 /// TSRCH-3: REG_68's CTCSS reading at the BK4829's scale (88.5 Hz read 87.3 at the BK4819's 20.64888): rounded to
@@ -585,4 +620,119 @@ fn zero_if_register_enter_and_leave() {
     }
     assert_eq!(r.regs[reg::IF as usize], bk4829::IF_NORMAL);
     assert_eq!(r.regs[reg::AFC as usize], bk4829::AFC_RESET);
+}
+
+#[test]
+fn vernier_across_bk4829_bands() {
+    use bk4829::vernier::{MAX_FREQ_MHZ, MAX_FREQ_WORD};
+    use bk4829::{vernier_alpha_mhz, vernier_solve};
+
+    assert_eq!(vernier_alpha_mhz(28_074_000), 5_398);
+    assert_eq!(vernier_alpha_mhz(144_174_000), 27_725);
+    assert_eq!(vernier_alpha_mhz(432_174_000), 83_110);
+    assert_eq!(vernier_alpha_mhz(1_300_000_000), 250_000);
+
+    let base_3b = 22_656u16;
+
+    // Exact 10 Hz steps leave REG_3B untouched with zero residual.
+    for hz in [0u64, 18_000_000, 145_500_010, 1_300_000_000] {
+        let t = vernier_solve(hz * 1_000, base_3b);
+        assert_eq!(t.freq_word, (hz / 10) as u32);
+        assert_eq!(t.reg3b, base_3b);
+        assert_eq!(t.error_mhz, 0);
+    }
+
+    // Sub-Hz accuracy across 18 MHz..=1300 MHz for 6.25 Hz (8-FSK) and 1.465 Hz (4-FSK) tone spacing.
+    let bands_hz: &[u64] = &[
+        18_100_000,
+        24_915_000,
+        28_074_000,
+        50_313_000,
+        144_174_000,
+        222_074_000,
+        432_174_000,
+        902_074_000,
+        1_296_174_000,
+        1_300_000_000,
+    ];
+    for &dial in bands_hz {
+        for step_mhz in [6_250u64, 1_465] {
+            for k in 0..8u64 {
+                let target = (dial + 1_500) * 1_000 + k * step_mhz;
+                let t = vernier_solve(target, base_3b);
+                let xt = (base_3b - t.reg3b) as f64;
+                let actual = (t.freq_word as f64) * 10_000.0 * (26_000_000.0 + 5.0 * xt) / 26_000_000.0;
+                let err = (actual - target as f64).abs();
+                assert!(err < 30.0, "dial {dial} step {step_mhz} k {k}: err {err:.3} mHz ({t:?})");
+                assert!(t.error_mhz.abs() <= 30);
+            }
+        }
+    }
+
+    // Simulator / zero baseline REG_3B never underflows and rounds to nearest 10 Hz.
+    let z0 = vernier_solve(144_175_503_000, 0);
+    assert_eq!((z0.freq_word, z0.reg3b, z0.error_mhz), (14_417_550, 0, -3_000));
+    let z1 = vernier_solve(144_175_507_000, 0);
+    assert_eq!((z1.freq_word, z1.reg3b, z1.error_mhz), (14_417_551, 0, 3_000));
+
+    // Above MAX_FREQ_MHZ saturates cleanly without overflow.
+    let sat = vernier_solve(u64::MAX, base_3b);
+    assert!(sat.freq_word <= MAX_FREQ_WORD);
+    assert_eq!(sat.error_mhz, i16::MIN);
+    let top = vernier_solve(MAX_FREQ_MHZ, base_3b);
+    assert_eq!((top.freq_word, top.reg3b, top.error_mhz), (MAX_FREQ_WORD, base_3b, 0));
+}
+
+#[test]
+fn vernier_cache_lru_and_register_writes() {
+    use bk4829::{vernier_solve, VernierCache, VERNIER_CACHE_CAP};
+
+    let mut vc = VernierCache::new();
+    assert!(vc.is_empty());
+    let base_a = 22_656u16;
+
+    // 0 mHz is cached like any other key.
+    let t0 = vc.get(0, base_a);
+    assert_eq!(vc.len(), 1);
+    assert_eq!(vc.peek(0, base_a), Some(t0));
+    vc.clear();
+    assert!(vc.is_empty() && vc.peek(0, base_a).is_none());
+
+    // Fill all 16 slots: oldest is k == 0.
+    let f_base = 144_175_500_000u64;
+    for k in 0..VERNIER_CACHE_CAP as u64 {
+        let mhz = f_base + k * 6_250;
+        assert_eq!(vc.get(mhz, base_a), vernier_solve(mhz, base_a));
+    }
+    assert_eq!(vc.len(), VERNIER_CACHE_CAP);
+
+    // Touching k == 0 promotes it to MRU, so k == 1 becomes LRU and is evicted next.
+    let _ = vc.get(f_base, base_a);
+    let extra = f_base + 99 * 6_250;
+    let _ = vc.get(extra, base_a);
+    assert_eq!(vc.len(), VERNIER_CACHE_CAP);
+    assert!(vc.peek(f_base, base_a).is_some(), "MRU entry retained");
+    assert!(vc.peek(f_base + 6_250, base_a).is_none(), "LRU entry evicted");
+    assert!(vc.peek(extra, base_a).is_some());
+
+    // Changing base_3b (switching chip) flushes entries solved for the previous crystal baseline.
+    let base_b = 22_700u16;
+    assert!(vc.peek(extra, base_b).is_none());
+    let tb = vc.get(extra, base_b);
+    assert_eq!(vc.len(), 1);
+    assert_eq!(tb, vernier_solve(extra, base_b));
+    assert!(vc.peek(f_base, base_a).is_none());
+
+    // Bk4829::set_freq_mhz writes REG_38, REG_39 and REG_3B without touching REG_30.
+    let mut r = Regs::new();
+    r.regs[reg::XTAL as usize] = base_b;
+    {
+        let mut bk = Bk4829::new(&mut r);
+        assert_eq!(bk.xtal(), base_b);
+        let t = bk.set_freq_mhz(extra, base_b, &mut vc);
+        assert_eq!(
+            r.writes,
+            [(0x38, t.freq_word as u16), (0x39, (t.freq_word >> 16) as u16), (0x3B, t.reg3b)]
+        );
+    }
 }
