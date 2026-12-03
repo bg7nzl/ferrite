@@ -16,10 +16,13 @@
 
 #![no_std]
 
+pub mod vernier;
 pub mod wire;
 
 #[cfg(feature = "tx")]
 pub mod tx;
+
+pub use vernier::{vernier_alpha_mhz, vernier_solve, VernierCache, VernierTune, VERNIER_CACHE_CAP};
 
 /// Register access.
 pub trait Bus {
@@ -63,6 +66,7 @@ pub mod reg {
     pub const LDO: u8 = 0x37;
     pub const FREQ_LO: u8 = 0x38;
     pub const FREQ_HI: u8 = 0x39;
+    pub const XTAL: u8 = 0x3B;
     pub const INT_EN: u8 = 0x3F;
     pub const DEVIATION: u8 = 0x40;
     pub const RF_FILTER: u8 = 0x43;
@@ -363,6 +367,33 @@ impl<B: Bus> Bk4829<B> {
         let hi = self.read(reg::FREQ_HI) as u32;
         // a garbled read (bits no frequency word sets) overflowed the u32 Hz: found by fuzzing
         (hi << 16 | lo).saturating_mul(10)
+    }
+
+    /// Reference crystal trim (`REG_3B`).
+    pub fn xtal(&mut self) -> u16 {
+        self.read(reg::XTAL)
+    }
+
+    /// Write the reference crystal trim (`REG_3B`), e.g. restoring the boot-saved baseline on unkey.
+    pub fn set_xtal(&mut self, reg3b: u16) {
+        self.write(reg::XTAL, reg3b);
+    }
+
+    /// Write a solved [`VernierTune`] (`REG_38`, `REG_39`, `REG_3B`). Latched by [`Bk4829::rx_on`],
+    /// [`Bk4829::tx_on`] or `Bk4829::tx_relock`.
+    pub fn set_vernier(&mut self, t: VernierTune) {
+        self.write(reg::FREQ_LO, t.freq_word as u16);
+        self.write(reg::FREQ_HI, (t.freq_word >> 16) as u16);
+        self.write(reg::XTAL, t.reg3b);
+    }
+
+    /// Sub-Hz frequency in millihertz (`1 Hz = 1_000 mHz`), solved or fetched via `cache` around `base_3b` and
+    /// written to `REG_38`, `REG_39` and `REG_3B`. Latched by [`Bk4829::rx_on`], [`Bk4829::tx_on`] or
+    /// `Bk4829::tx_relock`.
+    pub fn set_freq_mhz(&mut self, mhz: u64, base_3b: u16, cache: &mut VernierCache) -> VernierTune {
+        let t = cache.get(mhz, base_3b);
+        self.set_vernier(t);
+        t
     }
 
     /// Receive (stock: REG_30 0x0200 then 0xBFF1; the 0-to-1 of bit 15 recalibrates the VCO).
