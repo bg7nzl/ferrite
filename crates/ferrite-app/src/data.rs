@@ -481,6 +481,8 @@ pub enum Op {
     SatInfo(Option<ferrite_core::sat::wire::Info>),
     /// A satellite's choices kept by its catalogue number (the store's own, written 2 s after the last change).
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
+    /// FT8 QSO record upserted in persistent SPI flash (`FT8_QSO`).
+    PutFt8Qso(ferrite_core::ft8qso::Ft8Qso),
 }
 
 impl Op {
@@ -545,6 +547,35 @@ pub trait Data {
     /// FT8 pure receive: decoded lines since power-on, in RAM (None: not kept here).
     fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
         None
+    }
+    /// Persistent FT8 QSO records, newest first.
+    fn ft8_qsos(&self) -> u16 {
+        0
+    }
+    fn ft8_qso(&self, _i: u16) -> Option<ferrite_core::ft8qso::Ft8Qso> {
+        None
+    }
+    /// Six-tuple `(call_worked, grid_worked)` across confirmed (`!doubtful`) FT8 QSO records.
+    fn ft8_worked(
+        &self,
+        my_call: &[u8],
+        my_grid4: Option<[u8; 4]>,
+        band: u8,
+        peer_call: &[u8],
+        peer_grid4: Option<[u8; 4]>,
+    ) -> (bool, bool) {
+        let (mut cw, mut gw) = (false, false);
+        for i in 0..self.ft8_qsos() {
+            if let Some(rec) = self.ft8_qso(i) {
+                let (c, g) = ferrite_core::ft8qso::record_worked_flags(&rec, my_call, my_grid4, band, peer_call, peer_grid4);
+                cw |= c;
+                gw |= g;
+                if cw && (gw || peer_grid4.is_none()) {
+                    break;
+                }
+            }
+        }
+        (cw, gw)
     }
 
     /// The GPS clock the screens read (None: this store has no GPS task). [`crate::gpsdata::GpsData::utc_now`].

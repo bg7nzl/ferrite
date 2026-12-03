@@ -213,9 +213,10 @@ pub enum RadioCmd {
     Ft8Rx { freq: Freq10, lsb: bool },
     /// Five packed bytes (`chunk` 0..6) of the 79 three-bit FT8 tones (`30` bytes total) for the next [`RadioCmd::Ft8Tx`].
     Ft8Tones { chunk: u8, packed: [u8; 5] },
-    /// FT8 pure-carrier Vernier 8-FSK transmit on the current FT8 dial at Low power: `elapsed_ms` (`< 5000`) is
-    /// how far into the 15 s UTC slot this request was made; `audio_hz == 0` cancels/stops immediately.
-    Ft8Tx { elapsed_ms: u16, audio_hz: u16 },
+    /// FT8 pure-carrier Vernier 8-FSK transmit on the current FT8 dial: `elapsed_ms` (`< 5000`) is how far into
+    /// the 15 s UTC slot this request was made; `audio_hz == 0` cancels/stops immediately. `power` is TX-9's
+    /// level (0 Low, 1 Mid, 2 High) and is ignored when cancelling.
+    Ft8Tx { elapsed_ms: u16, audio_hz: u16, power: u8 },
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -907,9 +908,9 @@ pub enum ModeLive {
     /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
     /// and squelch.
     Acars { freq: Freq10, rssi: i16, open: bool },
-    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, patch progress (`255` idle), and
-    /// whether an FT8 frame is armed or transmitting now.
-    Ft8 { freq: Freq10, rssi: i16, si4732: bool, loading: u8, tx: bool },
+    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, patch progress (`255` idle),
+    /// whether an FT8 frame is armed or transmitting now, and wrapping count of 79-symbol frames finished on air.
+    Ft8 { freq: Freq10, rssi: i16, si4732: bool, loading: u8, tx: bool, tx_done: u8 },
 }
 
 /// The SI4732's receive settings from the UI (BCR-32, HF-35; decision 292), packed to keep [`RadioCmd`] small.

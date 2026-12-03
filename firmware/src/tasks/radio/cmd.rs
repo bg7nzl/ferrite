@@ -292,7 +292,7 @@ impl Radio {
             #[cfg(feature = "tx")]
             RadioCmd::Ft8Tones { chunk, packed } => self.ft8_tones(chunk, packed),
             #[cfg(feature = "tx")]
-            RadioCmd::Ft8Tx { elapsed_ms, audio_hz } => self.ft8_tx_cmd(elapsed_ms, audio_hz).await,
+            RadioCmd::Ft8Tx { elapsed_ms, audio_hz, power } => self.ft8_tx_cmd(elapsed_ms, audio_hz, power).await,
             #[cfg(not(feature = "tx"))]
             RadioCmd::Ft8Tones { .. } | RadioCmd::Ft8Tx { .. } => {}
             RadioCmd::SatUp(f) => self.sat_up(f).await,

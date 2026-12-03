@@ -786,6 +786,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Sstv(s) => sstv_lines(app, cx, &s, d),
         Screen::Acars(a) => acars_lines(app, cx, &a, d),
         Screen::Ft8(s) => ft8_lines(app, cx, &s, d),
+        Screen::Ft8Records(s) => ft8_rec_lines(cx.store.data(), &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
             if let Some(l) = d.ln() {
@@ -1072,6 +1073,40 @@ fn ft8_readback(d: &mut Desc, s: &screens::ft8::Ft8, data: &dyn crate::data::Dat
                 row(d, 0, left.as_bytes(), &text[..len as usize], i == s.cur.sel, false, false);
             }
             None => {}
+        }
+    }
+}
+
+fn ft8_rec_lines(data: &dyn crate::data::Data, s: &screens::ft8_rec::Ft8Records, d: &mut Desc) {
+    let n = data.ft8_qsos();
+    if let Some(l) = d.ln() {
+        l.push(b"ft8rec");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        kn(l, "detail", s.detail as u32);
+    }
+    if s.detail {
+        if let Some(r) = data.ft8_qso(s.cur.sel) {
+            if let Some(l) = d.ln() {
+                l.push(b"qso");
+                kq(l, "my", r.my_call.as_bytes());
+                kq(l, "peer", r.peer_call.as_bytes());
+                kn(l, "stage", r.stage as u32);
+                kn(l, "doubtful", r.doubtful as u32);
+                kn(l, "start", r.start_time);
+                kn(l, "end", r.end_time);
+            }
+        }
+    } else {
+        for i in 0..n.min(16) {
+            if let Some(r) = data.ft8_qso(i) {
+                let mut left = Buf::<16>::new();
+                let _ = uwrite!(left, "TX{}", r.stage);
+                if r.doubtful {
+                    left.push(b"*");
+                }
+                row(d, 0, left.as_bytes(), r.peer_call.as_bytes(), i == s.cur.sel, false, false);
+            }
         }
     }
 }
@@ -1592,6 +1627,7 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Sstv(_) => "Sstv",
         Screen::Acars(_) => "Acars",
         Screen::Ft8(_) => "Ft8",
+        Screen::Ft8Records(_) => "Ft8Records",
         Screen::Text(_) => "Text",
         Screen::Save(_) => "Save",
         Screen::Confirm(_) => "Confirm",
