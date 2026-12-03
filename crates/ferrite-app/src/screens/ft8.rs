@@ -136,8 +136,10 @@ fn on_knob(s: Ft8, app: &mut App, d: i32, data: &dyn crate::data::Data) {
 
 fn draw(s: Ft8, app: &mut App, lcd: &mut dyn Panel, cx_live: &ferrite_core::msg::LiveAll, data: &dyn crate::data::Data) {
     let (freq, name) = ft8::band(s.band);
+    let clock = app.sat_now().is_some();
     let (sec, _) = ft8::utc_clock(app, data);
-    let slot_s = (sec % 15) as u8;
+    // No status-bar clock: the bar stays empty. The decoder may still be turning on the boot clock.
+    let slot_s = if clock { (sec % 15) as u8 } else { 0 };
     let live = data.ft8();
     let n = live.map_or(0, |l| l.len());
     let ver = live.map_or(0, |l| l.version());
@@ -150,8 +152,8 @@ fn draw(s: Ft8, app: &mut App, lcd: &mut dyn Panel, cx_live: &ferrite_core::msg:
     if app.dirty(R_NOTE, Mix::new().h(&slot_s).get()) {
         paint_bar(lcd, slot_s);
     }
-    if app.dirty(R_ROW, Mix::new().h(&s.cur.sel).h(&s.cur.top).h(&n).h(&ver).get()) {
-        draw_rows(lcd, s, live, n);
+    if app.dirty(R_ROW, Mix::new().h(&s.cur.sel).h(&s.cur.top).h(&n).h(&ver).h(&clock).get()) {
+        draw_rows(lcd, s, live, n, clock);
     }
 }
 
@@ -206,10 +208,10 @@ fn badge(s: Ft8) -> Buf<12> {
     b
 }
 
-fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16) {
+fn draw_rows(lcd: &mut dyn Panel, s: Ft8, live: Option<&ft8::Ft8Live>, n: u16, clock: bool) {
     if n == 0 {
         lcd.fill(0, LIST_Y, 240, ROW_H * ROWS as i32, BG);
-        let t = b"Listening...";
+        let t: &[u8] = if clock { b"Listening..." } else { b"Waiting for clock" };
         let x = (240 - text4_width(t, &UI_12)) / 2;
         lcd.text4(x, LIST_Y + 16, t, &UI_12, SUB, BG);
         return;

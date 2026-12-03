@@ -207,11 +207,13 @@ fn push_line(s: &mut Inner, tag: u32, hz: u16, snr: i8, text: [u8; TEXT_CAP], le
     s.ver = s.ver.wrapping_add(1);
 }
 
-/// UTC now as (unix seconds, milliseconds within that second). GPS when it has sent a clock, otherwise
-/// the app's own millisecond clock (tests, and a radio whose GPS has not locked time yet).
-pub fn utc_clock(app: &App, data: &dyn Data) -> (u32, u16) {
-    if let Some((sec, ms)) = data.gps().and_then(|g| g.utc_now_ms()) {
-        return (sec, ms);
+/// UTC now as (unix seconds, milliseconds within that second). The status-bar clock (`sat.utc`: GPS, the
+/// serial `CLOCK` command, or set by hand). Without one, the app's own millisecond clock, so the decoder
+/// still turns; those lines are dropped until a clock arrives.
+pub fn utc_clock(app: &App, _data: &dyn Data) -> (u32, u16) {
+    if let Some((sec, at)) = app.sat.utc {
+        let elapsed = app.now.wrapping_sub(at);
+        return (sec.wrapping_add(elapsed / 1000), (elapsed % 1000) as u16);
     }
     (app.now / 1000, (app.now % 1000) as u16)
 }
@@ -291,7 +293,10 @@ fn dsp_cfg(app: &App, live: &LiveAll, data: &dyn Data) -> Option<Ft8DspCfg> {
 }
 
 fn heard(app: &mut App, data: &dyn Data, payload: &[u8; 10], freq_hz_tenths: u16, snr_db: i8) {
-    let _ = app.now;
+    // The decoder keeps running on the boot clock. Nothing is listed until the status bar has a time.
+    if app.sat_now().is_none() {
+        return;
+    }
     if let Some(live) = data.ft8() {
         live.push(payload, freq_hz_tenths, snr_db);
     }

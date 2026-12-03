@@ -141,6 +141,7 @@ fn heard_lines_clear_and_back() {
     app.open(Dest::Ft8);
     t += 50;
     app.tick(t, &live, &s);
+    app.sat_clock(Some(1_700_000_000), false, None);
     let mut hash = uft8::CallHashTable::<32>::new();
     let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
     app.ft8_heard(&s, &payload, 14_820, 5);
@@ -211,6 +212,50 @@ fn utc_slot_bumps_seq() {
     let seq = scr(&t).seq;
     t.wait(20_000);
     assert_ne!(scr(&t).seq, seq);
+}
+
+/// No status-bar clock: a decode is dropped and the decoder stays claimed. Once the clock is set, a boot
+/// 15 s boundary does not move `seq`; the next UTC boundary does, and a payload is listed.
+#[test]
+fn no_clock_drops_lines_and_utc_owns_the_slot() {
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    while app.pop_cmd().is_some() {}
+    let s = Sample::new();
+    let live = LiveAll::default();
+    app.open(Dest::Ft8);
+    app.tick(1_050, &live, &s);
+    let mut hash = uft8::CallHashTable::<32>::new();
+    let payload = encode_message("CQ DX BG7NZL OL63", &mut hash).expect("encode");
+    app.ft8_heard(&s, &payload, 14_820, 5);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(0), "no clock: the line is dropped");
+    assert!(app.ft8_dsp_cfg(&live, &s).is_some(), "the decoder still runs");
+
+    // Second 14 is still boot slot 0, so this tick does not bump. Stamp UTC 1000 (10 s into its slot).
+    app.tick(14_900, &live, &s);
+    app.sat_clock(Some(1_000), false, None);
+    app.tick(14_950, &live, &s);
+    let seq = match app.screen() {
+        Screen::Ft8(v) => v.seq,
+        other => panic!("not FT8: {other:?}"),
+    };
+    app.ft8_heard(&s, &payload, 14_820, 5);
+    assert_eq!(s.data().ft8().map(|l| l.len()), Some(1), "a clock lists the line");
+
+    // 15_100 ms crosses the boot boundary. UTC has only moved 200 ms, still second 1000.
+    app.tick(15_100, &live, &s);
+    let mid = match app.screen() {
+        Screen::Ft8(v) => v.seq,
+        other => panic!("not FT8: {other:?}"),
+    };
+    assert_eq!(mid, seq, "a boot 15 s boundary does not move the slot");
+
+    // 5.1 s after the stamp is UTC second 1005, the next 15 s boundary.
+    app.tick(20_000, &live, &s);
+    let end = match app.screen() {
+        Screen::Ft8(v) => v.seq,
+        other => panic!("not FT8: {other:?}"),
+    };
+    assert_ne!(end, seq, "a UTC 15 s boundary bumps seq");
 }
 
 /// Automatic transmissions pause while FT8 is open, and band/sideband keys in Low Power Mode do not start FT8 behind `reconcile_mode`.
