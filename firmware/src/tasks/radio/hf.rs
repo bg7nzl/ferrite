@@ -171,7 +171,7 @@ impl Radio {
                         let loading = (off as u64 * 100 / p.len as u64) as u8;
                         // FT8 uses the same patch. Its screen reads `ModeLive::Ft8`'s `loading`, not HF's.
                         self.live.mode = if self.ft8.is_some() {
-                            ModeLive::Ft8 { freq, rssi: -127, si4732: true, loading }
+                            ModeLive::Ft8 { freq, rssi: -127, si4732: true, loading, tx: false }
                         } else {
                             ModeLive::Hf { freq, rssi: -127, snr: 0, si4732: true, loading }
                         };

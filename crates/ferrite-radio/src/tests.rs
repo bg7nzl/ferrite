@@ -903,6 +903,28 @@ fn any_wrong_read_back_refuses() {
     assert_eq!(chip::key_mic(&mut b, false, &want), Err(ReadBack::Bias));
 }
 
+#[test]
+fn pure_carrier_vernier_setup_and_readback() {
+    use chip::ReadBack;
+    let tune = bk4829::vernier_solve(50_314_506_250, 0x5880);
+    let mut b = bk();
+    chip::tx_vernier_setup(&mut b, tune);
+    assert_eq!(chip::key_carrier(&mut b, false, tune), Ok(()));
+    let bus = b.release();
+    assert_eq!(bus.last(reg::TONE), Some(0));
+    assert_eq!(bus.last(reg::TONE1_FREQ), Some(0));
+    assert_eq!(bus.last(reg::SUBTONE), Some(0));
+    assert_eq!(bus.last(0x50), Some(chip::REG50_TX_MUTE));
+    assert_eq!(bus.last(reg::POWER), Some(chip::REG30_TX_TONE));
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b));
+    assert_eq!(bus.last(reg::PA), Some(0x57));
+
+    let mut bad = bk();
+    chip::tx_vernier_setup(&mut bad, tune);
+    let wrong = bk4829::VernierTune { reg3b: tune.reg3b.wrapping_add(1), ..tune };
+    assert_eq!(chip::key_carrier(&mut bad, false, wrong), Err(ReadBack::Xtal));
+}
+
 /// TONE-13, TONE-19.1, TONE-19.3, DTMF-7, DTMF-8, DTMF-11: while keyed a tone burst or a DTMF symbol (A-D too) switches
 /// REG_30 to tone transmit (stock's mode 4, the microphone off) with the sidetone as asked and the tones' REG_40;
 /// letting go returns to the microphone with its read-back and stock's REG_40.

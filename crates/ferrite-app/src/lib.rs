@@ -1377,6 +1377,10 @@ impl App {
             }
             // KEY-7: from any screen; works locked too (KEY-14.1, KEY-14.2). Each screen says what PTT does there. PTT B keys
             // slot B; PTT A and the side connector's key the active slot (decision 77, as nicFW).
+            if let Screen::Ft8(ft8) = self.screen {
+                screens::ft8::on_ptt(ft8, self, k, true, store.data());
+                return;
+            }
             let s = self.ptt_target(k);
             // APRS-18: in compose any PTT sends; a PTT that would key the APRS slot opens compose from any screen.
             // Neither keys voice.

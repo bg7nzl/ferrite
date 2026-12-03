@@ -1066,6 +1066,11 @@ fn ft8_readback(d: &mut Desc, s: &screens::ft8::Ft8, data: &dyn crate::data::Dat
                 let _ = uwrite!(left, "{} {}", a, h.hz);
                 row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
             }
+            Some(crate::ft8::Item::Tx { hz, text, len }) => {
+                let mut left = Buf::<20>::new();
+                let _ = uwrite!(left, "TX {}", hz);
+                row(d, 0, left.as_bytes(), &text[..len as usize], i == s.cur.sel, false, false);
+            }
             None => {}
         }
     }

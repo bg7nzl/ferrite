@@ -356,6 +356,8 @@ struct Radio {
     acars: Option<Freq10>,
     /// FT8 receive while its screen is open (SI4732 below 24 MHz, BK4829 zero-IF from there).
     ft8: Option<ft8::Ft8On>,
+    #[cfg(feature = "tx")]
+    ft8_tx: Option<ft8::Ft8TxRun>,
     /// HF-31, BCR-18: an SI4732 seek running (HF mode's or FM broadcast's), polled by the tick (MODE-7: no command
     /// waits for it).
     seek: Option<SiSeek>,
@@ -560,6 +562,9 @@ struct Tx {
     timeout_s: u16,
     /// The keyed slot's bandwidth: stock keys through REG_30 0x0200 when wide (TX audit F3).
     narrow: bool,
+    /// Packed 79 three-bit tones and Vernier LRU cache for FT8 pure-carrier transmit.
+    ft8_tones: [u8; ferrite_core::ft8tx::FT8_PACKED_BYTES],
+    vernier: bk4829::VernierCache,
     /// TERM-33: the test signal armed for the next PTT key-up (a bench build's, TERM-38); while one plays, or an
     /// APRS burst (every build), the chip whose registers the `flat` or `data` set-up changed (and what they were),
     /// and whether the DSP task is playing a test.
@@ -898,6 +903,8 @@ pub async fn task() {
         sat: None,
         acars: None,
         ft8: None,
+        #[cfg(feature = "tx")]
+        ft8_tx: None,
         seek: None,
         counter: None,
         tsearch: None,
@@ -956,6 +963,8 @@ pub async fn task() {
             meter_gain: (0x3F, ferrite_core::vox::PRE_STOCK),
             timeout_s: 120,
             narrow: false,
+            ft8_tones: [0; ferrite_core::ft8tx::FT8_PACKED_BYTES],
+            vernier: bk4829::VernierCache::new(),
             #[cfg(feature = "bench")]
             test: None,
             test_regs: None,
@@ -1003,7 +1012,7 @@ pub async fn task() {
         // SCAN-21: a fast scan step's end ticks on time too (on the 10 ms tick alone a step waited for the next), but
         // only a due time still ahead of the last tick's start, and never within MIN_GAP_MS of its end
         // (`scan::tick_wake`, decision 165: a due time the tick didn't move woke it every 1 ms and hung the radio).
-        let tick_at = (!r.save.asleep() || r.kept() != 0 || r.hf.is_some() || r.sat.is_some() || r.acars.is_some() || r.fm.is_some() || r.seek.is_some()).then(|| {
+        let tick_at = (!r.save.asleep() || r.kept() != 0 || r.hf.is_some() || r.sat.is_some() || r.acars.is_some() || r.ft8.is_some() || r.fm.is_some() || r.seek.is_some()).then(|| {
             let period = if r.busy() { TICK_MS } else { POLL_MS };
             crate::tasks::dsp::TICK_PERIOD_MS.store(period as u32, core::sync::atomic::Ordering::Relaxed); // APRS-56.4
             ferrite_core::scan::tick_wake(started, ticked, period, r.scan_due(now_ms()))
@@ -1025,18 +1034,26 @@ pub async fn task() {
         // Never wait on a time already past: that wait fires at once, and this task runs above the UI.
         at = at.max(now_ms() + 1);
         // The band scope waits its dwell between points (0.1 ms steps), listening or not at the tick.
-        let wake = match &r.scope {
-            // At least 2 ms between points whatever the dwell: each point is about 1.25 ms of BK4829 writes on a task
-            // that runs above the UI, and 1 ms points starved it (keys dead on the radio, Oct 12, 2026).
-            // SCOPE-14: held after a key or knob step: the next point once the hold is over.
-            Some(sc) if sc.listen == 0 => match r.sweep_hold.deadline() {
-                Some(d) => {
-                    let left = d.wrapping_sub(now_ms() as u32); // past the end: wraps above HOLD_MS
-                    Instant::now() + embassy_time::Duration::from_millis(if left <= sweephold::HOLD_MS { left as u64 } else { 0 })
-                }
-                None => Instant::now() + embassy_time::Duration::from_micros(sc.dwell_us.max(2_000) as u64),
-            },
-            _ => Instant::from_millis(at),
+        let wake = {
+            let w = match &r.scope {
+                // At least 2 ms between points whatever the dwell: each point is about 1.25 ms of BK4829 writes on a task
+                // that runs above the UI, and 1 ms points starved it (keys dead on the radio, Oct 12, 2026).
+                // SCOPE-14: held after a key or knob step: the next point once the hold is over.
+                Some(sc) if sc.listen == 0 => match r.sweep_hold.deadline() {
+                    Some(d) => {
+                        let left = d.wrapping_sub(now_ms() as u32); // past the end: wraps above HOLD_MS
+                        Instant::now() + embassy_time::Duration::from_millis(if left <= sweephold::HOLD_MS { left as u64 } else { 0 })
+                    }
+                    None => Instant::now() + embassy_time::Duration::from_micros(sc.dwell_us.max(2_000) as u64),
+                },
+                _ => Instant::from_millis(at),
+            };
+            #[cfg(feature = "tx")]
+            let w = match r.ft8_tx_due_us() {
+                Some(due_us) => w.min(Instant::from_micros(due_us.max(Instant::now().as_micros().saturating_add(500)))),
+                None => w,
+            };
+            w
         };
         // TERM-33 `afsk-bk`: TMR5's tone changes, waited on only while one plays (`afskbk`); TERM-34: the suite's
         // next step at its time (`suite`). Each handled at once, with nothing else after it (no snapshot: nothing
@@ -1083,7 +1100,11 @@ pub async fn task() {
             Either4::First(c) => {
                 r.cmd(c).await;
                 // MODE-7: commands are taken first, but the tick still runs on time between them.
-                if tick_at.is_some_and(|t| now_ms() >= t) {
+                #[cfg(feature = "tx")]
+                let ft8_due = r.ft8_tx_ready();
+                #[cfg(not(feature = "tx"))]
+                let ft8_due = false;
+                if tick_at.is_some_and(|t| now_ms() >= t) || ft8_due {
                     started = now_ms();
                     r.tick().await;
                     ticked = now_ms();

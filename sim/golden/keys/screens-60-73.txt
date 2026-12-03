@@ -680,7 +680,7 @@ hold 8     -> =
 hold 9     -> =
 hold SIDE1 -> = | Monitor { slot: 0, on: true }; Monitor { slot: 0, on: false }
 hold SIDE2 -> =
-PTT        -> =
+PTT        -> = | toast "FT8" "Receive only here"
 knob +1    -> =
 knob -1    -> =
 

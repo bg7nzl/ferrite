@@ -155,7 +155,7 @@ fn heard_lines_clear_and_back() {
     assert_eq!(s.data().ft8().map(|l| l.len()), Some(2), "the same payload in this slot is one line under the title");
     assert_eq!(s.data().ft8().and_then(|l| l.at(1)).map(|r| match r {
         ft8::Item::Heard(h) => h.snr,
-        ft8::Item::Title(_, _) => i8::MIN,
+        _ => i8::MIN,
     }), Some(5), "a weaker copy does not replace it");
     let mut fb = FrameBuffer::new();
     app.render(&mut fb, &live, &Device::default(), &s);
@@ -303,6 +303,7 @@ fn titles_replace_until_a_line_then_append() {
         match s.data().ft8().and_then(|l| l.at(i)) {
             Some(ft8::Item::Title(buf, n)) => std::string::String::from_utf8_lossy(&buf[..n as usize]).into_owned(),
             Some(ft8::Item::Heard(h)) => std::string::String::from_utf8_lossy(h.text()).into_owned(),
+            Some(ft8::Item::Tx { text, len, .. }) => std::string::String::from_utf8_lossy(&text[..len as usize]).into_owned(),
             None => std::string::String::new(),
         }
     };
@@ -376,4 +377,164 @@ fn the_list_is_not_in_the_app() {
     assert!(core::mem::size_of::<Ft8>() <= 16, "the screen state is {} bytes", core::mem::size_of::<Ft8>());
     assert!(core::mem::size_of::<Ft8Live>() <= 1024, "Ft8Live is {} bytes", core::mem::size_of::<Ft8Live>());
     let _ = Buf::<4>::new();
+}
+
+/// PTT1 (`PTT_A`) launches the fixed PoC frame inside `0..5.0 s`, rewrites the slot title to `TX`, appends
+/// `TX 1500 CQ BG7NZL OL63`, pauses DSP until `13.14 s`, and refuses after `5.0 s` or on receive-only bands.
+#[test]
+fn ptt1_tx_poc_window_title_row_and_recovery() {
+    use ferrite_core::ft8tx::{set_chunk, unpack_tone, FT8_AUDIO_HZ, FT8_PACKED_BYTES, FT8_POC_TEXT, FT8_TONES};
+    use ferrite_core::keys::{PTT_A, PTT_B};
+
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    app.radio.tx_built = true;
+    while app.pop_cmd().is_some() {}
+    let s = Sample::new();
+    let live = LiveAll::default();
+    let mut now = 1_000u32;
+
+    app.open(Dest::Ft8);
+    now += 50;
+    app.tick(now, &live, &s);
+
+    // No clock yet: PTT1 refuses.
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 50, &s);
+    assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Waiting for clock"));
+
+    // Stamp UTC 1_800_000_000 (exact 15 s boundary: 00:00:00). Still on 20 m (< 18 MHz): refuses.
+    now = 2_000;
+    app.tick(now, &live, &s);
+    app.sat_clock(Some(1_800_000_000), false, None);
+    now += 100;
+    app.tick(now, &live, &s);
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 50, &s);
+    assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Receive only here"));
+
+    // Step to 6 m (index 7: 50.313 MHz).
+    for _ in 0..5 {
+        app.key_down(Key::Right, now, &s);
+        now += 50;
+        app.key_up(Key::Right, now, &s);
+        now += 50;
+        app.tick(now, &live, &s);
+    }
+    while app.pop_cmd().is_some() {}
+
+    // Past 5.0 s into the slot (5_200 ms after 2_000 ms stamp): PTT1 refuses.
+    let drain_tx_cmds = |app: &mut crate::App| -> bool {
+        let mut any = false;
+        while let Some(c) = app.pop_cmd() {
+            if matches!(c, RadioCmd::Ft8Tx { .. } | RadioCmd::Ft8Tones { .. } | RadioCmd::TxPlan { .. }) {
+                any = true;
+            }
+        }
+        any
+    };
+    now = 2_000 + 5_200;
+    app.tick(now, &live, &s);
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 50, &s);
+    assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Past 5s window"));
+    assert!(!drain_tx_cmds(&mut app));
+
+    // Advance to the next 15 s slot (+15.0 s + 1.2 s = 17_200 ms -> 1_200 ms into slot).
+    now = 2_000 + 16_200;
+    app.tick(now, &live, &s);
+    let _ = drain_tx_cmds(&mut app);
+
+    // PTT2 (`PTT_B`) and external `Key::PTT` are ignored.
+    for k in [Key::Ptt(PTT_B), Key::PTT] {
+        app.key_down(k, now, &s);
+        app.key_up(k, now + 40, &s);
+        assert!(!drain_tx_cmds(&mut app));
+    }
+
+    // PTT1 launches TX!
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 40, &s);
+
+    let mut cmds = Vec::new();
+    while let Some(c) = app.pop_cmd() {
+        cmds.push(c);
+    }
+    let mut packed = [0u8; FT8_PACKED_BYTES];
+    let mut tone_chunks = 0;
+    for c in &cmds {
+        if let RadioCmd::Ft8Tones { chunk, packed: p } = c {
+            set_chunk(&mut packed, *chunk, p);
+            tone_chunks += 1;
+        }
+    }
+    assert_eq!(tone_chunks, 6);
+    let want_payload = encode_message(FT8_POC_TEXT, &mut uft8::NoHash).unwrap();
+    let mut want_tones = [0u8; FT8_TONES];
+    uft8::encode_tones(&want_payload, &mut want_tones);
+    for (i, &wt) in want_tones.iter().enumerate() {
+        assert_eq!(unpack_tone(&packed, i), wt, "tone {i}");
+    }
+    assert!(cmds.iter().any(|c| matches!(c, RadioCmd::TxPlan { tx: 5_031_450, confirmed: false, .. })));
+    assert!(cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 1_200, audio_hz: FT8_AUDIO_HZ }));
+
+    // DSP claim is paused during TX; list has rewritten title to TX and added TX 1500 CQ BG7NZL OL63.
+    assert!(app.ft8_dsp_cfg(&live, &s).is_none());
+    let ft8_list = s.data().ft8().unwrap();
+    match ft8_list.at(ft8_list.len() - 2) {
+        Some(ft8::Item::Title(buf, n)) => {
+            let t = std::string::String::from_utf8_lossy(&buf[..n as usize]);
+            assert!(t.ends_with(" 6m TX"), "got title {t}");
+        }
+        other => panic!("expected TX title, got {other:?}"),
+    }
+    match ft8_list.at(ft8_list.len() - 1) {
+        Some(ft8::Item::Tx { hz, text, len }) => {
+            assert_eq!(hz, 1_500);
+            assert_eq!(&text[..len as usize], FT8_POC_TEXT.as_bytes());
+        }
+        other => panic!("expected TX line, got {other:?}"),
+    }
+
+    // Readback outputs `"TX 1500"` and `"CQ BG7NZL OL63"`.
+    let mut line = crate::term::cmd::Line::new();
+    let mut idx = 0;
+    let mut saw_tx_row = false;
+    while uistate::line(&app, &s, &Device::default(), &live, idx, &mut line) {
+        let txt = std::string::String::from_utf8_lossy(line.as_bytes());
+        if txt.contains("\"TX 1500\"") && txt.contains("\"CQ BG7NZL OL63\"") {
+            saw_tx_row = true;
+        }
+        idx += 1;
+    }
+    assert!(saw_tx_row, "readback includes TX row");
+
+    // At 13.200 s into the slot (> 13.140 s), TX clears and DSP RX resumes.
+    now = 2_000 + 15_000 + 13_200;
+    app.tick(now, &live, &s);
+    assert!(app.ft8_dsp_cfg(&live, &s).is_some(), "DSP RX resumed after 13.14s");
+
+    // Next 15 s boundary appends a new RX title below the TX line.
+    now = 2_000 + 30_100;
+    app.tick(now, &live, &s);
+    match ft8_list.at(ft8_list.len() - 1) {
+        Some(ft8::Item::Title(buf, n)) => {
+            let t = std::string::String::from_utf8_lossy(&buf[..n as usize]);
+            assert!(t.ends_with(" 6m RX"), "next slot restored RX title, got {t}");
+        }
+        other => panic!("expected new RX title, got {other:?}"),
+    }
+
+    // Starting another TX and pressing BACK cancels TX without leaving the FT8 screen.
+    while app.pop_cmd().is_some() {}
+    app.key_down(Key::Ptt(PTT_A), now, &s);
+    app.key_up(Key::Ptt(PTT_A), now + 40, &s);
+    while app.pop_cmd().is_some() {}
+    app.key_down(Key::Exit, now + 100, &s);
+    app.key_up(Key::Exit, now + 150, &s);
+    assert!(matches!(app.screen(), Screen::Ft8(v) if !v.tx), "BACK cancelled TX and kept FT8 screen");
+    let mut cancel_cmds = Vec::new();
+    while let Some(c) = app.pop_cmd() {
+        cancel_cmds.push(c);
+    }
+    assert!(cancel_cmds.contains(&RadioCmd::Ft8Tx { elapsed_ms: 0, audio_hz: 0 }));
 }

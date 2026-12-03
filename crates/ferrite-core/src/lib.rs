@@ -32,6 +32,7 @@ pub mod dtmfrx;
 #[cfg(feature = "bench")]
 pub mod fskbench;
 pub mod freq;
+pub mod ft8tx;
 pub mod gps;
 pub mod gpspower;
 pub mod keys;
