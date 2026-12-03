@@ -112,8 +112,7 @@ SECTIONS
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
     /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
     *(.rodata.*5acars6sample6FRAMES*);
-    /* FT8 parity-check and generator matrices: thread-mode LDPC and waterfall mute only. */
-    *(.rodata.*4uft89constants6CHECKS*);
+    /* FT8 generator matrix: thread-mode waterfall mute only (`CHECKS` stays fast for LDPC sweeps). */
     *(.rodata.*4uft89constants9GENERATOR*);
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
@@ -185,25 +184,25 @@ SECTIONS
     *(.text.*5Radio10scope_tick*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
-    /* FT8 LDPC and the waterfall search: thread mode only (the UI task's `tasks::ft8`). The per-sample
-     * capture (`push_24k`, the stream receiver) stays in the zero-wait flash. `?*` keeps a core generic
-     * whose symbol ends at the module name in the fast flash (same rule as `5uaprs?*`). */
+    /* FT8 outer orchestration and message/tone helpers: thread mode only (the UI task's `tasks::ft8`).
+     * The per-sample capture (`push_24k`, the stream receiver), `uft8::ldpc` and `WaterfallReceiver`'s
+     * inner Costas row kernel (`search_scores`, `unpack_hop`) stay in zero-wait flash. */
     *(.text.*7ferrite5tasks3ft8*);
-    *(.text.*4uft84ldpc?*);
     *(.text.*4uft87message?*);
     *(.text.*4uft83crc?*);
     *(.text.*4uft86encode?*);
     *(.text.*4uft84hash?*);
     *(.text.*4uft89waterfall9Candidate*);
+    *(.text.*17WaterfallReceiver12start_decode*);
+    *(.text.*17WaterfallReceiver11decode_step*);
+    *(.text.*17WaterfallReceiver16decode_step_with*);
     *(.text.*17WaterfallReceiver6decode*);
-    *(.text.*17WaterfallReceiver11decode_with*);
     *(.text.*17WaterfallReceiver12enter_decode*);
-    *(.text.*17WaterfallReceiver15find_candidates*);
+    *(.text.*17WaterfallReceiver13search_offset*);
     *(.text.*17WaterfallReceiver8consider*);
-    *(.text.*17WaterfallReceiver11decode_heap*);
+    *(.text.*17WaterfallReceiver10decode_one*);
     *(.text.*17WaterfallReceiver9sort_heap*);
     *(.text.*17WaterfallReceiver8remember*);
-    *(.text.*17WaterfallReceiver12sync_metrics*);
     *(.text.*17WaterfallReceiver8soft_llr*);
     *(.text.*17WaterfallReceiver12snr_and_mute*);
     *(.text.*17WaterfallReceiver9mute_tone*);

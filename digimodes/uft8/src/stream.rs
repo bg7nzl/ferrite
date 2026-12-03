@@ -131,13 +131,13 @@ fn skirt_penalty(tones: &[u8; 8], tone: usize) -> i16 {
 
 /// `row[bin + tone] - mean(the other seven tones)`, in the spectrum's 0.5 dB units.
 fn contrast_of(tones: &[u8; 8], tone: usize) -> i16 {
-    let mut sum = 0i16;
+    let mut sum = 0u32;
     for (index, &level) in tones.iter().enumerate() {
         if index != tone {
-            sum += i16::from(level);
+            sum += u32::from(level);
         }
     }
-    i16::from(tones[tone]) - sum / 7
+    i16::from(tones[tone]) - (sum / 7) as i16
 }
 
 fn data_index(symbol: usize) -> Option<usize> {
@@ -462,13 +462,18 @@ pub fn decode_stream_cand(ldpc: &mut Ldpc, cand: &Ft8StreamCand, max_iters: u8) 
     ldpc.decode(&cand.llr, max_iters)
 }
 
+const SEARCH_IDLE: u16 = u16::MAX;
+const MAX_SEARCH_POS: usize = (BINS - 8) * 2;
+const TRACK_PENDING_CAND: u8 = 2;
+
 /// What a finished hop reports. The candidate arm never reads [`Scratch::ldpc`].
 ///
 /// Candidates use a function pointer, not `dyn FnMut`: a trait-object vtable is an unnamed
-/// constant and would sit in slow flash, which the audio interrupt must not read.
+/// constant and would sit in slow flash, which the audio interrupt must not read. Returning
+/// `false` leaves the candidate pending in its track until the queue has room.
 enum Out<'a> {
     Hit(&'a mut dyn FnMut(StreamHit)),
-    Cand(fn(&Ft8StreamCand)),
+    Cand(fn(&Ft8StreamCand) -> bool),
 }
 
 /// FFT frame and LDPC state, one at a time.
@@ -503,6 +508,9 @@ pub struct StreamReceiver {
     min_bin: u16,
     row: u16,
     hop_fill: u16,
+    search_pos: u16,
+    search_left: i16,
+    search_center: i16,
     /// LSB / inverted spectrum: tone `t` is read from bin `7 - t`.
     invert: bool,
     _pad: u8,
@@ -532,6 +540,9 @@ impl StreamReceiver {
             min_bin: DEFAULT_MIN_BIN,
             row: 0,
             hop_fill: 0,
+            search_pos: SEARCH_IDLE,
+            search_left: i16::MIN,
+            search_center: i16::MIN,
             invert: false,
             _pad: 0,
         }
@@ -567,6 +578,9 @@ impl StreamReceiver {
         self.seen_len = 0;
         self.row = 0;
         self.hop_fill = 0;
+        self.search_pos = SEARCH_IDLE;
+        self.search_left = i16::MIN;
+        self.search_center = i16::MIN;
     }
 
     /// Minimum summed Costas contrast (seven tones, 0.5 dB units) required to open a track.
@@ -605,13 +619,14 @@ impl StreamReceiver {
     }
 
     /// Same resampler, FFT, Costas search and track step as [`Self::push_24k`], but at symbol 71 the 174
-    /// normalised LLRs are handed to `on_cand` and the track is freed. Does not touch [`Scratch`]'s LDPC state:
-    /// the interrupt stays bounded, and a thread-mode task decodes with [`decode_stream_cand`].
+    /// normalised LLRs are handed to `on_cand` (strongest sync first) and freed once accepted. Does not touch
+    /// [`Scratch`]'s LDPC state: the interrupt stays bounded, and a thread-mode task decodes with [`decode_stream_cand`].
     ///
     /// Symbols `0..71` already hold all 58 data symbols, so symbol 78 is not waited for.
     #[inline]
-    pub fn push_24k_candidates(&mut self, samples: &[i16], on_cand: fn(&Ft8StreamCand)) {
+    pub fn push_24k_candidates(&mut self, samples: &[i16], on_cand: fn(&Ft8StreamCand) -> bool) {
         self.pump_24k(samples, &mut Out::Cand(on_cand));
+        self.flush_pending_cands(on_cand);
     }
 
     /// `12_000 Hz` PCM, resampled 8:15 onto the same 6.4 kHz grid.
@@ -699,6 +714,7 @@ impl StreamReceiver {
         unsafe { self.scratch.fft[HOP + fill] = sample };
         if fill + 1 < HOP {
             self.hop_fill = (fill as u16) + 1;
+            self.step_search(2);
             return;
         }
         self.hop_fill = 0;
@@ -706,6 +722,7 @@ impl StreamReceiver {
     }
 
     fn finish_hop(&mut self, emit: &mut Out) {
+        self.step_search(MAX_SEARCH_POS + 1);
         if self.row >= ROW_LIMIT {
             return;
         }
@@ -735,6 +752,7 @@ impl StreamReceiver {
     }
 
     fn ingest_row(&mut self, spectrum: &[u8; BINS], emit: &mut dyn FnMut(StreamHit)) {
+        self.step_search(MAX_SEARCH_POS + 1);
         if self.row >= ROW_LIMIT {
             return;
         }
@@ -758,32 +776,65 @@ impl StreamReceiver {
                             self.take_decode(index, &request, payload, found);
                         }
                     }
-                    Out::Cand(on_cand) => {
-                        // Symbol 71 already has every data symbol. Free the track so symbol 78 does not
-                        // emit again, and do not touch `scratch.ldpc` (that decode is thread-mode).
-                        let on_cand = *on_cand;
-                        self.tracks[index].done = 1;
-                        self.tracks[index].active = 0;
-                        let cand = Ft8StreamCand {
-                            llr: request.llr,
-                            freq_hz_tenths: freq_hz_tenths(request.bin, request.freq_sub),
-                            start_row: request.start,
-                            sync_score: request.score,
-                            snr_db: snr_from_contrast(request.score, request.symbols),
-                        };
-                        on_cand(&cand);
+                    Out::Cand(_) => {
+                        // Symbol 71 already has every data symbol. Hold the normalised LLRs in the track
+                        // until `flush_pending_cands` hands them to the queue, and do not touch `scratch.ldpc`.
+                        self.tracks[index].llr = request.llr;
+                        self.tracks[index].done = TRACK_PENDING_CAND;
                     }
                 }
             }
         }
+        if let Out::Cand(on_cand) = emit {
+            self.flush_pending_cands(*on_cand);
+        }
         if now >= 12 && now - 12 <= usize::from(self.search_until) {
-            self.search_candidates(now);
+            let min_pos = usize::from(self.min_bin).min(BINS - 8) * 2;
+            let (bin0, sub0) = split_pos(min_pos);
+            self.search_left = i16::MIN;
+            self.search_center = self.sync_score(now, bin0, sub0);
+            self.search_pos = min_pos as u16;
         }
         self.row = self.row.saturating_add(1);
     }
 
+    fn flush_pending_cands(&mut self, on_cand: fn(&Ft8StreamCand) -> bool) {
+        loop {
+            let mut best: Option<(usize, i32)> = None;
+            for (index, track) in self.tracks.iter().enumerate() {
+                if track.active == 0 || track.done != TRACK_PENDING_CAND {
+                    continue;
+                }
+                let syms = i32::from(track.sync_syms.max(1));
+                let mean = i32::from(track.score) * 7 / syms;
+                if best.is_none_or(|(_, best_mean)| mean > best_mean) {
+                    best = Some((index, mean));
+                }
+            }
+            let Some((index, _)) = best else {
+                return;
+            };
+            let cand = {
+                let t = &self.tracks[index];
+                Ft8StreamCand {
+                    llr: t.llr,
+                    freq_hz_tenths: freq_hz_tenths(t.bin, t.freq_sub),
+                    start_row: t.start,
+                    sync_score: t.score,
+                    snr_db: snr_from_contrast(t.score, i16::from(t.sync_syms)),
+                }
+            };
+            if on_cand(&cand) {
+                self.tracks[index].done = 1;
+                self.tracks[index].active = 0;
+            } else {
+                return;
+            }
+        }
+    }
+
     fn follow_track(&mut self, index: usize, now: usize) -> Option<DecodeRequest> {
-        if self.tracks[index].active == 0 {
+        if self.tracks[index].active == 0 || self.tracks[index].done == TRACK_PENDING_CAND {
             return None;
         }
         let start = usize::from(self.tracks[index].start);
@@ -874,17 +925,18 @@ impl StreamReceiver {
         clamp_i16(score)
     }
 
-    fn search_candidates(&mut self, now: usize) {
-        // Half-bin grid: position `2 * bin + freq_sub`. The last integer bin is `BINS - 8`
-        // (eight tones). A half-bin candidate also needs the bin above tone 7, so it stops one earlier.
-        let min_bin = usize::from(self.min_bin).min(BINS - 8);
-        let min_pos = min_bin * 2;
-        let max_pos = (BINS - 8) * 2;
-        let mut left = i16::MIN;
-        let (bin0, sub0) = split_pos(min_pos);
-        let mut center = self.sync_score(now, bin0, sub0);
-        for pos in min_pos..=max_pos {
-            let right = if pos < max_pos {
+    /// Evaluates up to `steps` positions on the half-bin grid (`2 * bin + freq_sub`), amortising
+    /// the 7-row Costas search across the 512 samples of the next hop instead of spiking one 8 ms block.
+    fn step_search(&mut self, steps: usize) {
+        if self.search_pos == SEARCH_IDLE {
+            return;
+        }
+        let now = usize::from(self.row.saturating_sub(1));
+        let mut pos = usize::from(self.search_pos);
+        let mut left = self.search_left;
+        let mut center = self.search_center;
+        for _ in 0..steps {
+            let right = if pos < MAX_SEARCH_POS {
                 let (bin, sub) = split_pos(pos + 1);
                 self.sync_score(now, bin, sub)
             } else {
@@ -892,18 +944,26 @@ impl StreamReceiver {
             };
             if center >= self.threshold && center > left && center >= right {
                 let (bin, sub) = split_pos(pos);
-                self.admit((now - 12) as u16, bin as u16, sub, center);
+                self.admit(now as u16, (now - 12) as u16, bin as u16, sub, center);
             }
             left = center;
             center = right;
+            if pos >= MAX_SEARCH_POS {
+                self.search_pos = SEARCH_IDLE;
+                return;
+            }
+            pos += 1;
         }
+        self.search_pos = pos as u16;
+        self.search_left = left;
+        self.search_center = center;
     }
 
-    fn admit(&mut self, start: u16, bin: u16, freq_sub: u8, score: i16) {
+    fn admit(&mut self, now: u16, start: u16, bin: u16, freq_sub: u8, score: i16) {
         // One station, one track, until the middle Costas block. An earlier hop often crosses
         // `threshold` when one or two data tones land on `COSTAS`, and that phantom used to keep
         // its own slot because only `start` within one row was merged.
-        if let Some(index) = self.strongest_same_freq(bin, freq_sub) {
+        if let Some(index) = self.strongest_same_freq(now, bin, freq_sub) {
             let syms = i32::from(self.tracks[index].sync_syms.max(1));
             let track_mean = i32::from(self.tracks[index].score) * 7 / syms;
             if i32::from(score) > track_mean {
@@ -911,7 +971,7 @@ impl StreamReceiver {
             }
             return;
         }
-        let Some(index) = self.pick_slot(score) else {
+        let Some(index) = self.pick_slot(now, score) else {
             return;
         };
         self.install(index, start, bin, freq_sub, score);
@@ -931,8 +991,7 @@ impl StreamReceiver {
     }
 
     /// Strongest active track within ±1 half-bin that has not reached the middle Costas block.
-    fn strongest_same_freq(&self, bin: u16, freq_sub: u8) -> Option<usize> {
-        let now = self.row;
+    fn strongest_same_freq(&self, now: u16, bin: u16, freq_sub: u8) -> Option<usize> {
         let pos = i32::from(bin) * 2 + i32::from(freq_sub);
         let mut best: Option<(usize, i32)> = None;
         for (index, track) in self.tracks.iter().enumerate() {
@@ -952,11 +1011,11 @@ impl StreamReceiver {
         best.map(|(index, _)| index)
     }
 
-    fn pick_slot(&self, score: i16) -> Option<usize> {
-        if let Some(index) = self.tracks.iter().position(|track| track.active == 0 || track.done != 0) {
+    fn pick_slot(&self, now: u16, score: i16) -> Option<usize> {
+        if let Some(index) = self.tracks.iter().position(|track| track.active == 0) {
             return Some(index);
         }
-        self.weakest_evictable(score)
+        self.weakest_evictable(now, score)
     }
 
     /// Lowest normalised sync contrast among active tracks, young and locked together.
@@ -966,8 +1025,7 @@ impl StreamReceiver {
     /// still inside its first block, 10 once it is only carrying that block through the data
     /// symbols, and 24 after the middle Costas block has started to confirm it. One young track
     /// must not freeze every older noise track.
-    fn weakest_evictable(&self, score: i16) -> Option<usize> {
-        let now = self.row;
+    fn weakest_evictable(&self, now: u16, score: i16) -> Option<usize> {
         let mut best: Option<(usize, i32)> = None;
         for (index, track) in self.tracks.iter().enumerate() {
             if track.active == 0 || track.done != 0 {

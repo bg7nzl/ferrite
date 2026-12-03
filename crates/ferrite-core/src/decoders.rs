@@ -338,7 +338,7 @@ impl DecoderPool {
         &mut self,
         block: &[i16],
         found: impl FnMut(Found),
-        on_ft8_cand: fn(&uft8::Ft8StreamCand),
+        on_ft8_cand: fn(&uft8::Ft8StreamCand) -> bool,
         on_ft8_wf_ready: fn(),
     ) {
         match self.state {
@@ -440,7 +440,7 @@ fn tune_waterfall(rx: &mut uft8::WaterfallReceiver, cfg: Ft8DspCfg) {
 fn push_ft8(
     d: &mut Ft8Decoder,
     block: &[i16],
-    on_cand: fn(&uft8::Ft8StreamCand),
+    on_cand: fn(&uft8::Ft8StreamCand) -> bool,
     on_wf_ready: fn(),
 ) {
     match d.cfg.mode {
@@ -603,7 +603,9 @@ mod tests {
     #[test]
     fn ft8_switches_in_place() {
         use crate::msg::{DecoderKind, Ft8DspCfg, Ft8Mode};
-        fn noop_cand(_: &uft8::Ft8StreamCand) {}
+        fn noop_cand(_: &uft8::Ft8StreamCand) -> bool {
+            true
+        }
         fn noop_wf() {}
 
         let mut pool = DecoderPool::new();

@@ -101,8 +101,9 @@ fn inverted_spectrum_decodes_when_tones_are_flipped() {
 #[test]
 fn inverted_audio_candidates_decode_outside_the_receiver() {
     static CANDS: std::sync::Mutex<Vec<uft8::Ft8StreamCand>> = std::sync::Mutex::new(Vec::new());
-    fn push_cand(cand: &uft8::Ft8StreamCand) {
+    fn push_cand(cand: &uft8::Ft8StreamCand) -> bool {
         CANDS.lock().unwrap().push(*cand);
+        true
     }
 
     let text = "CQ DX BG7NZL OL63";
@@ -124,6 +125,48 @@ fn inverted_audio_candidates_decode_outside_the_receiver() {
     let payload = cands.iter().find_map(|cand| uft8::decode_stream_cand(&mut ldpc, cand, 20));
     let payload = payload.expect("ldpc");
     assert_eq!(text_of(&payload), text);
+}
+
+#[test]
+fn candidate_queue_backpressure_keeps_simultaneous_stations() {
+    static QUEUE: std::sync::Mutex<Vec<uft8::Ft8StreamCand>> = std::sync::Mutex::new(Vec::new());
+    fn push_depth_two(cand: &uft8::Ft8StreamCand) -> bool {
+        let mut q = QUEUE.lock().unwrap();
+        if q.len() >= 2 {
+            return false;
+        }
+        q.push(*cand);
+        true
+    }
+
+    // Six stations all starting at t = 0.48 s reach symbol 71 on the exact same hop, while the
+    // channel between DSP and UI holds at most 2 candidates at once.
+    let stations = [
+        Station::new("CQ BG7NZL OL63", 400.0, 0.48, 800.0),
+        Station::new("K1ABC W1AW FN42", 750.0, 0.48, 1_000.0),
+        Station::new("JA1XYZ W6ABC PM95", 1_100.0, 0.48, 1_200.0),
+        Station::new("CQ DX BG7NZL OL63", 1_450.0, 0.48, 2_500.0),
+        Station::new("VK2DEF ZL1GHI QF56", 1_800.0, 0.48, 1_500.0),
+        Station::new("DL1AAA F5BBB JN48", 2_150.0, 0.48, 1_800.0),
+    ];
+    let pcm = synthesize(&stations, Some(10.0), 14.0);
+    let mut rx = StreamReceiver::new();
+    rx.init_in_place();
+    QUEUE.lock().unwrap().clear();
+
+    let mut ldpc = uft8::Ldpc::new();
+    let mut got = BTreeSet::new();
+    for chunk in pcm.chunks(CHUNK) {
+        rx.push_24k_candidates(chunk, push_depth_two);
+        let drained = std::mem::take(&mut *QUEUE.lock().unwrap());
+        for cand in &drained {
+            if let Some(payload) = uft8::decode_stream_cand(&mut ldpc, cand, 20) {
+                got.insert(text_of(&payload));
+            }
+        }
+    }
+    let want: BTreeSet<String> = stations.iter().map(|s| s.text.clone()).collect();
+    assert_eq!(got, want, "depth-2 queue dropped simultaneous stations: got {got:?}");
 }
 
 #[test]

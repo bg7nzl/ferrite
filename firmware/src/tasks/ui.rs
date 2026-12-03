@@ -1041,7 +1041,7 @@ pub async fn task() {
             }
             // FT8: every turn while its screen is open, a candidate waits, or a waterfall is ready
             if house || ft8.due(&app, store, &live) {
-                ft8.poll(&mut app, store, &live);
+                urgent |= ft8.poll(&mut app, store, &live);
             }
         }
         sec!(2); // aprs, decode
@@ -1334,6 +1334,9 @@ pub async fn task() {
         }
         if app.sat_busy() {
             period = period.min(1); // SAT-6: the next slice of the prediction at once
+        }
+        if ft8.busy() {
+            period = period.min(1); // FT8: next waterfall decode slice or queued candidate at once
         }
         #[cfg(feature = "bench")]
         if bt_q.is_some() {

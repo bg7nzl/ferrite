@@ -414,6 +414,7 @@ fn feed(x: &[i16], level: u16, heard: &mut bool, since_cap: &mut Option<u32>) {
                 *handed = true;
                 FT8_WF_TRIGGER.store(false, Release);
                 FT8_WF_STATE.store(THREAD_OWNS, Release);
+                crate::chan::TERM_WAKE.signal(());
                 return;
             }
         }
@@ -446,12 +447,18 @@ fn feed(x: &[i16], level: u16, heard: &mut bool, since_cap: &mut Option<u32>) {
     *heard = busy;
 }
 
-fn ft8_cand_found(cand: &ferrite_core::uft8::Ft8StreamCand) {
-    let _ = FT8_CANDS.try_send(*cand);
+fn ft8_cand_found(cand: &ferrite_core::uft8::Ft8StreamCand) -> bool {
+    if FT8_CANDS.try_send(*cand).is_ok() {
+        crate::chan::TERM_WAKE.signal(());
+        true
+    } else {
+        false
+    }
 }
 
 fn ft8_wf_ready() {
     FT8_WF_STATE.store(THREAD_OWNS, Release);
+    crate::chan::TERM_WAKE.signal(());
 }
 
 /// Syncs [`SLOT`] with the requested decoders once the UI task is not borrowing the waterfall.
