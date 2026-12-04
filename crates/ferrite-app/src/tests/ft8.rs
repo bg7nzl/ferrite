@@ -39,10 +39,10 @@ fn menu_opens_on_20m_usb_stream() {
     assert!(matches!(t.app.screen(), Screen::Ft8(_)));
     assert_eq!(t.app.radio.mode, Mode::Ft8);
     let s = scr(&t);
-    assert_eq!((s.band, s.lsb, s.mode, s.win), (ft8::BAND_DEFAULT, false, Ft8Mode::Stream, ft8::WINDOW_DEFAULT));
+    assert_eq!((s.band, s.lsb, s.mode, s.win), (ft8::BAND_DEFAULT, false, Ft8Mode::Stream, ft8::WIDE_DEFAULT));
     assert_eq!(ft8::band(s.band).0, 1_407_400);
     let c = cfg(&t);
-    assert_eq!((c.mode, c.center_hz, c.invert), (Ft8Mode::Stream, 1_500, false));
+    assert_eq!((c.mode, c.center_hz, c.invert), (Ft8Mode::Stream, 1_200, false));
     assert!(t.cmds().contains(&RadioCmd::Ft8Rx { freq: 1_407_400, lsb: false }));
     assert_eq!(t.freq(), slot, "slot A stays where it was");
     assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
@@ -85,7 +85,7 @@ fn hash_and_star() {
     t.open(Dest::Ft8);
     assert_eq!(scr(&t).mode, Ft8Mode::Stream);
     t.tap(Key::Star);
-    assert_eq!(scr(&t).win, ft8::WINDOW_DEFAULT, "stream already covers the band");
+    assert_eq!(scr(&t).win, ft8::WIDE_DEFAULT, "stream already covers the band");
     assert_eq!(t.app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Full band"));
     t.tap(Key::Hash);
     assert_eq!(scr(&t).mode, Ft8Mode::Wide);
@@ -94,15 +94,21 @@ fn hash_and_star() {
     t.tap(Key::Hash);
     assert_eq!(scr(&t).mode, Ft8Mode::Stream);
     t.tap(Key::Hash); // Wide, so * has a window
-    assert_eq!(cfg(&t).center_hz, 1_500);
+    assert_eq!(cfg(&t).center_hz, 1_200);
     let seq = cfg(&t).seq;
     t.tap(Key::Star);
-    assert_eq!(cfg(&t).center_hz, 2_100);
+    assert_eq!(cfg(&t).center_hz, 1_600);
     assert_ne!(cfg(&t).seq, seq, "moving the window resets the slot");
+    for _ in 0..ft8::WIDE_WINDOWS.len() - 1 {
+        t.tap(Key::Star);
+    }
+    assert_eq!(cfg(&t).center_hz, 1_200, "Wide windows wrap");
+    t.tap(Key::Hash); // Zoom opens on its own middle window
+    assert_eq!(cfg(&t).center_hz, 1_200);
     t.tap(Key::Star);
-    assert_eq!(cfg(&t).center_hz, 800);
-    t.tap(Key::Star);
-    assert_eq!(cfg(&t).center_hz, 1_500);
+    assert_eq!(cfg(&t).center_hz, 1_400);
+    t.tap(Key::Hash); // back to Stream; the next # starts Wide at 1 200 again
+    t.tap(Key::Hash);
     // 20 m is below 24 MHz: LSB does not invert.
     t.hold(Key::Star);
     assert!(scr(&t).lsb);
