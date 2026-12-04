@@ -48,6 +48,23 @@ fn menu_opens_on_20m_usb_stream() {
     assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
 }
 
+/// OK on the Grid row opens the editor while FT8 receive stays up. The page is drawn
+/// without a band buffer; that buffer overflowed the main stack on the radio.
+#[test]
+fn grid_editor_opens_while_ft8_runs() {
+    let mut t = T::new();
+    t.open(Dest::Ft8);
+    t.hold(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Ft8(s) if s.opt == 1));
+    t.tap(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Text(s) if s.to == crate::screens::text::TextFor::GridFt8));
+    assert_eq!(t.app.radio.mode, Mode::Ft8);
+    let mut fb = FrameBuffer::new();
+    t.render(&mut fb);
+    let ink = (24..280).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| fb.at(x, y) != ferrite_ui::gfx::BG).count();
+    assert!(ink > 400, "grid editor drew, ink {ink}");
+}
+
 /// ◀▶ walks the dial frequencies and wraps. Slot A is not retuned.
 #[test]
 fn arrows_walk_the_dial_and_wrap() {
