@@ -309,6 +309,12 @@ impl View for Text {
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, _: &Cx<impl ChannelStore>) {
+        // FT8 is still under BACK, so the decoder keeps running. A band buffer on this page
+        // sits inside `fresh` and overflows the main stack.
+        if self.to == TextFor::GridFt8 {
+            draw_ft8_grid(self, app, lcd);
+            return;
+        }
         let t = app.text;
         if app.dirty(R_TOP, Mix::new().any(&self.to).h(&t).h(&self.mode).h(&self.tail).get()) {
             w::field(lcd, 8, 224, 24, 41, 37, self.to.label().as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
@@ -367,6 +373,78 @@ impl View for Text {
             return Hints::new(&[("OK", "Keep"), back]);
         }
         Hints::new(&[("#", MODES[self.next_mode() as usize]), ("OK", "Keep"), back])
+    }
+}
+
+/// The FT8 grid editor, drawn with panel primitives only (no `canvas::banded`).
+fn draw_ft8_grid(s: Text, app: &mut App, lcd: &mut impl Panel) {
+    let t = app.text;
+    if app.dirty(R_TOP, Mix::new().any(&s.to).h(&t).h(&s.mode).h(&s.tail).get()) {
+        w::field(lcd, 8, 224, 24, 41, 37, s.to.label().as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
+        let (x, y, w_, h) = (8, 44, 224, 30);
+        let cursor = s.tail == 0;
+        lcd.fill(x, y, w_, h, BG);
+        lcd.fill_r(x, y, w_, h, 2, FOCUS);
+        let (vx, vb) = (x + 8, y + h / 2 + 5);
+        let v = w::fit(t.as_bytes(), &UI_12B, x + w_ - vx - if cursor { 14 } else { 4 });
+        let vw = lcd.text4_rows(vx, vb, v, &UI_12B, TEXT, FOCUS, vb - 15, vb + 4);
+        if cursor {
+            lcd.fill(vx + vw + 1, vb - 12, 7, 15, TEXT);
+        }
+        lcd.frame_r(x, y, w_, h, 2, BLUE);
+        if s.tail > 0 {
+            let k = t.len() - (s.tail as usize).min(t.len());
+            let cx = 16 + text4_width(&t.as_bytes()[..k], &UI_12B);
+            lcd.fill(cx, 64 - 12, 2, 15, TEXT);
+        }
+        let mut c = Buf::<16>::new();
+        let _ = uwrite!(c, "{}/{}", t.len(), s.to.max());
+        w::field(lcd, 8, 100, 78, 95, 91, c.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
+        let mode = MODES[s.mode as usize % 4].as_bytes();
+        lcd.fill(108, 78, 132, 17, BG);
+        let tw = text4_width(mode, &UI_12B) + 10;
+        let tx = 232 - tw;
+        let back = if ferrite_ui::theme::get() == ferrite_ui::theme::NIGHT_RED { BLUE } else { BG };
+        w::field(lcd, tx, tw, 78, 93, 90, mode, &w::st(&UI_12B, BLUE, back, Align::Center));
+        lcd.frame_r(tx, 78, tw, 15, 1, BLUE);
+    }
+    if app.dirty(R_HELP, Mix::new().h(&s.mode).any(&s.to).get()) {
+        let hash_: &[u8] = if s.mode == 0 { b"digits" } else { b"letters" };
+        const ORDER: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11];
+        const DIGITS: [u8; 10] = *b"0123456789";
+        let m = s.keys();
+        for (i, &k) in ORDER.iter().enumerate() {
+            let (cx, cy) = (8 + (i as i32 % 3) * 76, 104 + (i as i32 / 3) * 24);
+            lcd.fill(cx, cy, 72, 22, BG);
+            lcd.frame_r(cx, cy, 72, 22, 1, LINE);
+            let (key, text): (&[u8], &[u8]) = match k {
+                10 => (b"*", b""),
+                11 => (b"#", hash_),
+                d => (core::slice::from_ref(&DIGITS[d as usize]), legend(m, d)),
+            };
+            let kw = lcd.text4_rows(cx + 6, cy + 16, key, &UI_12B, TEXT, BG, cy + 1, cy + 21);
+            let shown = w::fit(text, &UI_12, 72 - 18 - kw);
+            lcd.text4_rows(cx + 12 + kw, cy + 16, shown, &UI_12, SUB, BG, cy + 1, cy + 21);
+        }
+        let tip = crate::text::load(txt!("Tap a key again for its next letter. Capitals only."));
+        let (px, py, pw, lines, lh) = (8, 206, 224, 2, 17);
+        lcd.fill(px, py, pw, lines * lh, BG);
+        let (mut line, mut rest) = (0, tip.as_bytes());
+        while !rest.is_empty() && line < lines {
+            let mut cut = rest.len();
+            if let Some(nl) = rest.iter().position(|&c| c == b'\n') {
+                cut = nl;
+            }
+            if text4_width(&rest[..cut], &UI_12) > pw {
+                let fits = |i: usize| text4_width(&rest[..i], &UI_12) <= pw;
+                cut = (1..cut).rev().find(|&i| rest[i] == b' ' && fits(i)).unwrap_or_else(|| w::fit(rest, &UI_12, pw).len());
+            }
+            let base = py + line * lh + UI_12.ascent as i32 + (lh - UI_12.line_h as i32) / 2;
+            lcd.text4_rows(px, base, &rest[..cut], &UI_12, SUB, BG, py + line * lh, py + (line + 1) * lh);
+            rest = &rest[cut..];
+            rest = rest.strip_prefix(b" ").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+            line += 1;
+        }
     }
 }
 
