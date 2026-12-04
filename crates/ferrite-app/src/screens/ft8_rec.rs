@@ -52,6 +52,9 @@ fn stage_label(stage: u8) -> &'static str {
 
 fn band_name(freq: u32) -> &'static str {
     match band_id(freq) {
+        160 => "160m",
+        80 => "80m",
+        60 => "60m",
         40 => "40m",
         30 => "30m",
         20 => "20m",
@@ -61,6 +64,7 @@ fn band_name(freq: u32) -> &'static str {
         10 => "10m",
         6 => "6m",
         2 => "2m",
+        125 => "1.25m",
         70 => "70cm",
         _ => "",
     }
