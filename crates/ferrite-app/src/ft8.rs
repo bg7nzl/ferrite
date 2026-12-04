@@ -11,7 +11,7 @@ use ferrite_core::ft8qso::{
     Ft8Engine, QsoCtx, TxResponse, CQ_MAX_REPEATS, TX_DELTA_MAX_HZ, TX_DELTA_MIN_HZ,
 };
 use ferrite_core::ft8tx::{pack_tones, FT8_END_MS, FT8_MAX_START_MS, FT8_TONES};
-use ferrite_core::msg::{Ft8DspCfg, LiveAll, ModeLive, RadioCmd};
+use ferrite_core::msg::{Ft8DspCfg, Ft8Mode, LiveAll, ModeLive, RadioCmd};
 use ferrite_core::txplan;
 use uft8::{decode_message, encode_nonstd, encode_std, CallHashTable};
 
@@ -29,8 +29,14 @@ pub const TEXT_CAP: usize = 28;
 /// Callsigns remembered in the 22-bit hash ring (`CallHashTable<16>` is 242 B).
 const HASH_CAP: usize = 16;
 /// Audio windows `*` steps through in Wide and Zoom (Hz). The middle one is the default.
-pub const WINDOWS: [u16; 3] = [800, 1_500, 2_100];
-pub const WINDOW_DEFAULT: u8 = 1;
+/// Wide centers. Each window is ±400 Hz; the 400 Hz step overlaps the next window by half.
+pub const WIDE_WINDOWS: [u16; 6] = [400, 800, 1_200, 1_600, 2_000, 2_400];
+/// 1 200 Hz, the middle Wide window.
+pub const WIDE_DEFAULT: u8 = 2;
+/// Zoom centers. Each window is ±200 Hz; the 200 Hz step overlaps the next window by half.
+pub const ZOOM_WINDOWS: [u16; 12] = [200, 400, 600, 800, 1_000, 1_200, 1_400, 1_600, 1_800, 2_000, 2_200, 2_400];
+/// 1 200 Hz, the middle Zoom window.
+pub const ZOOM_DEFAULT: u8 = 5;
 
 /// Standard FT8 dial frequencies (10 Hz units) and the band each one is known by. ◀▶ walks this table.
 /// Nothing here reads or writes slot A.
@@ -66,9 +72,26 @@ pub fn band(i: u8) -> (Freq10, &'static str) {
     BANDS[i as usize % BANDS.len()]
 }
 
-/// Window `i` of [`WINDOWS`], wrapping.
-pub fn center_hz(i: u8) -> u16 {
-    WINDOWS[i as usize % WINDOWS.len()]
+/// Centers `*` steps through. Stream does not use them; the Wide list is the fallback.
+pub fn windows(mode: Ft8Mode) -> &'static [u16] {
+    match mode {
+        Ft8Mode::Zoom => &ZOOM_WINDOWS,
+        _ => &WIDE_WINDOWS,
+    }
+}
+
+/// Middle window for `mode`. Stream keeps the Wide default until `#` selects a windowed mode.
+pub fn window_default(mode: Ft8Mode) -> u8 {
+    match mode {
+        Ft8Mode::Zoom => ZOOM_DEFAULT,
+        _ => WIDE_DEFAULT,
+    }
+}
+
+/// Window `i` of [`windows`], wrapping.
+pub fn center_hz(mode: Ft8Mode, i: u8) -> u16 {
+    let w = windows(mode);
+    w[i as usize % w.len()]
 }
 
 /// Tone inversion for the decoder. Below 24 MHz the SI4732 selects USB or LSB itself; from 24 MHz up the
@@ -1206,7 +1229,7 @@ fn dsp_cfg(app: &App, live: &LiveAll, data: &dyn Data) -> Option<Ft8DspCfg> {
         return None;
     }
     let (freq, _) = band(s.band);
-    Some(Ft8DspCfg { mode: s.mode, band: s.band, center_hz: center_hz(s.win), invert: invert(s.lsb, freq), seq: s.seq })
+    Some(Ft8DspCfg { mode: s.mode, band: s.band, center_hz: center_hz(s.mode, s.win), invert: invert(s.lsb, freq), seq: s.seq })
 }
 
 fn heard(

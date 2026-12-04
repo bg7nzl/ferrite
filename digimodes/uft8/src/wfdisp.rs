@@ -1,11 +1,11 @@
-//! Fixed 0–3000 Hz FT8 waterfall strip helpers (240 columns × 32 rows, 12.5 Hz/col, 1.875 s/row).
+//! Fixed 0–2500 Hz FT8 waterfall strip helpers (240 columns × 32 rows, 10.42 Hz/col, 1.875 s/row).
 //!
 //! Pure `no_std`, zero-allocation logic shared between the decoders' hop hook (DSP interrupt
 //! context, zero-wait flash) and the UI row renderer (thread mode, slow flash).
 
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-/// Display columns across the fixed 0–3000 Hz axis (`12.5 Hz` per column).
+/// Display columns across the fixed 0–2500 Hz axis (`10.42 Hz` per column).
 pub const WF_COLS: usize = 240;
 /// History rows kept in ST7789 GRAM (`4 slots × 8 rows = 32 rows`).
 pub const WF_ROWS: usize = 32;
@@ -22,9 +22,9 @@ pub const VSCR_TFA: u16 = PANEL_H - (WF_TOP_Y + WF_ROWS as u16);
 /// ST7789 `VSCRDEF` Bottom Fixed Area in physical GRAM lines (`logical y = 0..48`, 48 rows).
 pub const VSCR_BFA: u16 = WF_TOP_Y;
 
-/// Total displayed audio span in millihertz (`3,000 Hz`).
-pub const WF_SPAN_MHZ: i32 = 3_000_000;
-/// Width of one column in millihertz (`12.5 Hz`).
+/// Total displayed audio span in millihertz (`2,500 Hz`, the Stream passband).
+pub const WF_SPAN_MHZ: i32 = 2_500_000;
+/// Width of one column in millihertz (`2_500_000 / 240 = 10_416`, truncating 0.67 mHz).
 pub const WF_COL_MHZ: i32 = WF_SPAN_MHZ / WF_COLS as i32;
 /// Span of the 8 FT8 tones (`7 × 6.25 Hz = 43.75 Hz`) in millihertz.
 const FT8_TONE_SPAN_MHZ: i32 = 7 * 6_250;
@@ -66,7 +66,7 @@ pub(crate) fn emit_spectrum(bins: &[u8], floor_sub: u8, start_mhz: i32, step_mhz
 
 /// Fold one hop of quantized half-dB bins into the 240-column peak-hold row.
 ///
-/// Bins outside `0..3000 Hz` are ignored. Bins inside the active passband map to `1..=RX_MAX`
+/// Bins outside `0..2500 Hz` are ignored. Bins inside the active passband map to `1..=RX_MAX`
 /// (leaving out-of-passband columns at `0` = pure black) and combine with `fetch_max`. Because
 /// TX markers sit at `253..=255 > RX_MAX`, RX hops can never overwrite a TX marker.
 #[allow(clippy::manual_range_contains)]
@@ -192,10 +192,24 @@ pub fn color_of(v: u8) -> u16 {
 }
 
 /// Convert a 240-byte peak-hold row into 240 RGB565 pixels for `St7789::blit`.
+///
+/// A black column touching a lit one is painted red, on the black side. Stacked
+/// down the strip those pixels are the passband edge.
 pub fn colorize_row(hold: &[u8; WF_COLS], out: &mut [u16; WF_COLS]) {
     let mut i = 0;
     while i < WF_COLS {
         out[i] = color_of(hold[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < WF_COLS {
+        if hold[i] == 0 {
+            let left = i > 0 && hold[i - 1] != 0;
+            let right = i + 1 < WF_COLS && hold[i + 1] != 0;
+            if left || right {
+                out[i] = COLOR_TX_HIGH;
+            }
+        }
         i += 1;
     }
 }
@@ -217,33 +231,31 @@ mod tests {
     }
 
     #[test]
-    fn stream_bins_map_to_first_200_cols_and_take_max() {
+    fn stream_bins_fill_the_axis_and_take_max() {
         let hold = empty_hold();
         let mut bins = [24u8; 400];
         bins[0] = 34; // col 0: above = 10
         bins[1] = 44; // col 0: above = 20 -> max wins
-        bins[398] = 54; // col 199: above = 30
-        bins[399] = 40; // col 199: above = 16 -> 30 stays
+        bins[398] = 54; // col 238: above = 30
+        bins[399] = 40; // col 239: above = 16
         fold_rx(&hold, &bins, 24, 0, 6_250);
         let s = snap(&hold);
         assert_eq!(s[0], 20);
-        assert_eq!(s[199], 30);
-        for c in 0..200 {
+        assert_eq!(s[238], 30);
+        assert_eq!(s[239], 16);
+        for c in 0..WF_COLS {
             assert!(s[c] >= 1, "in-band col {c} should be >= 1");
-        }
-        for c in 200..WF_COLS {
-            assert_eq!(s[c], 0, "out-of-band col {c} must stay black");
         }
     }
 
     #[test]
-    fn wide_1500_lights_only_cols_88_to_151() {
+    fn wide_1500_lights_only_cols_105_to_181() {
         let hold = empty_hold();
         let bins = [30u8; 128];
         fold_rx(&hold, &bins, 10, 1_100_000, 6_250);
         let s = snap(&hold);
         for c in 0..WF_COLS {
-            if (88..=151).contains(&c) {
+            if (105..=181).contains(&c) {
                 assert_eq!(s[c], 20, "col {c}");
             } else {
                 assert_eq!(s[c], 0, "col {c} outside Wide 1500 must be 0");
@@ -252,13 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn zoom_1500_lights_only_cols_104_to_135() {
+    fn zoom_1500_lights_only_cols_124_to_162() {
         let hold = empty_hold();
         let bins = [25u8; 128];
         fold_rx(&hold, &bins, 10, 1_300_000, 3_125);
         let s = snap(&hold);
         for c in 0..WF_COLS {
-            if (104..=135).contains(&c) {
+            if (124..=162).contains(&c) {
                 assert_eq!(s[c], 15, "col {c}");
             } else {
                 assert_eq!(s[c], 0, "col {c} outside Zoom 1500 must be 0");
@@ -270,54 +282,74 @@ mod tests {
     fn retuning_center_shifts_band_without_erasing_prior_cols() {
         let hold = empty_hold();
         let bins = [20u8; 128];
-        // Center 800 Hz Wide: 400..1200 Hz -> cols 32..=95 (64 cols)
+        // Center 800 Hz Wide: 400..1194 Hz -> cols 38..=114
         fold_rx(&hold, &bins, 5, 400_000, 6_250);
-        // Center 2100 Hz Wide: 1700..2500 Hz -> cols 136..=199 (64 cols)
+        // Center 2100 Hz Wide: 1700..2494 Hz -> cols 163..=239
         fold_rx(&hold, &bins, 5, 1_700_000, 6_250);
         let s = snap(&hold);
-        for c in 32..=95 {
+        for c in 38..=114 {
             assert_eq!(s[c], 15, "first window col {c} preserved");
         }
-        for c in 96..=135 {
+        for c in 115..=162 {
             assert_eq!(s[c], 0, "gap col {c} stays 0");
         }
-        for c in 136..=199 {
+        for c in 163..=239 {
             assert_eq!(s[c], 15, "second window col {c} lit");
         }
     }
 
     #[test]
-    fn tx_marks_four_cols_preserves_rx_and_blocks_rx_overwrite() {
+    fn tx_marks_five_cols_preserves_rx_and_blocks_rx_overwrite() {
         let hold = empty_hold();
         let bins = [50u8; 400];
         fold_rx(&hold, &bins, 24, 0, 6_250);
-        stamp_tx(&hold, 1_500, 0); // Low -> 253 at cols 120..=123
+        stamp_tx(&hold, 1_500, 0); // Low -> 253 at cols 144..=148
         let s = snap(&hold);
-        assert_eq!(s[119], 26);
-        assert_eq!(&s[120..=123], &[MARK_LOW; 4]);
-        assert_eq!(s[124], 26);
+        assert_eq!(s[143], 26);
+        assert_eq!(&s[144..=148], &[MARK_LOW; 5]);
+        assert_eq!(s[149], 26);
 
         // Subsequent louder RX hop must NOT overwrite TX marks, while updating neighbours.
         let louder = [120u8; 400];
         fold_rx(&hold, &louder, 24, 0, 6_250);
         let s2 = snap(&hold);
-        assert_eq!(s2[119], 96);
-        assert_eq!(&s2[120..=123], &[MARK_LOW; 4]);
-        assert_eq!(s2[124], 96);
+        assert_eq!(s2[143], 96);
+        assert_eq!(&s2[144..=148], &[MARK_LOW; 5]);
+        assert_eq!(s2[149], 96);
 
         // Mid and High markers map to their distinct codes and colours.
         let mut out = [0u8; WF_COLS];
         take_row(&hold, &mut out);
         assert_eq!(snap(&hold), [0u8; WF_COLS], "take_row zeroes hold");
         stamp_tx(&hold, 1_500, 1);
-        assert_eq!(&snap(&hold)[120..=123], &[MARK_MID; 4]);
+        assert_eq!(&snap(&hold)[144..=148], &[MARK_MID; 5]);
         clear_hold(&hold);
         stamp_tx(&hold, 1_500, 2);
-        assert_eq!(&snap(&hold)[120..=123], &[MARK_HIGH; 4]);
+        assert_eq!(&snap(&hold)[144..=148], &[MARK_HIGH; 5]);
         assert_eq!(color_of(0), 0x0000);
         assert_eq!(color_of(MARK_LOW), COLOR_TX_LOW);
         assert_eq!(color_of(MARK_MID), COLOR_TX_MID);
         assert_eq!(color_of(MARK_HIGH), COLOR_TX_HIGH);
+    }
+
+    #[test]
+    fn black_edges_are_red_dots_on_the_black_side() {
+        let mut hold = [0u8; WF_COLS];
+        for c in 105..=181 {
+            hold[c] = 20;
+        }
+        let mut px = [0u16; WF_COLS];
+        colorize_row(&hold, &mut px);
+        assert_eq!(px[104], COLOR_TX_HIGH);
+        assert_eq!(px[182], COLOR_TX_HIGH);
+        assert_eq!(px[103], 0);
+        assert_eq!(px[183], 0);
+        assert_ne!(px[105], COLOR_TX_HIGH);
+        assert_ne!(px[181], COLOR_TX_HIGH);
+
+        let full = [1u8; WF_COLS];
+        colorize_row(&full, &mut px);
+        assert!(px.iter().all(|&c| c != COLOR_TX_HIGH));
     }
 
     #[test]

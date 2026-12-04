@@ -1045,7 +1045,7 @@ fn ft8_readback(d: &mut Desc, s: &screens::ft8::Ft8, data: &dyn crate::data::Dat
             ferrite_core::msg::Ft8Mode::Wide => b"WIDE",
             ferrite_core::msg::Ft8Mode::Zoom => b"ZOOM",
         });
-        kn(l, "center", crate::ft8::center_hz(s.win) as u32);
+        kn(l, "center", crate::ft8::center_hz(s.mode, s.win) as u32);
         kn(l, "seq", s.seq as u32);
         kn(l, "radio", radio as u32);
     }
