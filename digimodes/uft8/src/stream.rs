@@ -44,6 +44,10 @@ const DEFAULT_THRESHOLD: i16 = 40;
 const DEFAULT_SEARCH_UNTIL: u16 = 48;
 const DEFAULT_MIN_BIN: u16 = 16;
 const DEFAULT_ITERS: u8 = 20;
+/// Costas symbols that must sit inside the capture before a track opens.
+/// Three keeps a strong station whose first symbols started before the capture (DT about −1.2 s)
+/// on the right symbol clock. Two symbols is a noise spike once the sum is scaled up to seven.
+const MIN_SYNC_SYMS: u8 = 3;
 /// Bins used for the per-hop noise floor (`200 Hz .. 2_500 Hz`).
 const FLOOR_LO: usize = 32;
 /// 25th percentile of the `368` passband bins. Fits in the `u8` histogram counters.
@@ -375,7 +379,8 @@ fn window_frame(prev: &mut [i16; HOP], fft: &mut [i16; FRAME]) {
 #[repr(C)]
 struct Track {
     llr: [i8; 174],
-    start: u16,
+    /// Hop of Costas symbol 0. Negative when that symbol began before the first hop fed.
+    start: i16,
     bin: u16,
     score: i16,
     active: u8,
@@ -404,7 +409,7 @@ struct DecodeRequest {
     llr: [i8; 174],
     bin: u16,
     freq_sub: u8,
-    start: u16,
+    start: i16,
     score: i16,
     symbols: i16,
 }
@@ -418,8 +423,8 @@ pub struct StreamHit {
     pub bin: u16,
     /// `0` = integer bin, `1` = `+3.125 Hz`.
     pub freq_sub: u8,
-    /// Spectrum row of the first Costas symbol. Rows are 80 ms apart from the first hop fed.
-    pub start_row: u16,
+    /// Hop of Costas symbol 0, 80 ms each. Negative when the symbol began before the capture.
+    pub start_row: i16,
     /// Sum of Costas contrasts in 0.5 dB units (first block, plus whichever later blocks had arrived).
     pub sync_score: i16,
     /// `(mean contrast) / 2 - 26`, matching ft8_lib's `(signal - noise) / 2 - 26`.
@@ -448,8 +453,8 @@ pub struct Ft8StreamCand {
     pub llr: [i8; 174],
     /// Tone-0 frequency in tenths of a hertz.
     pub freq_hz_tenths: u16,
-    /// Spectrum row of the first Costas symbol.
-    pub start_row: u16,
+    /// Hop of Costas symbol 0, 80 ms each. Negative when the symbol began before the capture.
+    pub start_row: i16,
     /// Sum of Costas contrasts in 0.5 dB units.
     pub sync_score: i16,
     /// `(mean contrast) / 2 - 26`.
@@ -588,7 +593,8 @@ impl StreamReceiver {
         self.threshold = threshold;
     }
 
-    /// Latest spectrum row at which the first Costas symbol may start. `0` searches only row 0.
+    /// Latest hop at which Costas symbol 0 may start. Earlier hops, including ones before the
+    /// capture (`start < 0`), are searched as well.
     pub fn set_search_until(&mut self, row: u16) {
         self.search_until = row;
     }
@@ -790,7 +796,8 @@ impl StreamReceiver {
         if let Out::Cand(on_cand) = emit {
             self.flush_pending_cands(*on_cand);
         }
-        if now >= 12 && now - 12 <= usize::from(self.search_until) {
+        let start = now as i32 - 12;
+        if visible_syms(start) >= MIN_SYNC_SYMS && start <= i32::from(self.search_until) {
             let min_pos = usize::from(self.min_bin).min(BINS - 8) * 2;
             let (bin0, sub0) = split_pos(min_pos);
             self.search_left = i16::MIN;
@@ -839,29 +846,34 @@ impl StreamReceiver {
         if self.tracks[index].active == 0 || self.tracks[index].done == TRACK_PENDING_CAND {
             return None;
         }
-        let start = usize::from(self.tracks[index].start);
-        let delta = now.wrapping_sub(start);
-        if delta % 2 != 0 {
+        let start = i32::from(self.tracks[index].start);
+        let delta = now as i32 - start;
+        if delta < 0 || delta % 2 != 0 {
             return None;
         }
-        let symbol = delta / 2;
+        let symbol = (delta / 2) as usize;
+        let row = start + delta;
         let bin = usize::from(self.tracks[index].bin);
         let freq_sub = self.tracks[index].freq_sub;
-        let mut tones = tone_block_at(&self.ring[now % ROWS], bin, freq_sub);
-        if self.invert {
-            tones.reverse();
-        }
-        if let Some(data) = data_index(symbol) {
-            let mut llr = [0i8; 3];
-            demap_u8_tones(&tones, &mut llr);
-            let at = 3 * data;
-            self.tracks[index].llr[at..at + 3].copy_from_slice(&llr);
-        }
-        if later_costas(symbol) {
-            let added = contrast_of(&tones, usize::from(COSTAS[symbol % 36]));
-            let sum = i32::from(self.tracks[index].score) + i32::from(added);
-            self.tracks[index].score = clamp_i16(sum);
-            self.tracks[index].sync_syms = self.tracks[index].sync_syms.saturating_add(1);
+        // A hop before the capture is an erasure: the soft bits stay 0 and this Costas symbol
+        // does not move the score. The symbol index is still the true one, so later hops line up.
+        if row >= 0 {
+            let mut tones = tone_block_at(&self.ring[row as usize % ROWS], bin, freq_sub);
+            if self.invert {
+                tones.reverse();
+            }
+            if let Some(data) = data_index(symbol) {
+                let mut llr = [0i8; 3];
+                demap_u8_tones(&tones, &mut llr);
+                let at = 3 * data;
+                self.tracks[index].llr[at..at + 3].copy_from_slice(&llr);
+            }
+            if later_costas(symbol) {
+                let added = i32::from(contrast_of(&tones, usize::from(COSTAS[symbol % 36])));
+                let sum = i32::from(self.tracks[index].score) + added;
+                self.tracks[index].score = clamp_i16(sum);
+                self.tracks[index].sync_syms = self.tracks[index].sync_syms.saturating_add(1);
+            }
         }
         let ready = symbol == 71 || (symbol == 78 && self.tracks[index].done == 0);
         let request = if ready {
@@ -914,10 +926,14 @@ impl StreamReceiver {
     }
 
     fn sync_score(&self, now: usize, bin: usize, freq_sub: u8) -> i16 {
+        let start = now as i32 - 12;
         let mut score = 0i32;
         for (offset, &tone) in COSTAS.iter().enumerate() {
-            let row = (now - 12 + offset * 2) % ROWS;
-            let mut tones = tone_block_at(&self.ring[row], bin, freq_sub);
+            let row = start + 2 * offset as i32;
+            if row < 0 {
+                continue;
+            }
+            let mut tones = tone_block_at(&self.ring[row as usize % ROWS], bin, freq_sub);
             if self.invert {
                 tones.reverse();
             }
@@ -934,6 +950,8 @@ impl StreamReceiver {
             return;
         }
         let now = usize::from(self.row.saturating_sub(1));
+        let start = now as i32 - 12;
+        let visible = visible_syms(start);
         let mut pos = usize::from(self.search_pos);
         let mut left = self.search_left;
         let mut center = self.search_center;
@@ -944,9 +962,12 @@ impl StreamReceiver {
             } else {
                 i16::MIN
             };
-            if center >= self.threshold && center > left && center >= right {
+            // `center` is the sum over the symbols that were inside the capture. Scale it back to
+            // a 7-symbol block so a clipped Costas still meets the same per-symbol threshold.
+            let norm = i32::from(center) * 7 / i32::from(visible.max(1));
+            if visible >= MIN_SYNC_SYMS && norm >= i32::from(self.threshold) && center > left && center >= right {
                 let (bin, sub) = split_pos(pos);
-                self.admit(now as u16, (now - 12) as u16, bin as u16, sub, center);
+                self.admit(now as u16, start as i16, bin as u16, sub, center);
             }
             left = center;
             center = right;
@@ -961,25 +982,29 @@ impl StreamReceiver {
         self.search_center = center;
     }
 
-    fn admit(&mut self, now: u16, start: u16, bin: u16, freq_sub: u8, score: i16) {
+    fn admit(&mut self, now: u16, start: i16, bin: u16, freq_sub: u8, score: i16) {
         // One station, one track, until the middle Costas block. An earlier hop often crosses
         // `threshold` when one or two data tones land on `COSTAS`, and that phantom used to keep
         // its own slot because only `start` within one row was merged.
+        // `score` is the raw sum. Tracks are ranked on the 7-symbol equivalent, so a 4-symbol
+        // fragment does not lose to a full block of the same per-symbol contrast.
+        let visible = i32::from(visible_syms(i32::from(start)).max(1));
+        let norm = i32::from(score) * 7 / visible;
         if let Some(index) = self.strongest_same_freq(now, bin, freq_sub) {
             let syms = i32::from(self.tracks[index].sync_syms.max(1));
             let track_mean = i32::from(self.tracks[index].score) * 7 / syms;
-            if i32::from(score) > track_mean {
+            if norm > track_mean {
                 self.install(index, start, bin, freq_sub, score);
             }
             return;
         }
-        let Some(index) = self.pick_slot(now, score) else {
+        let Some(index) = self.pick_slot(now, norm.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16) else {
             return;
         };
         self.install(index, start, bin, freq_sub, score);
     }
 
-    fn install(&mut self, index: usize, start: u16, bin: u16, freq_sub: u8, score: i16) {
+    fn install(&mut self, index: usize, start: i16, bin: u16, freq_sub: u8, score: i16) {
         self.tracks[index] = Track {
             llr: [0; 174],
             start,
@@ -987,7 +1012,7 @@ impl StreamReceiver {
             score,
             active: 1,
             done: 0,
-            sync_syms: 7,
+            sync_syms: visible_syms(i32::from(start)),
             freq_sub,
         };
     }
@@ -997,7 +1022,10 @@ impl StreamReceiver {
         let pos = i32::from(bin) * 2 + i32::from(freq_sub);
         let mut best: Option<(usize, i32)> = None;
         for (index, track) in self.tracks.iter().enumerate() {
-            if track.active == 0 || track.done != 0 || now.wrapping_sub(track.start) >= 72 {
+            let age = i32::from(now) - i32::from(track.start);
+            // Scalar compare, not `Range::contains`: that range would sit in slow flash on the DSP path.
+            #[allow(clippy::manual_range_contains)]
+            if track.active == 0 || track.done != 0 || age < 0 || age >= 72 {
                 continue;
             }
             let track_pos = i32::from(track.bin) * 2 + i32::from(track.freq_sub);
@@ -1035,7 +1063,7 @@ impl StreamReceiver {
             }
             let syms = i32::from(track.sync_syms.max(1));
             let track_mean = i32::from(track.score) * 7 / syms;
-            let margin = evict_margin(now.wrapping_sub(track.start), track.sync_syms);
+            let margin = evict_margin(i32::from(now) - i32::from(track.start), track.sync_syms);
             if i32::from(score) <= track_mean + margin {
                 continue;
             }
@@ -1051,10 +1079,22 @@ fn split_pos(pos: usize) -> (usize, u8) {
     (pos / 2, (pos & 1) as u8)
 }
 
-fn evict_margin(age: u16, sync_syms: u8) -> i32 {
+fn visible_syms(start: i32) -> u8 {
+    let mut n = 0u8;
+    for k in 0..7 {
+        if start + 2 * k >= 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn evict_margin(age: i32, _sync_syms: u8) -> i32 {
+    // Age is in hops from symbol 0. The middle Costas block starts at hop 72. A partial first
+    // block has `sync_syms < 7`, so the margin follows age rather than that count.
     if age <= 13 {
         0
-    } else if sync_syms == 7 {
+    } else if age < 72 {
         10
     } else {
         24

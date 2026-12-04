@@ -406,7 +406,7 @@ fn dt_is_tenths_from_the_nominal_half_second() {
 #[test]
 fn the_list_is_not_in_the_app() {
     let n = core::mem::size_of::<crate::App>();
-    assert!(n <= 2440, "App is {n} bytes");
+    assert!(n <= 2456, "App is {n} bytes");
     assert!(core::mem::size_of::<Ft8>() <= 16, "the screen state is {} bytes", core::mem::size_of::<Ft8>());
     assert!(core::mem::size_of::<Ft8Live>() <= 2048, "Ft8Live is {} bytes", core::mem::size_of::<Ft8Live>());
     let _ = Buf::<4>::new();

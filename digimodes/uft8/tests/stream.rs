@@ -244,6 +244,33 @@ fn push_24k_half_bin() {
 }
 
 #[test]
+fn early_dt_decodes_strong_stations() {
+    // Capture opens at the UTC slot. DT 0 is the nominal +0.5 s audio start.
+    // A non-negative start used to ignore a Costas that began before hop 0, so DT ≤ −0.7 s
+    // decoded nothing: one strong station, or a whole crowded slot together.
+    for dt in [-1.2_f64, -0.7, 0.0, 2.0] {
+        let station = Station::new("CQ DX BG7NZL OL63", 1_200.0, 0.5 + dt, 2_000.0);
+        let hits = decode_24k(&synthesize(std::slice::from_ref(&station), None, 17.0));
+        assert_eq!(hits.len(), 1, "DT {dt}: {hits:?}");
+        assert_eq!(text_of(&hits[0].payload), "CQ DX BG7NZL OL63");
+    }
+    let plan = [
+        ("CQ DX BG7NZL OL63", 400.0),
+        ("CQ BG7NZL OL63", 700.0),
+        ("K1ABC W1AW FN42", 1000.0),
+        ("JA1XYZ W6ABC PM95", 1300.0),
+        ("VK2DEF ZL1GHI QF56", 1600.0),
+        ("DL1AAA F5BBB JN48", 1900.0),
+        ("K1ABC BG7NZL FN42", 2100.0),
+        ("W1AW K1ABC FN42", 2350.0),
+    ];
+    let stations: Vec<Station> = plan.iter().map(|(text, hz)| Station::new(text, *hz, 0.5 - 1.2, 2_000.0)).collect();
+    let got = texts(&decode_24k(&synthesize(&stations, None, 17.0)));
+    let want: BTreeSet<String> = plan.iter().map(|(text, _)| (*text).to_string()).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn pure_noise_decodes_nothing() {
     let mut pcm = vec![0.0; (15.0 * FS) as usize];
     add_awgn(&mut pcm, 2_000.0, 0.0, 0xA11CE);
