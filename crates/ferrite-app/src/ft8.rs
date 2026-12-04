@@ -22,7 +22,7 @@ use crate::screens::lists::grid;
 use crate::screens::Screen;
 use crate::App;
 
-/// Rows kept, oldest first (the screen shows 13 at once). The newest title is rewritten until a line lands under it.
+/// Rows kept, oldest first (the screen shows 12 at once). The newest title is rewritten until a line lands under it.
 pub const KEEP: usize = 16;
 /// Characters kept per FT8 line (`<11-char> <11-char> R-15` is 28).
 pub const TEXT_CAP: usize = 28;
@@ -1154,7 +1154,7 @@ fn follow(app: &mut App, before: u16, after: u16) {
     } else if s.cur.sel >= after {
         s.cur.sel = after.saturating_sub(1);
     }
-    const PAGE: u16 = 13;
+    const PAGE: u16 = 12;
     if after == 0 {
         s.cur.sel = 0;
         s.cur.top = 0;

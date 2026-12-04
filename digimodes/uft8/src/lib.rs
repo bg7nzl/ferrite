@@ -25,6 +25,7 @@ pub mod ldpc;
 pub mod message;
 pub mod stream;
 pub mod waterfall;
+pub mod wfdisp;
 
 pub use constants::{
     CHECKS, COSTAS, CRC_POLY, CRC_WIDTH, FT8_LENGTH_SYNC, FT8_ND, FT8_NN, FT8_SYNC_OFFSET, GENERATOR, GRAY,
@@ -36,6 +37,7 @@ pub use hash::{hash22, CallHash, CallHashTable, HashBits, NoHash};
 pub use ldpc::{demap_log_tones, demap_u8_tones, Ldpc, LDPC_BYTES};
 pub use stream::{decode_stream_cand, Ft8StreamCand, StreamHit, StreamReceiver, BINS, ROWS, SLOT_BUDGET, STREAM_BYTES, TRACKS};
 pub use waterfall::{WaterfallHit, WaterfallMode, WaterfallReceiver, WATERFALL_BYTES, WF_BINS, WF_HOPS};
+pub use wfdisp::{set_spectrum_hook, SpectrumHook, WF_COLS, WF_ROWS};
 pub use message::{
     decode_fields, decode_message, encode_free, encode_message, encode_nonstd, encode_std, encode_telemetry, i3,
     message_type, n3, DecodedFields, MessageError, MessageType, TextBuf, MAX_MSG_LEN,

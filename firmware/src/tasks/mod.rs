@@ -6,6 +6,7 @@ pub mod aprs;
 pub mod decode;
 pub mod dsp;
 pub mod ft8;
+pub mod ft8wf;
 pub mod gps;
 pub mod input;
 pub mod link;

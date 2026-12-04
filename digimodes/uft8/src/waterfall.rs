@@ -711,6 +711,11 @@ impl WaterfallReceiver {
             }
         }
         self.wf[hop] = packed;
+        let (half_bw_mhz, step_mhz) = match self.mode {
+            WaterfallMode::Wide => (400_000, 6_250),
+            WaterfallMode::Zoom2x => (200_000, 3_125),
+        };
+        crate::wfdisp::emit_spectrum(&rels, floor, i32::from(self.center_hz) * 1_000 - half_bw_mhz, step_mhz);
     }
 
     #[inline(never)]

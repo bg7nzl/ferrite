@@ -1,0 +1,363 @@
+//! Fixed 0–3000 Hz FT8 waterfall strip helpers (240 columns × 32 rows, 12.5 Hz/col, 1.875 s/row).
+//!
+//! Pure `no_std`, zero-allocation logic shared between the decoders' hop hook (DSP interrupt
+//! context, zero-wait flash) and the UI row renderer (thread mode, slow flash).
+
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+/// Display columns across the fixed 0–3000 Hz axis (`12.5 Hz` per column).
+pub const WF_COLS: usize = 240;
+/// History rows kept in ST7789 GRAM (`4 slots × 8 rows = 32 rows`).
+pub const WF_ROWS: usize = 32;
+/// Rows per 15 s FT8 slot (`8 × 1,875 ms = 15,000 ms`).
+pub const WF_SLOT_ROWS: u8 = 8;
+/// Duration of one waterfall row in milliseconds.
+pub const WF_ROW_MS: u32 = 1_875;
+/// Logical top Y of the waterfall strip on the 240×320 panel (`y = 48..80`).
+pub const WF_TOP_Y: u16 = 48;
+/// Panel height (pixels) for ST7789 `MADCTL = 0xC0` physical GRAM mapping.
+pub const PANEL_H: u16 = 320;
+/// ST7789 `VSCRDEF` Top Fixed Area in physical GRAM lines (`logical y = 80..320`, 240 rows).
+pub const VSCR_TFA: u16 = PANEL_H - (WF_TOP_Y + WF_ROWS as u16);
+/// ST7789 `VSCRDEF` Bottom Fixed Area in physical GRAM lines (`logical y = 0..48`, 48 rows).
+pub const VSCR_BFA: u16 = WF_TOP_Y;
+
+/// Total displayed audio span in millihertz (`3,000 Hz`).
+pub const WF_SPAN_MHZ: i32 = 3_000_000;
+/// Width of one column in millihertz (`12.5 Hz`).
+pub const WF_COL_MHZ: i32 = WF_SPAN_MHZ / WF_COLS as i32;
+/// Span of the 8 FT8 tones (`7 × 6.25 Hz = 43.75 Hz`) in millihertz.
+const FT8_TONE_SPAN_MHZ: i32 = 7 * 6_250;
+
+/// Highest value reserved for RX spectrum levels (`0` = out of passband / black, `1..=252` = RX).
+pub const RX_MAX: u8 = 252;
+/// Deterministic TX marker values in `HOLD`, ordered strictly above [`RX_MAX`] so `fetch_max`
+/// from RX hops never overwrites a TX marker in the same row.
+pub const MARK_LOW: u8 = 253;
+pub const MARK_MID: u8 = 254;
+pub const MARK_HIGH: u8 = 255;
+
+/// Plain function pointer installed by firmware at startup (`None` in host tests).
+///
+/// Arguments: `(bins, floor_sub, start_mhz, step_mhz)`.
+pub type SpectrumHook = fn(&[u8], u8, i32, u32);
+
+static SPECTRUM_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install or clear the per-hop spectrum hook called by [`crate::StreamReceiver`] and
+/// [`crate::WaterfallReceiver`].
+pub fn set_spectrum_hook(hook: Option<SpectrumHook>) {
+    let addr = match hook {
+        Some(f) => f as usize,
+        None => 0,
+    };
+    SPECTRUM_HOOK.store(addr, Relaxed);
+}
+
+#[inline]
+pub(crate) fn emit_spectrum(bins: &[u8], floor_sub: u8, start_mhz: i32, step_mhz: u32) {
+    let addr = SPECTRUM_HOOK.load(Relaxed);
+    if addr != 0 {
+        // SAFETY: `SPECTRUM_HOOK` only ever stores `0` or a `SpectrumHook` function pointer.
+        let f: SpectrumHook = unsafe { core::mem::transmute::<usize, SpectrumHook>(addr) };
+        f(bins, floor_sub, start_mhz, step_mhz);
+    }
+}
+
+/// Fold one hop of quantized half-dB bins into the 240-column peak-hold row.
+///
+/// Bins outside `0..3000 Hz` are ignored. Bins inside the active passband map to `1..=RX_MAX`
+/// (leaving out-of-passband columns at `0` = pure black) and combine with `fetch_max`. Because
+/// TX markers sit at `253..=255 > RX_MAX`, RX hops can never overwrite a TX marker.
+#[allow(clippy::manual_range_contains)]
+pub fn fold_rx(hold: &[AtomicU8; WF_COLS], bins: &[u8], floor_sub: u8, start_mhz: i32, step_mhz: u32) {
+    let step = step_mhz as i32;
+    let mut hz = start_mhz;
+    for &raw in bins {
+        if hz >= 0 && hz < WF_SPAN_MHZ {
+            let col = (hz / WF_COL_MHZ) as usize;
+            let v = raw.saturating_sub(floor_sub).clamp(1, RX_MAX);
+            if hold[col].load(Relaxed) < v {
+                let _ = hold[col].fetch_max(v, Relaxed);
+            }
+        }
+        hz += step;
+    }
+}
+
+/// Stamp the deterministic 8-tone TX bar (`audio_hz ..= audio_hz + 43.75 Hz`) into `hold`
+/// using the power colour (`0` Low -> yellow, `1` Mid -> orange, `2+` High -> red).
+///
+/// Columns outside the TX tones are left untouched so RX before/after mid-row TX is preserved.
+pub fn stamp_tx(hold: &[AtomicU8; WF_COLS], audio_hz: u16, power: u8) {
+    let mark = match power {
+        0 => MARK_LOW,
+        1 => MARK_MID,
+        _ => MARK_HIGH,
+    };
+    let start_mhz = i32::from(audio_hz) * 1_000;
+    let end_mhz = start_mhz + FT8_TONE_SPAN_MHZ;
+    if end_mhz < 0 || start_mhz >= WF_SPAN_MHZ {
+        return;
+    }
+    let c0 = (start_mhz.max(0) / WF_COL_MHZ) as usize;
+    let c1 = (end_mhz.min(WF_SPAN_MHZ - 1) / WF_COL_MHZ) as usize;
+    let mut c = c0;
+    while c <= c1 {
+        let _ = hold[c].fetch_max(mark, Relaxed);
+        c += 1;
+    }
+}
+
+/// Atomically drain `hold` into `out` and reset every column to `0`.
+pub fn take_row(hold: &[AtomicU8; WF_COLS], out: &mut [u8; WF_COLS]) {
+    let mut i = 0;
+    while i < WF_COLS {
+        out[i] = hold[i].swap(0, Relaxed);
+        i += 1;
+    }
+}
+
+/// Clear `hold` to `0` across all columns.
+pub fn clear_hold(hold: &[AtomicU8; WF_COLS]) {
+    let mut i = 0;
+    while i < WF_COLS {
+        hold[i].store(0, Relaxed);
+        i += 1;
+    }
+}
+
+/// Row index (`0..=7`) inside the current 15 s FT8 slot (`1,875 ms` per row).
+pub fn row_index(sec: u32, ms: u16) -> u8 {
+    let into_ms = (sec % 15) * 1_000 + u32::from(ms);
+    let r = into_ms / WF_ROW_MS;
+    if r >= u32::from(WF_SLOT_ROWS) { WF_SLOT_ROWS - 1 } else { r as u8 }
+}
+
+/// Logical write row `write_y` (`48..=79`) and ST7789 `VSCSAD` scroll pointer `vsp` (`240..=271`)
+/// for scroll step `step` (`0..32`), placing each new row at the bottom of the strip (`y = 79`)
+/// and scrolling older rows upward under `MADCTL = 0xC0` (`MY = 1, ML = 0`).
+pub fn scroll_step(step: u8) -> (u16, u16) {
+    let s = step & 31;
+    let off = (WF_ROWS as u8 - s) & 31;
+    let vsp = VSCR_TFA + u16::from(off);
+    let write_y = (PANEL_H - 1) - vsp;
+    (write_y, vsp)
+}
+
+const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3)
+}
+
+/// RGB565 colours for RX levels (`0` = black out-of-band, `1..=15` = dark navy → teal → green).
+/// Yellow, orange and red are reserved strictly for TX markers (`253..=255`).
+const RX_LUT: [u16; 16] = [
+    rgb565(0x00, 0x00, 0x00), // 0: no data / out of passband
+    rgb565(0x05, 0x0E, 0x1C), // 1: in-band floor
+    rgb565(0x09, 0x1A, 0x34), // 2
+    rgb565(0x0E, 0x28, 0x4E), // 3
+    rgb565(0x13, 0x3B, 0x6B), // 4
+    rgb565(0x18, 0x50, 0x86), // 5
+    rgb565(0x1C, 0x68, 0x9C), // 6
+    rgb565(0x20, 0x82, 0xAE), // 7
+    rgb565(0x24, 0x9C, 0xB8), // 8
+    rgb565(0x2C, 0xB4, 0xB4), // 9
+    rgb565(0x3A, 0xCA, 0xAC), // 10
+    rgb565(0x4E, 0xDC, 0x9C), // 11
+    rgb565(0x68, 0xEC, 0x8C), // 12
+    rgb565(0x88, 0xF6, 0x80), // 13
+    rgb565(0xAA, 0xFC, 0x88), // 14
+    rgb565(0xD0, 0xFF, 0xA8), // 15
+];
+
+/// Low-power TX colour (yellow).
+pub const COLOR_TX_LOW: u16 = rgb565(0xFF, 0xF0, 0x40);
+/// Mid-power TX colour (orange).
+pub const COLOR_TX_MID: u16 = rgb565(0xFF, 0x98, 0x00);
+/// High-power TX colour (red, matching Ferrite `RED`).
+pub const COLOR_TX_HIGH: u16 = rgb565(0xE5, 0x48, 0x4D);
+
+/// Map one held byte (`0` = black, `1..=252` = RX half-dB above floor, `253..=255` = TX) to RGB565.
+pub fn color_of(v: u8) -> u16 {
+    match v {
+        0 => 0x0000,
+        MARK_LOW => COLOR_TX_LOW,
+        MARK_MID => COLOR_TX_MID,
+        MARK_HIGH => COLOR_TX_HIGH,
+        rx => {
+            let idx = ((usize::from(rx) + 3) / 6).clamp(1, 15);
+            RX_LUT[idx]
+        }
+    }
+}
+
+/// Convert a 240-byte peak-hold row into 240 RGB565 pixels for `St7789::blit`.
+pub fn colorize_row(hold: &[u8; WF_COLS], out: &mut [u16; WF_COLS]) {
+    let mut i = 0;
+    while i < WF_COLS {
+        out[i] = color_of(hold[i]);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_hold() -> [AtomicU8; WF_COLS] {
+        [const { AtomicU8::new(0) }; WF_COLS]
+    }
+
+    fn snap(hold: &[AtomicU8; WF_COLS]) -> [u8; WF_COLS] {
+        let mut out = [0u8; WF_COLS];
+        for i in 0..WF_COLS {
+            out[i] = hold[i].load(Relaxed);
+        }
+        out
+    }
+
+    #[test]
+    fn stream_bins_map_to_first_200_cols_and_take_max() {
+        let hold = empty_hold();
+        let mut bins = [24u8; 400];
+        bins[0] = 34; // col 0: above = 10
+        bins[1] = 44; // col 0: above = 20 -> max wins
+        bins[398] = 54; // col 199: above = 30
+        bins[399] = 40; // col 199: above = 16 -> 30 stays
+        fold_rx(&hold, &bins, 24, 0, 6_250);
+        let s = snap(&hold);
+        assert_eq!(s[0], 20);
+        assert_eq!(s[199], 30);
+        for c in 0..200 {
+            assert!(s[c] >= 1, "in-band col {c} should be >= 1");
+        }
+        for c in 200..WF_COLS {
+            assert_eq!(s[c], 0, "out-of-band col {c} must stay black");
+        }
+    }
+
+    #[test]
+    fn wide_1500_lights_only_cols_88_to_151() {
+        let hold = empty_hold();
+        let bins = [30u8; 128];
+        fold_rx(&hold, &bins, 10, 1_100_000, 6_250);
+        let s = snap(&hold);
+        for c in 0..WF_COLS {
+            if (88..=151).contains(&c) {
+                assert_eq!(s[c], 20, "col {c}");
+            } else {
+                assert_eq!(s[c], 0, "col {c} outside Wide 1500 must be 0");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_1500_lights_only_cols_104_to_135() {
+        let hold = empty_hold();
+        let bins = [25u8; 128];
+        fold_rx(&hold, &bins, 10, 1_300_000, 3_125);
+        let s = snap(&hold);
+        for c in 0..WF_COLS {
+            if (104..=135).contains(&c) {
+                assert_eq!(s[c], 15, "col {c}");
+            } else {
+                assert_eq!(s[c], 0, "col {c} outside Zoom 1500 must be 0");
+            }
+        }
+    }
+
+    #[test]
+    fn retuning_center_shifts_band_without_erasing_prior_cols() {
+        let hold = empty_hold();
+        let bins = [20u8; 128];
+        // Center 800 Hz Wide: 400..1200 Hz -> cols 32..=95 (64 cols)
+        fold_rx(&hold, &bins, 5, 400_000, 6_250);
+        // Center 2100 Hz Wide: 1700..2500 Hz -> cols 136..=199 (64 cols)
+        fold_rx(&hold, &bins, 5, 1_700_000, 6_250);
+        let s = snap(&hold);
+        for c in 32..=95 {
+            assert_eq!(s[c], 15, "first window col {c} preserved");
+        }
+        for c in 96..=135 {
+            assert_eq!(s[c], 0, "gap col {c} stays 0");
+        }
+        for c in 136..=199 {
+            assert_eq!(s[c], 15, "second window col {c} lit");
+        }
+    }
+
+    #[test]
+    fn tx_marks_four_cols_preserves_rx_and_blocks_rx_overwrite() {
+        let hold = empty_hold();
+        let bins = [50u8; 400];
+        fold_rx(&hold, &bins, 24, 0, 6_250);
+        stamp_tx(&hold, 1_500, 0); // Low -> 253 at cols 120..=123
+        let s = snap(&hold);
+        assert_eq!(s[119], 26);
+        assert_eq!(&s[120..=123], &[MARK_LOW; 4]);
+        assert_eq!(s[124], 26);
+
+        // Subsequent louder RX hop must NOT overwrite TX marks, while updating neighbours.
+        let louder = [120u8; 400];
+        fold_rx(&hold, &louder, 24, 0, 6_250);
+        let s2 = snap(&hold);
+        assert_eq!(s2[119], 96);
+        assert_eq!(&s2[120..=123], &[MARK_LOW; 4]);
+        assert_eq!(s2[124], 96);
+
+        // Mid and High markers map to their distinct codes and colours.
+        let mut out = [0u8; WF_COLS];
+        take_row(&hold, &mut out);
+        assert_eq!(snap(&hold), [0u8; WF_COLS], "take_row zeroes hold");
+        stamp_tx(&hold, 1_500, 1);
+        assert_eq!(&snap(&hold)[120..=123], &[MARK_MID; 4]);
+        clear_hold(&hold);
+        stamp_tx(&hold, 1_500, 2);
+        assert_eq!(&snap(&hold)[120..=123], &[MARK_HIGH; 4]);
+        assert_eq!(color_of(0), 0x0000);
+        assert_eq!(color_of(MARK_LOW), COLOR_TX_LOW);
+        assert_eq!(color_of(MARK_MID), COLOR_TX_MID);
+        assert_eq!(color_of(MARK_HIGH), COLOR_TX_HIGH);
+    }
+
+    #[test]
+    fn row_index_splits_15s_slot_into_eight_equal_rows() {
+        assert_eq!(row_index(0, 0), 0);
+        assert_eq!(row_index(1, 874), 0);
+        assert_eq!(row_index(1, 875), 1);
+        assert_eq!(row_index(7, 500), 4);
+        assert_eq!(row_index(13, 124), 6);
+        assert_eq!(row_index(13, 125), 7);
+        assert_eq!(row_index(14, 999), 7);
+        assert_eq!(row_index(15, 0), 0);
+    }
+
+    #[test]
+    fn scroll_step_places_newest_at_bottom_and_shifts_older_up() {
+        assert_eq!(VSCR_TFA + WF_ROWS as u16 + VSCR_BFA, PANEL_H);
+        assert_eq!(scroll_step(0), (79, 240));
+        assert_eq!(scroll_step(1), (48, 271));
+        assert_eq!(scroll_step(2), (49, 270));
+        assert_eq!(scroll_step(31), (78, 241));
+        assert_eq!(scroll_step(32), (79, 240));
+
+        // Simulate ST7789 physical GRAM readout under MADCTL 0xC0 (MY=1, ML=0):
+        // logical y = 79 is physical scan line 240 (k = 0); logical y = 48 is physical 271 (k = 31).
+        let mut gram = [0u16; WF_ROWS];
+        let mut vsp = VSCR_TFA;
+        for row_id in 1u16..=40 {
+            let (write_y, next_vsp) = scroll_step((row_id - 1) as u8);
+            assert!((48..=79).contains(&write_y));
+            assert!((240..=271).contains(&next_vsp));
+            let phys = (PANEL_H - 1) - write_y;
+            gram[(phys - VSCR_TFA) as usize] = row_id;
+            vsp = next_vsp;
+        }
+        // Bottom visible row (k=0, y=79) must be row 40; top visible row (k=31, y=48) must be row 9.
+        let off = (vsp - VSCR_TFA) as usize;
+        for k in 0..WF_ROWS {
+            let shown = gram[(off + k) % WF_ROWS];
+            assert_eq!(shown, 40 - k as u16, "k={k} (y={})", 79 - k);
+        }
+    }
+}
