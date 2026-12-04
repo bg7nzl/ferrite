@@ -40,7 +40,12 @@ pub const ZOOM_DEFAULT: u8 = 5;
 
 /// Standard FT8 dial frequencies (10 Hz units) and the band each one is known by. ◀▶ walks this table.
 /// Nothing here reads or writes slot A.
-pub const BANDS: [(Freq10, &str); 10] = [
+pub const BANDS: [(Freq10, &str); 19] = [
+    (184_000, "160m"),
+    (353_100, "80m"),
+    (357_300, "80m"),
+    (535_700, "60m"),
+    (704_100, "40m"),
     (707_400, "40m"),
     (1_013_600, "30m"),
     (1_407_400, "20m"),
@@ -49,11 +54,15 @@ pub const BANDS: [(Freq10, &str); 10] = [
     (2_491_500, "12m"),
     (2_807_400, "10m"),
     (5_031_300, "6m"),
+    (5_032_300, "6m"),
     (14_417_400, "2m"),
+    (14_446_000, "2m"),
+    (22_217_400, "1.25m"),
+    (43_051_000, "70cm"),
     (43_217_400, "70cm"),
 ];
-/// 20 m, 14.074 MHz.
-pub const BAND_DEFAULT: u8 = 2;
+/// 20 m, 14.074 MHz. Index 7: 160 m through the JA 40 m dial sit in front of it.
+pub const BAND_DEFAULT: u8 = 7;
 /// BK4829 Zero-IF starts here (10 Hz units). Below it the SI4732 sideband is already upright.
 const ZIF_HZ: Freq10 = 2_400_000;
 

@@ -1241,10 +1241,14 @@ pub fn canonize_call(call: &[u8]) -> StrBuf<CALL_CAP> {
     StrBuf::from_upper(bare)
 }
 
-/// Band bucket for 6-tuple worked matching (matches `ft8::BANDS` 40m..70cm).
+/// Band bucket for 6-tuple worked matching. One bucket per amateur band in `ft8::BANDS`, so a second
+/// dial on the same band (7.041 and 7.074, 144.174 and 144.460) counts as one worked band.
 pub const fn band_id(freq: Freq10) -> u8 {
     match freq {
-        500_000..=800_000 => 40,
+        180_000..=200_000 => 160,
+        350_000..=400_000 => 80,
+        530_000..=540_000 => 60,
+        700_000..=730_000 => 40,
         900_000..=1_100_000 => 30,
         1_300_000..=1_600_000 => 20,
         1_750_000..=1_900_000 => 17,
@@ -1253,6 +1257,7 @@ pub const fn band_id(freq: Freq10) -> u8 {
         2_700_000..=3_000_000 => 10,
         4_900_000..=5_500_000 => 6,
         14_000_000..=15_000_000 => 2,
+        21_900_000..=22_500_000 => 125,
         40_000_000..=45_000_000 => 70,
         _ => 0,
     }

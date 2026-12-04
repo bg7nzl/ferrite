@@ -48,7 +48,7 @@ fn menu_opens_on_20m_usb_stream() {
     assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
 }
 
-/// ◀▶ walks the ten dial frequencies and wraps. Slot A is not retuned.
+/// ◀▶ walks the dial frequencies and wraps. Slot A is not retuned.
 #[test]
 fn arrows_walk_the_dial_and_wrap() {
     let mut t = T::new();
@@ -56,7 +56,7 @@ fn arrows_walk_the_dial_and_wrap() {
     let slot = t.freq();
     let mut got = Vec::new();
     got.push(ft8::band(scr(&t).band).0);
-    for _ in 0..10 {
+    for _ in 0..ft8::BANDS.len() {
         t.tap(Key::Right);
         let f = ft8::band(scr(&t).band).0;
         got.push(f);
@@ -69,9 +69,15 @@ fn arrows_walk_the_dial_and_wrap() {
     assert_eq!(got, expect);
     t.tap(Key::Left);
     assert_eq!(ft8::band(scr(&t).band).0, 1_013_600, "◀ from 20 m is 30 m");
+    for _ in 0..ft8::BANDS.len() {
+        if ft8::band(scr(&t).band).0 == 184_000 {
+            break;
+        }
+        t.tap(Key::Left);
+    }
+    assert_eq!(ft8::band(scr(&t).band).0, 184_000, "◀ reaches 160 m");
     t.tap(Key::Left);
-    t.tap(Key::Left);
-    assert_eq!(ft8::band(scr(&t).band).0, 43_217_400, "◀ from 40 m wraps to 70 cm");
+    assert_eq!(ft8::band(scr(&t).band).0, 43_217_400, "◀ from 160 m wraps to 70 cm");
     let cmds = t.cmds();
     assert_eq!(t.freq(), slot);
     assert!(!cmds.iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. } | RadioCmd::Tune(_))));
@@ -431,7 +437,7 @@ fn ptt1_tx_poc_window_title_row_and_recovery() {
     app.key_up(Key::Ptt(PTT_A), now + 50, &s);
     assert_eq!(app.toast.map(|x| std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()).as_deref(), Some("Receive only here"));
 
-    // Step to 6 m (index 7: 50.313 MHz).
+    // Five steps right from 20 m: 17 m, 15 m, 12 m, 10 m, then 50.313 MHz.
     for _ in 0..5 {
         app.key_down(Key::Right, now, &s);
         now += 50;
