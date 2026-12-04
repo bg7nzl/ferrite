@@ -553,6 +553,7 @@ pub static WORK_MAX_US: AtomicU32 = AtomicU32::new(0);
 
 #[embassy_executor::task]
 pub async fn task() {
+    super::ft8wf::init();
     let mut dec = Decim::new();
     let mut capturing = false;
     // What each side asks for, and what runs (DEC-18).

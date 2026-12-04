@@ -159,8 +159,12 @@ fn heard_lines_clear_and_back() {
     }), Some(5), "a weaker copy does not replace it");
     let mut fb = FrameBuffer::new();
     app.render(&mut fb, &live, &Device::default(), &s);
+    // Waterfall band sits between the 15 s bar (`y = 44..48`) and the decoded list (`y = 80..296`).
+    assert!((48..80).all(|y| (0..240).all(|x| fb.at(x, y) == ferrite_ui::gfx::BLACK)), "waterfall band y=48..80 is black");
+    let list_ink = (80..296).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| fb.at(x, y) != ferrite_ui::gfx::BG).count();
+    assert!(list_ink > 200, "decoded rows render below y=80");
     let green = (0..320).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| fb.at(x, y) == GREEN).count();
-    assert!(green > 20, "CQ is drawn in green");
+    assert!(green > 20, "progress bar / status indicators drawn in green");
     let mut line = crate::term::cmd::Line::new();
     let mut i = 0;
     let mut saw = false;

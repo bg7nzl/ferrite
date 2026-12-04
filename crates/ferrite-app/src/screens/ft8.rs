@@ -23,10 +23,13 @@ use ferrite_ui::panel::Panel;
 use ferrite_ui::text::Buf;
 use ufmt::uwrite;
 
-/// Rows of the decoded list.
-const ROWS: u16 = 13;
+/// Waterfall strip between the 15 s bar (`y = 44..48`) and the decoded list.
+const WF_Y: i32 = 48;
+const WF_H: i32 = 32;
+/// Rows of the decoded list (`12 × 18 = 216 px`, `y = 80..296`, above `HINT_Y = 300`).
+const ROWS: u16 = 12;
 const ROW_H: i32 = 18;
-const LIST_Y: i32 = 52;
+const LIST_Y: i32 = 80;
 
 /// `ft8d`-aligned row colours (`ft8.html` / `MainScreen.kt`).
 const BG_TX: u16 = rgb565(0x3B, 0x30, 0x10);
@@ -322,6 +325,9 @@ fn draw(s: Ft8, app: &mut App, lcd: &mut impl Panel, cx_live: &ferrite_core::msg
     }
     if app.dirty(R_NOTE, Mix::new().h(&slot_s).h(&tx_on).get()) {
         paint_bar(lcd, slot_s, tx_on);
+    }
+    if app.dirty(R_LINE, 1) {
+        lcd.fill(0, WF_Y, 240, WF_H, BLACK);
     }
     if app.dirty(R_ROW, Mix::new().h(&s.cur.sel).h(&s.cur.top).h(&n).h(&ver).h(&clock).get()) {
         draw_rows(lcd, s, app, live, n, clock);

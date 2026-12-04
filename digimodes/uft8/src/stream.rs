@@ -749,6 +749,8 @@ impl StreamReceiver {
         let fft = unsafe { self.scratch.fft.as_ptr() };
         let row = self.ring.as_mut_ptr();
         unsafe { quantize(&*fft.cast::<[i16; FRAME]>(), &mut *row.add(row_index)) };
+        // `FLOOR_MARK + 8` (+4 dB) aligns Stream's display floor with Waterfall's `FLOOR_LIFT = 8`.
+        crate::wfdisp::emit_spectrum(unsafe { &*row.add(row_index) }, FLOOR_MARK as u8 + 8, 0, 6_250);
     }
 
     fn ingest_row(&mut self, spectrum: &[u8; BINS], emit: &mut dyn FnMut(StreamHit)) {

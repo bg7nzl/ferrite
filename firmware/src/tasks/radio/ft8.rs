@@ -306,6 +306,7 @@ impl Radio {
     /// Called by [`Radio::unkeyed`] on every unkey path: restores the startup `REG_3B` baseline and clears
     /// Vernier state.
     pub(super) fn ft8_on_unkey(&mut self) {
+        crate::tasks::ft8wf::tx_unkeyed();
         let was = self.ft8_tx.take();
         self.tx.vernier.clear();
         if let Some(Ft8TxRun::Keying { chip, .. } | Ft8TxRun::Sending { chip, .. }) = was {
@@ -474,6 +475,7 @@ impl Radio {
         }
         self.live.tx.keyed = true;
         self.tx.chip = Some(n);
+        crate::tasks::ft8wf::tx_keyed(audio_hz, power);
         self.ft8_tx = Some(Ft8TxRun::Sending {
             slot_t0_us,
             base_mhz,
@@ -518,6 +520,7 @@ impl Radio {
                         bk.set_vernier(tune);
                         bk.tx_relock();
                     }
+                    crate::tasks::ft8wf::tx_tick();
                     next_sym += 1;
                     due_us = slot_t0_us + ferrite_core::ft8tx::FT8_NOM_START_US + u64::from(next_sym) * ferrite_core::ft8tx::FT8_SYM_US;
                 }

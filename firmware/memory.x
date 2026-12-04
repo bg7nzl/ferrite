@@ -215,6 +215,13 @@ SECTIONS
     *(.text.*4uft89waterfall9soft_bits*);
     *(.text.*4uft89waterfall13normalize_llr*);
     *(.text.*4uft89waterfall10freq_close*);
+    *(.text.*4uft86wfdisp8color_of*);
+    *(.text.*4uft86wfdisp12colorize_row*);
+    *(.text.*4uft86wfdisp9row_index*);
+    *(.text.*4uft86wfdisp11scroll_step*);
+    *(.text.*5ft8wf7UiState*);
+    *(.text.*5ft8wf8take_row*);
+    *(.text.*5ft8wf5clear*);
     . = ALIGN(4);
     __eslow_text = .;
   } > FLASH
