@@ -1764,6 +1764,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::PutPreset(i, _) => self.preset_slot(i).is_some() || (i == self.presets() && self.presets() < MAX_PRESETS),
             Op::Dtmf(i, _) | Op::DtmfName(i, _) => i < DTMF_MEMS,
             Op::AcarsOwn(_) => true,
+            // FT8 QSO log: a finished or unfinished exchange. Not a satellite op; RadioData drops it.
+            Op::PutFt8Qso(_) => true,
             Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
             Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
@@ -2865,6 +2867,39 @@ mod tests {
     use crate::sim::SimFlash;
 
     type Store = FlashStore<SimFlash, NoData>;
+
+    /// A completed FT8 QSO must land in the flash log the Records page reads. `accepts` used to skip
+    /// `Op::PutFt8Qso`, so the radio handed it to `RadioData`, which refused it, and the page stayed empty.
+    #[test]
+    fn ft8_qso_request_reaches_flash() {
+        use ferrite_core::ft8qso::{Ft8Qso, StrBuf};
+        let s = FlashStore::mount(SimFlash::new(), ferrite_app::radio_data::RadioData::default());
+        s.set_deferred(true); // the radio queues; the Storage task writes
+        let q = Ft8Qso {
+            start_time: 1_700_000_000,
+            end_time: 1_700_000_045,
+            my_call: StrBuf::from_bytes(b"BG7NZL"),
+            peer_call: StrBuf::from_bytes(b"K1ABC"),
+            stage: 5,
+            doubtful: false,
+            rst_sent: -8,
+            rst_rcvd: -12,
+            my_grid: *b"OL63",
+            peer_grid: *b"FN42",
+            freq: mhz(14) + 7_400,
+            tx_hz: 1500,
+            rx_hz: 1420,
+        };
+        assert!(s.request(Op::PutFt8Qso(q)), "store must queue the QSO");
+        let j = s.next_job().expect("queued write");
+        assert!(block(s.run(j)));
+        assert!(s.next_job().is_none());
+        assert_eq!(Data::ft8_qsos(&s), 1);
+        let got = Data::ft8_qso(&s, 0).unwrap();
+        assert_eq!(got.peer_call.as_bytes(), b"K1ABC");
+        assert!(!got.doubtful);
+        assert_eq!(got.stage, 5);
+    }
 
     /// APRS-17.2: the KISS card's counts reach the screens through the store (they stayed 0 on the radio while the
     /// store didn't pass them on: fix-batch, black, Oct 22).
