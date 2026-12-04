@@ -483,6 +483,10 @@ pub enum Op {
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
     /// FT8 QSO record upserted in persistent SPI flash (`FT8_QSO`).
     PutFt8Qso(ferrite_core::ft8qso::Ft8Qso),
+    /// The FT8 QSO log erased. The records written after it, in order, are the log.
+    ClearFt8Qsos,
+    /// One FT8 QSO appended, as given, without merging an older record.
+    AppendFt8Qso(ferrite_core::ft8qso::Ft8Qso),
 }
 
 impl Op {

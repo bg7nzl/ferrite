@@ -899,6 +899,21 @@ impl Data for Sample {
                 }
                 true
             }
+            Op::ClearFt8Qsos => {
+                self.ft8_qsos.borrow_mut().1 = 0;
+                true
+            }
+            Op::AppendFt8Qso(q) => {
+                let mut g = self.ft8_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                if *n == arr.len() {
+                    arr.copy_within(1.., 0);
+                    *n -= 1;
+                }
+                arr[*n] = q;
+                *n += 1;
+                true
+            }
             Op::NewPreset => match self.presets.iter().find(|p| p.get().is_none()) {
                 Some(c) => {
                     c.set(Some(RangePreset { name: txt("New range"), start: mhz(144), end: mhz(148), step: 10, mode: 0, narrow: true, skips: 0, resume: 0 }));

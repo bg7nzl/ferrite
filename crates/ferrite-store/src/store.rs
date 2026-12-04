@@ -1765,7 +1765,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::Dtmf(i, _) | Op::DtmfName(i, _) => i < DTMF_MEMS,
             Op::AcarsOwn(_) => true,
             // FT8 QSO log: a finished or unfinished exchange. Not a satellite op; RadioData drops it.
-            Op::PutFt8Qso(_) => true,
+            Op::PutFt8Qso(_) | Op::ClearFt8Qsos | Op::AppendFt8Qso(_) => true,
             Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
             Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
@@ -1877,6 +1877,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::Quick(i, t) => self.aprs_save(Some((i, t))).await,
             Op::PutSat(_) | Op::DeleteSat(_) | Op::ClearSats | Op::SatInfo(_) | Op::SatPrefs(..) => self.sat_perform(op).await,
             Op::PutFt8Qso(q) => self.ft8_qso.upsert(&self.f, &q).await,
+            Op::ClearFt8Qsos => self.ft8_qso.wipe(&self.f).await,
+            Op::AppendFt8Qso(q) => self.ft8_qso.append(&self.f, &q).await,
             _ => Ok(()),
         }
     }

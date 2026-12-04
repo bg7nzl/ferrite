@@ -220,6 +220,37 @@ impl Ft8QsoLog {
         }
         Ok(())
     }
+
+    /// Erase the FT8 QSO sectors and forget the index. The records appended afterwards are the log.
+    pub async fn wipe<N: Nor>(&self, f: &Flash<N>) -> Result {
+        let mut a = FT8_QSO.start;
+        while a < FT8_QSO.end {
+            f.erase(a).await?;
+            a += SECTOR;
+        }
+        self.clear_index();
+        Ok(())
+    }
+
+    /// Append `q` as the newest record. Does not merge an older one. Full at [`CAP`].
+    pub async fn append<N: Nor>(&self, f: &Flash<N>, q: &Ft8Qso) -> Result {
+        if self.len() as u32 >= CAP {
+            return Err(crate::NorError);
+        }
+        let next_seq = self.newest.get().map_or(0, |n| n.wrapping_add(1));
+        let addr = Self::addr(next_seq);
+        let sec_base = addr - addr % SECTOR;
+        if (next_seq % PER_SECTOR) == 0 && !f.blank(sec_base, SECTOR)? {
+            f.erase(sec_base).await?;
+        }
+        f.program(addr, &encode(next_seq, q)).await?;
+        self.newest.set(Some(next_seq));
+        let min_oldest = next_seq.saturating_sub(CAP - 1);
+        if self.oldest.get() < min_oldest {
+            self.oldest.set(min_oldest);
+        }
+        Ok(())
+    }
 }
 
 pub fn encode(seq: u32, q: &Ft8Qso) -> [u8; REC_LEN] {
@@ -358,5 +389,26 @@ mod tests {
         }
         assert!(log.len() <= CAP as u16);
         assert_eq!(log.read(&f, 0).unwrap().start_time, 1_700_000_000 + 259 * 30);
+    }
+
+    #[test]
+    fn wipe_then_append_is_the_new_log() {
+        let f = Flash::new(SimFlash::new());
+        let log = Ft8QsoLog::new();
+        block(log.mount(&f)).unwrap();
+        block(log.upsert(&f, &sample(b"K1ABC", 1_700_000_000, 5, false))).unwrap();
+        block(log.wipe(&f)).unwrap();
+        assert_eq!(log.len(), 0);
+        let older = sample(b"W1AW", 1_700_000_100, 4, true);
+        let newer = sample(b"K1ABC", 1_700_000_200, 6, false);
+        block(log.append(&f, &older)).unwrap();
+        block(log.append(&f, &newer)).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.read(&f, 0).unwrap().peer_call.as_bytes(), b"K1ABC");
+        assert_eq!(log.read(&f, 1).unwrap().peer_call.as_bytes(), b"W1AW");
+        let log2 = Ft8QsoLog::new();
+        block(log2.mount(&f)).unwrap();
+        assert_eq!(log2.len(), 2);
+        assert_eq!(log2.read(&f, 0).unwrap().start_time, newer.start_time);
     }
 }

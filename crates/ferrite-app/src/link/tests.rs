@@ -2359,3 +2359,84 @@ fn dec_4_5_long_page_flags_on_the_link() {
         assert_eq!(p[10], want, "part {part}");
     }
 }
+
+#[test]
+fn ft8_cfg_and_qso_read_and_write_over_link() {
+    use ferrite_core::ft8qso::{decode_cfg_link, decode_link, encode_cfg_link, encode_link, Ft8Cfg, Ft8Qso, StrBuf, NO_RST};
+    use ferrite_core::link::{ADD, FT8_CFG_LEN, FT8_QSO_LEN};
+
+    let mut pc = Pc::new(true);
+    let read_cfg = |pc: &mut Pc| {
+        let (s, a) = pc.ask(msg::READ, &[what::FT8_CFG, 0, 0, 0, 0, 200]);
+        assert_eq!(s, 0);
+        assert_eq!(u16::from_le_bytes([a[0], a[1]]) as usize, FT8_CFG_LEN);
+        decode_cfg_link(&a[2..]).unwrap()
+    };
+    let write_cfg = |pc: &mut Pc, rec: &[u8]| {
+        let mut p = std::vec![what::FT8_CFG, 0, 0, 0, 0];
+        p.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+        p.extend_from_slice(rec);
+        pc.ask(msg::WRITE, &p).0
+    };
+
+    // Default FT8 settings read cleanly.
+    assert_eq!(read_cfg(&mut pc), Ft8Cfg::DEFAULT);
+
+    // Valid write updates all 4 fields and uppercases lowercase grid.
+    let mut raw = encode_cfg_link(&Ft8Cfg { grid: StrBuf::from_bytes(b"ol63ab"), tx_hz: 1850, hold_tx: true, power: 2 });
+    assert_eq!(write_cfg(&mut pc, &raw), 0);
+    assert_eq!(read_cfg(&mut pc), Ft8Cfg { grid: StrBuf::from_bytes(b"OL63AB"), tx_hz: 1850, hold_tx: true, power: 2 });
+
+    // Invalid grid / tx_hz / power refused without mutating state.
+    raw = encode_cfg_link(&Ft8Cfg { grid: StrBuf::from_bytes(b"RR73"), tx_hz: 1500, hold_tx: false, power: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&Ft8Cfg { grid: StrBuf::EMPTY, tx_hz: 50, hold_tx: false, power: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&Ft8Cfg { grid: StrBuf::EMPTY, tx_hz: 1500, hold_tx: false, power: 3 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    assert_eq!(write_cfg(&mut pc, &[0; 5]), Status::BadArg as u8);
+    assert_eq!(read_cfg(&mut pc).tx_hz, 1850, "unchanged by refusals");
+
+    // FT8 QSO log: empty read, then wipe + append via WRITE_MANY, then READ_MANY returns newest first.
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FT8_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(a, [0, 0]);
+
+    let older = Ft8Qso {
+        start_time: 1_700_000_100,
+        end_time: 1_700_000_160,
+        my_call: StrBuf::from_bytes(b"BG7NZL"),
+        peer_call: StrBuf::from_bytes(b"W1AW"),
+        stage: 5,
+        doubtful: false,
+        rst_sent: -8,
+        rst_rcvd: -12,
+        my_grid: *b"OL63",
+        peer_grid: *b"FN31",
+        freq: 1_407_400,
+        tx_hz: 1500,
+        rx_hz: 1200,
+    };
+    let newer = Ft8Qso { start_time: 1_700_000_200, end_time: 1_700_000_260, peer_call: StrBuf::from_bytes(b"K1ABC"), rst_sent: NO_RST, ..older };
+    let mut wm = std::vec![what::FT8_QSO];
+    // Clear
+    wm.extend_from_slice(&ADD.to_le_bytes());
+    wm.push(0);
+    // Append older then newer
+    for q in [&older, &newer] {
+        wm.extend_from_slice(&ADD.to_le_bytes());
+        wm.push(FT8_QSO_LEN as u8);
+        wm.extend_from_slice(&encode_link(q));
+    }
+    let (s, _) = pc.ask(msg::WRITE_MANY, &wm);
+    assert_eq!(s, 0);
+
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FT8_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(u16::from_le_bytes([a[0], a[1]]), 2);
+    // Entry 0 is newest (`newer`), entry 1 is `older`.
+    let r0 = decode_link(&a[5..5 + FT8_QSO_LEN]).unwrap();
+    let r1 = decode_link(&a[5 + FT8_QSO_LEN + 3..5 + 2 * FT8_QSO_LEN + 3]).unwrap();
+    assert_eq!(r0, newer);
+    assert_eq!(r1, older);
+}

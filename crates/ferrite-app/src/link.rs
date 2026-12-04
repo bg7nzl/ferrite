@@ -900,6 +900,7 @@ impl Session {
             what::APRS if idx == 0 => sub::aprs_apply(app, rec, o), // LINK-43
             what::RADIO if idx == 0 => radio_apply(app, rec), // LINK-66
             what::ACARS_OWN if idx == 0 => acars_own_apply(app, req, own, rec, o), // LINK-74
+            what::FT8_CFG if idx == 0 => ft8_cfg_apply(app, rec, o),
             _ => Status::Refused,
         };
         if s == Status::Ok && self.session {
@@ -913,7 +914,7 @@ impl Session {
     /// assembled is dropped.
     fn write_many(&mut self, p: &[u8]) -> Status {
         let Some((&w, recs)) = p.split_first() else { return Status::BadArg };
-        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO) {
+        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FT8_QSO) {
             return Status::BadArg; // the settings are one record, larger than a frame: WRITE
         }
         let mut r = recs;
@@ -1472,6 +1473,40 @@ fn radio_apply(app: &mut App, rec: &[u8]) -> Status {
     Status::Ok
 }
 
+/// FT8 internal settings record (`what::FT8_CFG`): Grid, TX offset, Hold offset, Power.
+fn ft8_cfg_record(app: &App, w: &mut Window) {
+    let c = ferrite_core::ft8qso::Ft8Cfg {
+        grid: ferrite_core::ft8qso::StrBuf::from_bytes(app.set.ft8_grid.as_bytes()),
+        tx_hz: app.set.ft8_tx_hz,
+        hold_tx: app.set.ft8_hold_tx,
+        power: app.set.ft8_power,
+    };
+    w.put(&ferrite_core::ft8qso::encode_cfg_link(&c));
+}
+
+/// FT8 internal settings written (`what::FT8_CFG`): checked as the radio's FT8 settings screen checks them.
+fn ft8_cfg_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
+    if rec.len() != ferrite_core::link::FT8_CFG_LEN {
+        return Status::BadArg;
+    }
+    let c = match ferrite_core::ft8qso::decode_cfg_link(rec) {
+        Ok(c) => c,
+        Err(why) => {
+            o.put(why.as_bytes());
+            return Status::Invalid;
+        }
+    };
+    let mut g = crate::settings::Text::EMPTY;
+    for &b in c.grid.as_bytes() {
+        g.push(b);
+    }
+    app.set.ft8_grid = g;
+    app.set.ft8_tx_hz = c.tx_hz;
+    app.set.ft8_hold_tx = c.hold_tx;
+    app.set.ft8_power = c.power;
+    Status::Ok
+}
+
 /// Settings the link never changes (LINK-5): the region, Extend TX, the PIN, setup, the cable port (the link
 /// would lose its own port), the KISS port and the spare bytes. Dry TX (TX-48) isn't in the record at all. A written
 /// record keeps the radio's. The callsign is written, in capitals as on the radio (LINK-26, decision 77: as nicFW's
@@ -1580,7 +1615,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             }
             None => return Status::NotFound,
         },
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FT8_QSO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         // LINK-71: a list sector's hash
         what::LIST_HASH => match st.sector_hash(idx).filter(|_| idx < what::LIST_SECTORS) {
             Some(h) => win.put(&h.to_le_bytes()),
@@ -1605,6 +1640,7 @@ fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate:
         what::RADIO if idx == 0 => radio_record(app, fix, &mut win), // LINK-66
         // LINK-74: your own ACARS frequencies, from flash
         what::ACARS_OWN if idx == 0 => own().iter().for_each(|f| win.put(&f.to_le_bytes())),
+        what::FT8_CFG if idx == 0 => ft8_cfg_record(app, &mut win),
         _ => return Status::BadArg,
     }
     let total = win.n;
@@ -1638,7 +1674,7 @@ fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
         what::ZONE => st.zone_name(i).is_some(),
         what::CONTACT => i < st.data().contacts(),
         what::LIST_HASH => true,
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::held(st, w, i),
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FT8_QSO => lists::held(st, w, i),
         _ => st.data().preset(i as u8).is_some(),
     }
 }
@@ -2016,7 +2052,7 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             }
             request(st, Op::SaveContact(c))
         }
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FT8_QSO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         _ => Status::Refused, // nothing else is written over the link (LINK-3)
     }
 }

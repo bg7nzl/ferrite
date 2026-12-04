@@ -9,7 +9,8 @@ use crate::chan::ChannelStore;
 use crate::data::{Dtmf, Op, Pos, Waypoint, WpSrc, DTMF_MEMS, SKIP_CHUNK};
 use crate::persist::Sink as PSink;
 use crate::words::QUICK;
-use ferrite_core::link::{what, Status, ADD, PRESET_SKIPS_MAX, QUICK_OWN, SATS_MAX, SAT_INFO_LEN, SAT_LEN, WAYPOINT_LEN};
+use ferrite_core::ft8qso;
+use ferrite_core::link::{what, Status, ADD, FT8_QSO_LEN, PRESET_SKIPS_MAX, QUICK_OWN, SATS_MAX, SAT_INFO_LEN, SAT_LEN, WAYPOINT_LEN};
 use ferrite_core::sat::wire;
 use ferrite_ui::text::Buf;
 
@@ -28,6 +29,7 @@ pub(super) fn indexes<S: ChannelStore>(st: &S, w: u8) -> Option<u16> {
         what::PRESET_SKIPS => Some(st.data().presets() as u16),
         what::SAT => Some(SATS_MAX),
         what::SAT_INFO => Some(1),
+        what::FT8_QSO => Some(st.data().ft8_qsos()),
         _ => None,
     }
 }
@@ -42,6 +44,7 @@ pub(super) fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
         what::SAT => i < SATS_MAX && st.data().sat_places() & 1 << i != 0,
         what::SAT_INFO => i == 0 && st.data().sat_info().is_some(),
         what::PAGER_NAME => i < 256 && st.data().pager_name(i as u8).is_some(),
+        what::FT8_QSO => i < st.data().ft8_qsos(),
         _ => i < DTMF_MEMS as u16 && st.data().dtmf(i as u8).is_some(),
     }
 }
@@ -94,6 +97,10 @@ pub(super) fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window)
         // LINK-63, LINK-64: a satellite, the satellites' info
         what::SAT => match d.sat_rec(idx.min(255) as u8).filter(|_| idx < SATS_MAX) {
             Some(s) => win.put(&wire::encode(&s)),
+            None => return Status::NotFound,
+        },
+        what::FT8_QSO => match d.ft8_qso(idx) {
+            Some(q) => win.put(&ft8qso::encode_link(&q)),
             None => return Status::NotFound,
         },
         what::SAT_INFO => match d.sat_info().filter(|_| idx == 0) {
@@ -172,6 +179,20 @@ pub(super) fn apply<S: ChannelStore>(st: &S, w: u8, idx: u16, rec: &[u8], o: &mu
                 return Status::Ok;
             }
             request(st, Op::PutWaypoint(idx, wp))
+        }
+        // The whole log: an empty record at ADD erases it; a record at ADD appends one. Console reads the log,
+        // edits that copy, then writes the empty record and every record that remains, oldest first.
+        what::FT8_QSO if idx == ADD => {
+            if rec.is_empty() {
+                return request(st, Op::ClearFt8Qsos);
+            }
+            if rec.len() != FT8_QSO_LEN {
+                return Status::BadArg;
+            }
+            let Some(q) = ft8qso::decode_link(rec) else {
+                return invalid(o, "FT8 record: calls, a start time, stage 1-6, grids and RST as the log stores them");
+            };
+            request(st, Op::AppendFt8Qso(q))
         }
         // LINK-56: an empty record clears the memory and its name; else the symbols and the name, each written only
         // when it changed
