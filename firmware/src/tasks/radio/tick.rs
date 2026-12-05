@@ -78,7 +78,7 @@ impl Radio {
             let retune = c.trim() != self.sqcal.trim();
             self.sqcal = c;
             for n in 0..2u8 {
-                if let Some((s, f)) = self.tuned[n as usize] {
+                if let Some((s, f)) = self.tuned[n as usize].filter(|&(s, _)| s != ft8::FT8_TUNED) {
                     if retune && self.path.keyed().is_none() {
                         let w = self.sqcal.rx_word(f);
                         let mut bk = self.chip(n);
@@ -101,7 +101,7 @@ impl Radio {
         let xb = self.xb.is_some();
         #[cfg(not(feature = "tx"))]
         let xb = false;
-        if self.hf.is_some() || self.sat.is_some() || self.acars.is_some() || xb || self.scope.is_some() || self.counter.is_some() || self.tsearch.is_some() {
+        if self.hf.is_some() || self.sat.is_some() || self.acars.is_some() || self.ft8.is_some() || xb || self.scope.is_some() || self.counter.is_some() || self.tsearch.is_some() {
             self.pager_park(); // DEC-23.1: the modem off while another mode has the chips
         }
         if self.hf.is_some() {
@@ -132,6 +132,11 @@ impl Radio {
         // ACARS-11: likewise ACARS, with the VHF chip while its screen is open.
         if self.acars.is_some() {
             return self.acars_tick().await;
+        }
+        // FT8: the SI4732 or one BK4829 in zero-IF, watch and scans paused, capture always on.
+        if self.ft8.is_some() {
+            self.unread(0); // SQL-21: the dial is no slot, so the APRS squelch does not hold the capture
+            return self.ft8_tick().await;
         }
         // The crossband repeater owns both chips while it runs (XB-13: no watch, scan or Battery Save); local PTT
         // holds it (XB-14), and that transmission runs as any other.

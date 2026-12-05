@@ -481,6 +481,12 @@ pub enum Op {
     SatInfo(Option<ferrite_core::sat::wire::Info>),
     /// A satellite's choices kept by its catalogue number (the store's own, written 2 s after the last change).
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
+    /// FT8 QSO record upserted in persistent SPI flash (`FT8_QSO`).
+    PutFt8Qso(ferrite_core::ft8qso::Ft8Qso),
+    /// The FT8 QSO log erased. The records written after it, in order, are the log.
+    ClearFt8Qsos,
+    /// One FT8 QSO appended, as given, without merging an older record.
+    AppendFt8Qso(ferrite_core::ft8qso::Ft8Qso),
 }
 
 impl Op {
@@ -539,6 +545,23 @@ pub trait Data {
 
     /// ACARS (chapter 27b): the messages heard, in RAM (None: not kept here).
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
+        None
+    }
+
+    /// FT8 pure receive: decoded lines since power-on, in RAM (None: not kept here).
+    fn ft8(&self) -> Option<&crate::ft8::Ft8Live> {
+        None
+    }
+    /// Persistent FT8 QSO records, newest first.
+    fn ft8_qsos(&self) -> u16 {
+        0
+    }
+    fn ft8_qso(&self, _i: u16) -> Option<ferrite_core::ft8qso::Ft8Qso> {
+        None
+    }
+
+    /// The GPS clock the screens read (None: this store has no GPS task). [`crate::gpsdata::GpsData::utc_now`].
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
         None
     }
 

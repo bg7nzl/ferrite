@@ -55,7 +55,7 @@ pub const AUTO_HOLD_S: u16 = 60;
 /// What needs a position now, for Auto (GPS-1.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// (a) APRS mode on with position beacons (any beacon mode, or a beacon after voice) and no fixed position (GPS-3).
+    /// (a) APRS mode on with position beacons (any beacon mode, or a beacon after voice) using GPS (0 5 5 4 GPS, or no fixed position).
     pub aprs: bool,
     /// (b) A GPS screen open: position, satellites, waypoints, go to a waypoint.
     pub screen: bool,
@@ -78,7 +78,7 @@ pub fn needs(app: &crate::App, alarm: bool) -> Needs {
     let set = app.settings();
     let c = app.aprs_cfg();
     Needs {
-        aprs: app.aprs_positions() && (c.mode() != 0 || c.after_voice) && !set.fixed_on,
+        aprs: app.aprs_positions() && (c.mode() != 0 || c.after_voice) && !(set.fixed_on && set.aprs_fixed),
         screen: matches!(app.screen(), crate::Screen::Gps(_)),
         alarm,
         clock: set.clock_gps,
@@ -146,7 +146,7 @@ pub fn demand(app: &crate::App, data: &dyn Data, alarm: bool, now_ms: u32) -> Gp
     let watch = alarm || matches!(app.screen(), crate::Screen::Gps(_));
     let sky = matches!(app.screen(), crate::Screen::Gps(g) if matches!(g.page, Page::Position | Page::Satellites));
     let (mut track, mut beacon_at) = (false, None);
-    if app.aprs_positions() {
+    if app.aprs_positions() && !(app.settings().fixed_on && app.settings().aprs_fixed) {
         let c = data.aprs_cfg();
         track = c.smart();
         // Due now or overdue (waiting for a fix, the relay or a callsign) holds nothing: the minute wakes bring the fix.
@@ -276,8 +276,14 @@ impl GpsData {
     /// UTC seconds since 1970 now from GPS time (None until the module has sent a time and date): the report's
     /// time plus how long ago it came (the last fix's while the module sleeps).
     pub fn utc_now(&self) -> Option<u32> {
+        self.utc_now_ms().map(|(sec, _)| sec)
+    }
+
+    /// [`GpsData::utc_now`] plus the milliseconds within that second.
+    pub fn utc_now_ms(&self) -> Option<(u32, u16)> {
         let f = Some(self.fix.get()).filter(|f| f.unix != 0).or(self.good.get().filter(|g| g.unix != 0))?;
-        Some(f.unix.wrapping_add(self.now.get().wrapping_sub(f.at_ms) / 1000))
+        let elapsed = self.now.get().wrapping_sub(f.at_ms);
+        Some((f.unix.wrapping_add(elapsed / 1000), (elapsed % 1000) as u16))
     }
 
     /// The position users take (GPS-3): a recent fix, else the fixed position, else none.
@@ -649,7 +655,10 @@ mod tests {
         auto_step(&mut app, &F(false), false, 0);
         assert!(app.gps_cfg().on, "Auto powers the module (GPS-1.5)");
         app.settings_mut().fixed_on = true;
-        assert!(!needs(&app, false).aprs, "the fixed position stands in (GPS-3)");
+        assert!(needs(&app, false).aprs, "0 5 5 4 GPS still needs the receiver");
+        app.settings_mut().aprs_fixed = true;
+        assert!(!needs(&app, false).aprs, "0 5 5 4 Fixed: the fixed position stands in (APRS-31)");
+        app.settings_mut().aprs_fixed = false;
         app.settings_mut().fixed_on = false;
         app.set_aprs(crate::aprs::AprsCfg { beacon: 0, ..timed });
         assert!(!needs(&app, false).aprs, "beacons off");
@@ -708,7 +717,10 @@ mod tests {
         assert!(!app.aprs_on() && app.aprs_positions(), "Tracker: APRS mode off, beacons on");
         assert!(needs(&app, false).aprs, "Tracker's beacons need a position");
         app.settings_mut().fixed_on = true;
-        assert!(!needs(&app, false).aprs, "the fixed position stands in (GPS-3)");
+        assert!(needs(&app, false).aprs, "0 5 5 4 GPS still needs the receiver");
+        app.settings_mut().aprs_fixed = true;
+        assert!(!needs(&app, false).aprs, "0 5 5 4 Fixed: the fixed position stands in (APRS-31)");
+        app.settings_mut().aprs_fixed = false;
         app.settings_mut().fixed_on = false;
         app.set_aprs_select(0);
         assert!(!needs(&app, false).aprs, "Off needs nothing");

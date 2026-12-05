@@ -69,6 +69,15 @@ impl Radio {
         if !self.has(n) {
             return false;
         }
+        if let Some(tune) = self.ft8_tx_expect(n) {
+            return match radio_chip::key_carrier(&mut self.chip(n), false, tune) {
+                Ok(()) => true,
+                Err(r) => {
+                    log(b"ft8 tx read-back wrong, reg ", r as u32);
+                    false
+                }
+            };
+        }
         // The frequency both key-up paths wrote just before the plan ran (`transmit`, `xb_key`).
         let Some((_, freq)) = self.tuned[n as usize] else {
             return false;
@@ -335,11 +344,12 @@ impl Radio {
     pub(super) fn tx_cfg(&self) -> txseq::Cfg {
         let s = self.tx.slot as usize % 4;
         let voice = !self.tx.dialled;
+        let clean = self.ft8_tx.is_some();
         txseq::Cfg {
-            end_tone: voice && self.tx.end[s] != 0,
-            cw_id: voice && self.tx.cw != 0 && self.tx.cw_len != 0,
-            cw_each: self.tx.cw == 2,
-            tail: self.tx.tail[s],
+            end_tone: !clean && voice && self.tx.end[s] != 0,
+            cw_id: !clean && voice && self.tx.cw != 0 && self.tx.cw_len != 0,
+            cw_each: !clean && self.tx.cw == 2,
+            tail: !clean && self.tx.tail[s],
             timeout_s: self.tx.timeout_s + TX_BACKSTOP_S,
             ..TX_CFG
         }
@@ -486,6 +496,7 @@ impl Radio {
         // TERM-33: a test's audio off and the `flat` or `data` registers back (an APRS burst's too), on the chip
         // that was keyed.
         self.test_audio_off();
+        self.ft8_on_unkey();
         #[cfg(feature = "bench")]
         if let Some((n, r)) = self.tx.test_extra.take().filter(|(n, _)| self.has(*n)) {
             radio_chip::tx_test_extra_restore(&mut self.chip(n), &r);

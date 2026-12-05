@@ -655,6 +655,7 @@ pub async fn task() {
     let mut decode = super::decode::Decode::new();
     let mut sstv = super::sstv::Sstv::new();
     let mut acars = super::acars::Acars::new();
+    let mut ft8 = super::ft8::Ft8::new();
     // MODE-6: the command taken from the App that the Radio task's channel had no room for; it goes first.
     let mut held: Option<RadioCmd> = None;
     // LINK-38: when the screen was last drawn, and whether input since wants it drawn now.
@@ -1016,6 +1017,11 @@ pub async fn task() {
             }
         }
         sec!(1); // link poll
+        // GPS before APRS on the housekeeping turn so `GpsAuto` (`app.gps_cfg`) and the latest fix are ready first.
+        if house {
+            gps.step(&mut app, store, &mut dev); // PWR-26.15: fixes come once a second
+        }
+        sec!(4); // gps
         // TERM-28.1: only the bring-up build (no store) holds them; the normal build's cable log never does.
         if !(cfg!(feature = "bringup") && bringup::ON.load(Relaxed)) {
             // PWR-26.15: once a second, or at once when a frame or a page waits
@@ -1032,6 +1038,10 @@ pub async fn task() {
             // ACARS-11: every turn while it decodes, or a frame waits
             if house || acars.due(&app, &live) {
                 acars.poll(&app, store, &live);
+            }
+            // FT8: every turn while its screen is open, a candidate waits, or a waterfall is ready
+            if house || ft8.due(&app, store, &live) {
+                urgent |= ft8.poll(&mut app, store, &live);
             }
         }
         sec!(2); // aprs, decode
@@ -1117,10 +1127,6 @@ pub async fn task() {
             }
         }
         sec!(3); // radio cmds, store
-        if house {
-            gps.step(&mut app, store, &mut dev); // PWR-26.15: fixes come once a second
-        }
-        sec!(4); // gps
         // LINK-38: a redraw for live changes alone at most every FRAME_MIN_MS. During a scan the Radio task reports
         // every step and each scan page redraw is ~14 KB (12-17 ms): back to back they left the Link task (same
         // executor) a turn only between draws, too little to answer the link or carry the cable log. Keys and the
@@ -1328,6 +1334,9 @@ pub async fn task() {
         }
         if app.sat_busy() {
             period = period.min(1); // SAT-6: the next slice of the prediction at once
+        }
+        if ft8.busy() {
+            period = period.min(1); // FT8: next waterfall decode slice or queued candidate at once
         }
         #[cfg(feature = "bench")]
         if bt_q.is_some() {
@@ -1606,3 +1615,4 @@ fn linkz_bench() -> [u32; 11] {
     }
     v
 }
+

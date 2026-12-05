@@ -36,10 +36,13 @@ pub enum Use {
     FskBench,
     /// A key-up (PTT, a beacon, a crossband pass, a satellite uplink), with its own tones.
     Tx,
+    /// FT8 Zero-IF receive. Holds the chip so a modem decoder does not rewrite REG_30 or REG_73.
+    /// No modem of its own: leaving calls `zif_off`.
+    Ft8,
 }
 
 /// Every user, for tests.
-pub const USES: [Use; 6] = [Use::None, Use::Dtmf, Use::Pager, Use::Same, Use::FskBench, Use::Tx];
+pub const USES: [Use; 7] = [Use::None, Use::Dtmf, Use::Pager, Use::Same, Use::FskBench, Use::Tx, Use::Ft8];
 
 /// What turns a user's set-up off: DTMF detection's off (`Bk4829::dtmf_rx(false)`), or the modem's
 /// (`Bk4829::fsk_off`: REG_70 then REG_58 to 0).
@@ -55,7 +58,7 @@ impl Use {
     pub const fn rank(self) -> u8 {
         match self {
             Use::None => 0,
-            Use::Dtmf | Use::Pager | Use::Same => 1,
+            Use::Dtmf | Use::Pager | Use::Same | Use::Ft8 => 1,
             Use::FskBench => 2,
             Use::Tx => 3,
         }
@@ -67,7 +70,7 @@ impl Use {
         match self {
             Use::Dtmf => Some(Off::Dtmf),
             Use::Pager | Use::Same | Use::FskBench => Some(Off::Fsk),
-            Use::None | Use::Tx => None,
+            Use::None | Use::Tx | Use::Ft8 => None,
         }
     }
 

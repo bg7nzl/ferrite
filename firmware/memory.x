@@ -112,6 +112,8 @@ SECTIONS
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
     /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
     *(.rodata.*5acars6sample6FRAMES*);
+    /* FT8 generator matrix: thread-mode waterfall mute only (`CHECKS` stays fast for LDPC sweeps). */
+    *(.rodata.*4uft89constants9GENERATOR*);
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
@@ -129,6 +131,7 @@ SECTIONS
     *(.text.*11ferrite_app?*);
     *(.text.*10ferrite_ui?*);
     *(.text.*13ferrite_store?*);
+    *(.text.*12ferrite_core6ft8qso?*);
     *(.text.*7ferrite5tasks2ui*);
     /* The APRS task (run by the UI task) and the APRS library it parses and builds frames with; the modem
      * (uafsk) stays fast: the DSP task runs it. `5uaprs?*`, not `5uaprs*`: a core generic made for uaprs ends in
@@ -156,6 +159,7 @@ SECTIONS
      * patch streamed by the Radio task, once per switch to a sideband (HF-19). */
     *(.text.*12ferrite_core4part*);
     *(.text.*7ferrite5store9part_read*);
+    *(.text.*7ferrite5store5alloc*);
     *(.text.*4core3str7pattern*);
     *(.text.*4core3str8converts9from_utf8*);
     *(.text.*12ferrite_core4freq6format*);
@@ -181,6 +185,43 @@ SECTIONS
     *(.text.*5Radio10scope_tick*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
+    /* FT8 outer orchestration and message/tone helpers: thread mode only (the UI task's `tasks::ft8`).
+     * The per-sample capture (`push_24k`, the stream receiver), `uft8::ldpc` and `WaterfallReceiver`'s
+     * inner Costas row kernel (`search_scores`, `unpack_hop`) stay in zero-wait flash. */
+    *(.text.*7ferrite5tasks3ft8*);
+    *(.text.*4uft87message?*);
+    *(.text.*4uft83crc?*);
+    *(.text.*4uft86encode?*);
+    *(.text.*4uft84hash?*);
+    *(.text.*4uft89waterfall9Candidate*);
+    *(.text.*17WaterfallReceiver12start_decode*);
+    *(.text.*17WaterfallReceiver11decode_step*);
+    *(.text.*17WaterfallReceiver16decode_step_with*);
+    *(.text.*17WaterfallReceiver6decode*);
+    *(.text.*17WaterfallReceiver12enter_decode*);
+    *(.text.*17WaterfallReceiver13search_offset*);
+    *(.text.*17WaterfallReceiver8consider*);
+    *(.text.*17WaterfallReceiver10decode_one*);
+    *(.text.*17WaterfallReceiver9sort_heap*);
+    *(.text.*17WaterfallReceiver8remember*);
+    *(.text.*17WaterfallReceiver8soft_llr*);
+    *(.text.*17WaterfallReceiver12snr_and_mute*);
+    *(.text.*17WaterfallReceiver9mute_tone*);
+    *(.text.*17WaterfallReceiver10tone_level*);
+    *(.text.*17WaterfallReceiver6nibble*);
+    *(.text.*17WaterfallReceiver10set_nibble*);
+    *(.text.*17WaterfallReceiver5level*);
+    *(.text.*17WaterfallReceiver11freq_tenths*);
+    *(.text.*4uft89waterfall9soft_bits*);
+    *(.text.*4uft89waterfall13normalize_llr*);
+    *(.text.*4uft89waterfall10freq_close*);
+    *(.text.*4uft86wfdisp8color_of*);
+    *(.text.*4uft86wfdisp12colorize_row*);
+    *(.text.*4uft86wfdisp9row_index*);
+    *(.text.*4uft86wfdisp11scroll_step*);
+    *(.text.*5ft8wf7UiState*);
+    *(.text.*5ft8wf8take_row*);
+    *(.text.*5ft8wf5clear*);
     . = ALIGN(4);
     __eslow_text = .;
   } > FLASH

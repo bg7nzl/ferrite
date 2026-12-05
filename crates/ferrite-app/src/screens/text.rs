@@ -38,9 +38,10 @@ pub enum TextFor {
     PowerOn,
     /// A DTMF memory's name (DTMF-12).
     DtmfName(u8),
-    /// A grid square (GPS-21): the fixed position (A8), or a new waypoint.
+    /// A grid square (GPS-21): the fixed position (A8), or a new waypoint, or the FT8 manual grid.
     GridFixed,
     GridWaypoint,
+    GridFt8,
     /// 0 4 2 3: the one pager capcode kept (DEC-4), digits only; empty keeps every capcode.
     Capcode,
     /// 0 6 6: the clock set by hand (GPS-23), 12 digits YYYYMMDDhhmm in local time.
@@ -76,7 +77,7 @@ impl TextFor {
             TextFor::Callsign => "Callsign",
             TextFor::PowerOn => "Power-on text",
             TextFor::DtmfName(_) => "DTMF memory name",
-            TextFor::GridFixed | TextFor::GridWaypoint => "Grid square",
+            TextFor::GridFixed | TextFor::GridWaypoint | TextFor::GridFt8 => "Grid square",
             TextFor::Capcode => "Pager capcode",
             TextFor::Clock => "Date and time",
             TextFor::AprsPath => "APRS path",
@@ -92,7 +93,7 @@ impl TextFor {
             TextFor::Preset(_) | TextFor::ContactName => 12,
             TextFor::ContactCall | TextFor::ReplyTo => 9,
             TextFor::DtmfName(_) => 10,
-            TextFor::GridFixed | TextFor::GridWaypoint => 6,
+            TextFor::GridFixed | TextFor::GridWaypoint | TextFor::GridFt8 => 6,
             TextFor::Capcode => 7,
             TextFor::Clock => 12,
             _ => 16,
@@ -112,6 +113,7 @@ impl TextFor {
             TextFor::PowerOn => Buf::from(app.set.pon_text.as_bytes()),
             TextFor::DtmfName(i) => Buf::from(store.data().dtmf_name(i).as_bytes()),
             TextFor::GridFixed if app.set.fixed_on => Buf::from(&super::lists::grid(app.set.fixed)),
+            TextFor::GridFt8 => Buf::from(app.set.ft8_grid.as_bytes()),
             TextFor::GridFixed | TextFor::GridWaypoint | TextFor::Clock => Buf::new(),
             TextFor::Capcode if app.set.pocsag_cap == 0 => Buf::new(),
             TextFor::Capcode => {
@@ -128,7 +130,7 @@ impl TextFor {
 
     fn kind(self) -> Kind {
         match self {
-            TextFor::Callsign | TextFor::GridFixed | TextFor::GridWaypoint | TextFor::ContactCall => Kind::Caps,
+            TextFor::Callsign | TextFor::GridFixed | TextFor::GridWaypoint | TextFor::GridFt8 | TextFor::ContactCall => Kind::Caps,
             TextFor::Capcode | TextFor::Clock => Kind::Digits,
             TextFor::AprsPath => Kind::Path,
             TextFor::ReplyTo => Kind::Pattern,
@@ -184,7 +186,7 @@ impl Text {
             (_, Kind::Name, 3) => 4,
             // the capitals of a callsign, grid square or path: their own key 1 (APRS-37, SETUP-12)
             (TextFor::Callsign, _, 0) => 6,
-            (TextFor::GridFixed | TextFor::GridWaypoint, _, 0) => 7,
+            (TextFor::GridFixed | TextFor::GridWaypoint | TextFor::GridFt8, _, 0) => 7,
             (_, Kind::Caps | Kind::Path | Kind::Pattern, 0) => 5,
             (_, _, m) => m,
         }
@@ -307,6 +309,12 @@ impl View for Text {
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, _: &Cx<impl ChannelStore>) {
+        // FT8 is still under BACK, so the decoder keeps running. A band buffer on this page
+        // sits inside `fresh` and overflows the main stack.
+        if self.to == TextFor::GridFt8 {
+            draw_ft8_grid(self, app, lcd);
+            return;
+        }
         let t = app.text;
         if app.dirty(R_TOP, Mix::new().any(&self.to).h(&t).h(&self.mode).h(&self.tail).get()) {
             w::field(lcd, 8, 224, 24, 41, 37, self.to.label().as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
@@ -365,6 +373,78 @@ impl View for Text {
             return Hints::new(&[("OK", "Keep"), back]);
         }
         Hints::new(&[("#", MODES[self.next_mode() as usize]), ("OK", "Keep"), back])
+    }
+}
+
+/// The FT8 grid editor, drawn with panel primitives only (no `canvas::banded`).
+fn draw_ft8_grid(s: Text, app: &mut App, lcd: &mut impl Panel) {
+    let t = app.text;
+    if app.dirty(R_TOP, Mix::new().any(&s.to).h(&t).h(&s.mode).h(&s.tail).get()) {
+        w::field(lcd, 8, 224, 24, 41, 37, s.to.label().as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
+        let (x, y, w_, h) = (8, 44, 224, 30);
+        let cursor = s.tail == 0;
+        lcd.fill(x, y, w_, h, BG);
+        lcd.fill_r(x, y, w_, h, 2, FOCUS);
+        let (vx, vb) = (x + 8, y + h / 2 + 5);
+        let v = w::fit(t.as_bytes(), &UI_12B, x + w_ - vx - if cursor { 14 } else { 4 });
+        let vw = lcd.text4_rows(vx, vb, v, &UI_12B, TEXT, FOCUS, vb - 15, vb + 4);
+        if cursor {
+            lcd.fill(vx + vw + 1, vb - 12, 7, 15, TEXT);
+        }
+        lcd.frame_r(x, y, w_, h, 2, BLUE);
+        if s.tail > 0 {
+            let k = t.len() - (s.tail as usize).min(t.len());
+            let cx = 16 + text4_width(&t.as_bytes()[..k], &UI_12B);
+            lcd.fill(cx, 64 - 12, 2, 15, TEXT);
+        }
+        let mut c = Buf::<16>::new();
+        let _ = uwrite!(c, "{}/{}", t.len(), s.to.max());
+        w::field(lcd, 8, 100, 78, 95, 91, c.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
+        let mode = MODES[s.mode as usize % 4].as_bytes();
+        lcd.fill(108, 78, 132, 17, BG);
+        let tw = text4_width(mode, &UI_12B) + 10;
+        let tx = 232 - tw;
+        let back = if ferrite_ui::theme::get() == ferrite_ui::theme::NIGHT_RED { BLUE } else { BG };
+        w::field(lcd, tx, tw, 78, 93, 90, mode, &w::st(&UI_12B, BLUE, back, Align::Center));
+        lcd.frame_r(tx, 78, tw, 15, 1, BLUE);
+    }
+    if app.dirty(R_HELP, Mix::new().h(&s.mode).any(&s.to).get()) {
+        let hash_: &[u8] = if s.mode == 0 { b"digits" } else { b"letters" };
+        const ORDER: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11];
+        const DIGITS: [u8; 10] = *b"0123456789";
+        let m = s.keys();
+        for (i, &k) in ORDER.iter().enumerate() {
+            let (cx, cy) = (8 + (i as i32 % 3) * 76, 104 + (i as i32 / 3) * 24);
+            lcd.fill(cx, cy, 72, 22, BG);
+            lcd.frame_r(cx, cy, 72, 22, 1, LINE);
+            let (key, text): (&[u8], &[u8]) = match k {
+                10 => (b"*", b""),
+                11 => (b"#", hash_),
+                d => (core::slice::from_ref(&DIGITS[d as usize]), legend(m, d)),
+            };
+            let kw = lcd.text4_rows(cx + 6, cy + 16, key, &UI_12B, TEXT, BG, cy + 1, cy + 21);
+            let shown = w::fit(text, &UI_12, 72 - 18 - kw);
+            lcd.text4_rows(cx + 12 + kw, cy + 16, shown, &UI_12, SUB, BG, cy + 1, cy + 21);
+        }
+        let tip = crate::text::load(txt!("Tap a key again for its next letter. Capitals only."));
+        let (px, py, pw, lines, lh) = (8, 206, 224, 2, 17);
+        lcd.fill(px, py, pw, lines * lh, BG);
+        let (mut line, mut rest) = (0, tip.as_bytes());
+        while !rest.is_empty() && line < lines {
+            let mut cut = rest.len();
+            if let Some(nl) = rest.iter().position(|&c| c == b'\n') {
+                cut = nl;
+            }
+            if text4_width(&rest[..cut], &UI_12) > pw {
+                let fits = |i: usize| text4_width(&rest[..i], &UI_12) <= pw;
+                cut = (1..cut).rev().find(|&i| rest[i] == b' ' && fits(i)).unwrap_or_else(|| w::fit(rest, &UI_12, pw).len());
+            }
+            let base = py + line * lh + UI_12.ascent as i32 + (lh - UI_12.line_h as i32) / 2;
+            lcd.text4_rows(px, base, &rest[..cut], &UI_12, SUB, BG, py + line * lh, py + (line + 1) * lh);
+            rest = &rest[cut..];
+            rest = rest.strip_prefix(b" ").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+            line += 1;
+        }
     }
 }
 
@@ -436,6 +516,25 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
                 return app.show_toast(b"APRS path", b"like WIDE1-1,WIDE2-1", false);
             }
             app.set_aprs_custom_path(t.as_bytes());
+        }
+        TextFor::GridFt8 => {
+            if t.is_empty() {
+                app.set.ft8_grid = crate::settings::Text::EMPTY;
+                app.back();
+                return app.show_toast(b"FT8 grid", b"Auto (GPS)", false);
+            }
+            if ferrite_core::ft8qso::parse_grid4(t.as_bytes()).is_none() {
+                return app.show_toast(b"Grid square", b"like OL63 or OL63AB", false);
+            }
+            let mut g = crate::settings::Text::EMPTY;
+            for &b in t.as_bytes() {
+                g.push(b.to_ascii_uppercase());
+            }
+            app.set.ft8_grid = g;
+            let mut shown = ferrite_ui::text::Buf::<8>::new();
+            shown.set(app.set.ft8_grid.as_bytes());
+            app.back();
+            return app.show_toast(b"FT8 grid", shown.as_bytes(), false);
         }
         TextFor::GridFixed | TextFor::GridWaypoint => {
             // GPS-21: 4 or 6 characters, the square's centre; anything else stays here to be fixed

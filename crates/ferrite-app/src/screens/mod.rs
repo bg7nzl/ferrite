@@ -48,6 +48,8 @@ macro_rules! redraw_box {
 
 pub mod acars;
 pub mod activity;
+pub mod ft8;
+pub mod ft8_rec;
 pub mod advanced;
 pub mod alert;
 pub mod aprs;
@@ -186,6 +188,9 @@ pub enum Screen {
     Sstv(sstv::Sstv),
     /// ACARS messages (chapter 27b, on trial).
     Acars(acars::Acars),
+    /// FT8 monitor (pure receive).
+    Ft8(ft8::Ft8),
+    Ft8Records(ft8_rec::Ft8Records),
 }
 
 /// Runs `$e` with `$s` bound to the screen's state: the one place that lists every variant.
@@ -249,6 +254,8 @@ macro_rules! each {
             Screen::Sat($s) => $e,
             Screen::Sstv($s) => $e,
             Screen::Acars($s) => $e,
+            Screen::Ft8($s) => $e,
+            Screen::Ft8Records($s) => $e,
         }
     };
 }

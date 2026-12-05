@@ -46,6 +46,7 @@ pub mod sample;
 pub mod sat;
 pub mod sstv;
 pub mod acars;
+pub mod ft8;
 pub mod screens;
 pub mod slotctl;
 pub mod settings;
@@ -1376,6 +1377,10 @@ impl App {
             }
             // KEY-7: from any screen; works locked too (KEY-14.1, KEY-14.2). Each screen says what PTT does there. PTT B keys
             // slot B; PTT A and the side connector's key the active slot (decision 77, as nicFW).
+            if let Screen::Ft8(ft8) = self.screen {
+                screens::ft8::on_ptt(ft8, self, k, true, store.data());
+                return;
+            }
             let s = self.ptt_target(k);
             // APRS-18: in compose any PTT sends; a PTT that would key the APRS slot opens compose from any screen.
             // Neither keys voice.
@@ -1573,6 +1578,7 @@ impl App {
         }
         screens::qmenu::expire(self); // HOME-17: 5 s idle, dark, locked or away from home
         self.acars_scan_tick(live, store); // ACARS-12
+        crate::ft8::slot_tick(self, live, store.data());
         self.reconcile_mode(); // MODE-2: however the screen or a setting changed
     }
 

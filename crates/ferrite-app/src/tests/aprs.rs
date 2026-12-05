@@ -336,6 +336,14 @@ fn smart_beacons() {
     assert!(beacon_due(&c, last, 40, fix(here, 60, 180)), "a 90 degree turn after 30 s");
     assert!(!beacon_due(&c, last, 20, fix(here, 60, 180)), "not within 30 s of the last");
     assert!(beacon_due(&c, last, 1800, None), "no fix: the slow rate");
+    // A cached fix after losing sky (>10 s old) doesn't keep its frozen speed or trigger turns.
+    let stale_fast = fix(here, 80, 180).map(|f| Fix { age_s: 20, ..f });
+    assert!(!beacon_due(&c, last, 40, stale_fast), "stale fix: no turn from frozen speed/heading");
+    assert!(!beacon_due(&c, last, 180, stale_fast), "stale fix: not at the fast rate");
+    // Starting straight from a parked beacon doesn't fire a false turn against parked heading noise.
+    let parked = Some(LastBeacon::new(0, fix(here, 0, 0)));
+    assert!(!beacon_due(&c, parked, 40, fix(here, 20, 180)), "parked heading ignored on departure");
+    assert!(beacon_due(&c, parked, 180, fix(here, 20, 180)), "departing reaches the moving rate");
 }
 
 /// The simulator's APRS task: retries on APRS-13's schedule, an ack from a heard station on the second try,

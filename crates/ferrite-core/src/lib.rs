@@ -32,6 +32,8 @@ pub mod dtmfrx;
 #[cfg(feature = "bench")]
 pub mod fskbench;
 pub mod freq;
+pub mod ft8qso;
+pub mod ft8tx;
 pub mod gps;
 pub mod gpspower;
 pub mod keys;
@@ -51,6 +53,7 @@ pub mod name;
 pub mod part;
 pub mod pagerrx;
 pub mod path;
+pub mod qso;
 pub mod rawaudio;
 pub mod rxmeter;
 #[cfg(feature = "bench")]
@@ -69,6 +72,8 @@ pub mod softsq;
 pub mod sstv;
 /// The SSTV codec, for the App and the firmware.
 pub use usstv;
+/// FT8 codec and the two receivers that share the decoder slot.
+pub use uft8;
 pub mod aprssq;
 pub mod sqcal;
 pub mod sweephold;

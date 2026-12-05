@@ -16,10 +16,13 @@
 
 #![no_std]
 
+pub mod vernier;
 pub mod wire;
 
 #[cfg(feature = "tx")]
 pub mod tx;
+
+pub use vernier::{vernier_alpha_mhz, vernier_solve, VernierCache, VernierTune, VERNIER_CACHE_CAP};
 
 /// Register access.
 pub trait Bus {
@@ -63,9 +66,12 @@ pub mod reg {
     pub const LDO: u8 = 0x37;
     pub const FREQ_LO: u8 = 0x38;
     pub const FREQ_HI: u8 = 0x39;
+    pub const XTAL: u8 = 0x3B;
     pub const INT_EN: u8 = 0x3F;
     pub const DEVIATION: u8 = 0x40;
     pub const RF_FILTER: u8 = 0x43;
+    /// IF. Stock never writes it (the chip comes up at [`IF_NORMAL`]). Zero-IF receive writes 0.
+    pub const IF: u8 = 0x3D;
     pub const AF_OUT: u8 = 0x47;
     pub const AF_GAIN: u8 = 0x48;
     pub const SQ_GLITCH_CLOSE: u8 = 0x4D;
@@ -92,6 +98,8 @@ pub mod reg {
     pub const TONE: u8 = 0x70;
     pub const TONE1_FREQ: u8 = 0x71;
     pub const TONE2_FREQ: u8 = 0x72;
+    /// AFC. Bit 4 set disables it ([`AFC_RESET`] has the bit clear).
+    pub const AFC: u8 = 0x73;
     pub const SQ_RSSI: u8 = 0x78;
     pub const MIC: u8 = 0x7D;
 }
@@ -142,6 +150,14 @@ const DTMF_COEFS: [u16; 16] = [
 
 /// REG_30 values stock uses: receive (VCO calibration, receive chain, AF DAC, PLL, receive DSP).
 const POWER_RX: u16 = 0xBFF1;
+
+/// REG_3D at reset. Not in [`INIT_A`] / [`INIT_B`] (stock never rewrites it). FM/AM receive uses this;
+/// zero-IF writes 0.
+pub const IF_NORMAL: u16 = 0x2AAB;
+/// REG_73 at reset: AFC on (bit 4 clear), widest range. Not in the start-up table.
+pub const AFC_RESET: u16 = 0x4682;
+/// REG_73 bit 4: AFC off.
+const AFC_OFF_BIT: u16 = 1 << 4;
 
 /// REG_37: everything on (stock's start-up and wake value), and the sleep value (enables in bits 4:0 and the DSP
 /// enable, bit 15, cleared; the LDO selections kept).
@@ -351,6 +367,33 @@ impl<B: Bus> Bk4829<B> {
         let hi = self.read(reg::FREQ_HI) as u32;
         // a garbled read (bits no frequency word sets) overflowed the u32 Hz: found by fuzzing
         (hi << 16 | lo).saturating_mul(10)
+    }
+
+    /// Reference crystal trim (`REG_3B`).
+    pub fn xtal(&mut self) -> u16 {
+        self.read(reg::XTAL)
+    }
+
+    /// Write the reference crystal trim (`REG_3B`), e.g. restoring the boot-saved baseline on unkey.
+    pub fn set_xtal(&mut self, reg3b: u16) {
+        self.write(reg::XTAL, reg3b);
+    }
+
+    /// Write a solved [`VernierTune`] (`REG_38`, `REG_39`, `REG_3B`). Latched by [`Bk4829::rx_on`],
+    /// [`Bk4829::tx_on`] or `Bk4829::tx_relock`.
+    pub fn set_vernier(&mut self, t: VernierTune) {
+        self.write(reg::FREQ_LO, t.freq_word as u16);
+        self.write(reg::FREQ_HI, (t.freq_word >> 16) as u16);
+        self.write(reg::XTAL, t.reg3b);
+    }
+
+    /// Sub-Hz frequency in millihertz (`1 Hz = 1_000 mHz`), solved or fetched via `cache` around `base_3b` and
+    /// written to `REG_38`, `REG_39` and `REG_3B`. Latched by [`Bk4829::rx_on`], [`Bk4829::tx_on`] or
+    /// `Bk4829::tx_relock`.
+    pub fn set_freq_mhz(&mut self, mhz: u64, base_3b: u16, cache: &mut VernierCache) -> VernierTune {
+        let t = cache.get(mhz, base_3b);
+        self.set_vernier(t);
+        t
     }
 
     /// Receive (stock: REG_30 0x0200 then 0xBFF1; the 0-to-1 of bit 15 recalibrates the VCO).
@@ -637,6 +680,19 @@ impl<B: Bus> Bk4829<B> {
         self.write(0x42, r42);
         self.write(0x2A, r2a);
         self.write(reg::AF_FILTERS, r2b);
+    }
+
+    /// Zero-IF direct conversion: REG_3D cleared, AFC off (REG_73 bit 4). Other AFC bits are kept.
+    /// The caller has already selected FM, the audio route and the frequency.
+    pub fn zif_enter(&mut self) {
+        self.write(reg::IF, 0);
+        self.modify(reg::AFC, AFC_OFF_BIT, AFC_OFF_BIT);
+    }
+
+    /// Back to stock FM/AM: REG_3D [`IF_NORMAL`], REG_73 [`AFC_RESET`].
+    pub fn zif_leave(&mut self) {
+        self.write(reg::IF, IF_NORMAL);
+        self.write(reg::AFC, AFC_RESET);
     }
 
     /// The frequency scan (frequency counter): on, it measures the strongest carrier the chip's front end hears

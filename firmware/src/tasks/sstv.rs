@@ -7,7 +7,7 @@
 //!   once the Radio task says it's keyed, the picture goes to the DSP task ([`SSTV_TX`]), and when it's out
 //!   ([`SSTV_DONE`]) the slot unkeys. BACK stops it ([`SSTV_STOP`]).
 
-use super::dsp::{SSTV_DONE, SSTV_EV, SSTV_FRAME, SSTV_ROWS, SSTV_STOP, SSTV_TX};
+use super::dsp::{sstv_row_read, SSTV_DONE, SSTV_EV, SSTV_FRAME, SSTV_STOP, SSTV_TX};
 use crate::chan::DSP;
 use crate::store::Store;
 use core::sync::atomic::Ordering::Relaxed;
@@ -65,7 +65,7 @@ impl Sstv {
         }
         while let Ok(ev) = SSTV_EV.try_receive() {
             let row = match ev {
-                ferrite_core::sstv::Event::Line(_, i) => SSTV_ROWS.lock(|r| r.borrow()[i as usize % 4]),
+                ferrite_core::sstv::Event::Line(_, i) => sstv_row_read(i),
                 _ => [0; ferrite_core::sstv::WIDTH],
             };
             app.sstv_event(ev, &row, store);

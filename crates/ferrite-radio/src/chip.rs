@@ -2,7 +2,7 @@
 //! driver's (stock's values, uradio's `bk4829`), the order and the choices are the Radio task's. The firmware calls
 //! these on its bit-banged bus; the tests on a recording bus.
 
-use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk};
+use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk, Squelch};
 use ferrite_core::freq::{mhz, Freq10};
 use ferrite_core::same_rx;
 use ferrite_core::settle::Settle;
@@ -173,6 +173,44 @@ pub fn rx_data<B: Bus>(bk: &mut Bk4829<B>, on: bool) {
             bk.write(r, want);
         }
     }
+}
+
+/// Squelch wide open for a baseband capture: RSSI never closes it, noise and glitch at the top of their scales.
+const ZIF_SQ: Squelch = Squelch {
+    rssi_open: 0,
+    rssi_close: 0,
+    noise_open: 127,
+    noise_close: 127,
+    glitch_open: 255,
+    glitch_close: 255,
+};
+
+/// Zero-IF baseband receive (FT8). `freq` is 10 Hz units, as the rest of the Radio task.
+///
+/// Wake, REG_37 for receive, receive off, the frequency, the narrow filter, squelch wide open, FM (REG_31 bit 0
+/// clear) with flat AF ([`DATA_RX_AF`]), REG_3D cleared, AFC off, stock receive gain, receive on, then raw
+/// baseband on EARO ([`AfOut::Raw`] 5 writes REG_47 `0x6542`, past the FM discriminator).
+///
+/// The Radio task's register shadow only skips a repeated REG_47. REG_3D and REG_73 are written through it.
+pub fn tune_zif<B: Bus>(bk: &mut Bk4829<B>, freq: Freq10) {
+    bk.wake();
+    bk.ldo_rx();
+    bk.rx_off();
+    bk.set_freq(freq * 10);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.squelch(&ZIF_SQ);
+    bk.demod(Demod::Fm);
+    bk.write(bk4829::reg::AF_FILTERS, DATA_RX_AF);
+    bk.zif_enter();
+    bk.af_gain_rx();
+    bk.rx_on();
+    bk.af_out(AfOut::Raw(5));
+}
+
+/// Leave zero-IF: REG_3D and REG_73 back to the chip's stock FM/AM words ([`bk4829::IF_NORMAL`],
+/// [`bk4829::AFC_RESET`]), so the next FM/AM tune is not still direct-conversion.
+pub fn zif_off<B: Bus>(bk: &mut Bk4829<B>) {
+    bk.zif_leave();
 }
 
 /// A wait that lets the rest of the firmware run (the Radio task's `Timer::after_millis`; PWR-21's waits are a few
@@ -482,10 +520,16 @@ pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
 /// REG_50 as V0.29 writes it at a key-up (TX-46.1).
 #[cfg(feature = "tx")]
 pub const REG50_TX: u16 = 0x3B18;
+/// REG_50 with bit 15 set (TX mic muted), for pure-carrier Vernier FSK transmit.
+#[cfg(feature = "tx")]
+pub const REG50_TX_MUTE: u16 = 0xBB18;
 
 /// REG_30 read back after a key-up with the microphone (TX-7): stock's transmit value.
 #[cfg(feature = "tx")]
 pub const REG30_TX_MIC: u16 = 0xC1FE;
+/// REG_30 read back after a pure-carrier / tone key-up (`Source::Tones`, mic ADC off).
+#[cfg(feature = "tx")]
+pub const REG30_TX_TONE: u16 = 0xC3FA;
 
 /// What the keyed chip must hold before the PA is driven (TX-7): the TX frequency word Ferrite wrote (10 Hz units,
 /// REG_38/39, trimmed: CAL-13) and REG_3B (the crystal register Ferrite never writes: the value read after the chip's start-up).
@@ -526,6 +570,46 @@ pub fn key_mic<B: Bus>(bk: &mut Bk4829<B>, high: bool, want: &TxExpect) -> Resul
         return Err(ReadBack::Freq);
     }
     if bk.read(0x3B) != want.reg3b {
+        return Err(ReadBack::Xtal);
+    }
+    let bias = if high { 0x7F } else { 0x57 };
+    bk.write(0x36, bias);
+    if bk.read(0x36) != bias {
+        return Err(ReadBack::Bias);
+    }
+    Ok(())
+}
+
+/// Set up `bk` for a pure-carrier Vernier FSK transmission (CW-style: AF muted, tone generators and FSK modem off,
+/// sub-tones off, mic gain zeroed and `REG_50` muted, `REG_38/39/3B` loaded from `tune`).
+#[cfg(feature = "tx")]
+pub fn tx_vernier_setup<B: Bus>(bk: &mut Bk4829<B>, tune: bk4829::VernierTune) {
+    bk.wake();
+    bk.tx_start();
+    bk.zif_leave();
+    bk.fsk_off();
+    bk.write(bk4829::reg::TONE1_FREQ, 0);
+    bk.af_out(AfOut::Mute);
+    bk.set_vernier(tune);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.subtone_off();
+    bk.mic_gain(0);
+    bk.write(0x50, REG50_TX_MUTE);
+}
+
+/// Key `bk` as an unmodulated carrier (`Source::Tones`, narrow) and verify `TX-7` read-back against `tune`
+/// (`REG_30 == REG30_TX_TONE`, `REG_38/39 == tune.freq_word`, `REG_3B == tune.reg3b`, and `REG_36` bias).
+#[cfg(feature = "tx")]
+pub fn key_carrier<B: Bus>(bk: &mut Bk4829<B>, high: bool, tune: bk4829::VernierTune) -> Result<(), ReadBack> {
+    bk.tx_on(bk4829::tx::Source::Tones, false);
+    if bk.read(0x30) != REG30_TX_TONE {
+        return Err(ReadBack::Power);
+    }
+    let word = bk.read(0x38) as u32 | (bk.read(0x39) as u32) << 16;
+    if word != tune.freq_word {
+        return Err(ReadBack::Freq);
+    }
+    if bk.read(0x3B) != tune.reg3b {
         return Err(ReadBack::Xtal);
     }
     let bias = if high { 0x7F } else { 0x57 };

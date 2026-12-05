@@ -49,7 +49,7 @@ impl Radio {
                 self.chans_off(i);
                 let sl = &mut self.live.slots[i];
                 (sl.freq, sl.scanning, sl.held) = (freq, false, false);
-                if slot == self.active && self.hf.is_none() {
+                if slot == self.active && self.hf.is_none() && self.ft8.is_none() {
                     self.select_rx(freq, Cause::ActiveSlot).await; // the active slot may move the relay
                 }
                 self.retune(slot);
@@ -58,7 +58,7 @@ impl Radio {
             RadioCmd::SlotParam { slot, param, value } => self.param(slot, param, value),
             RadioCmd::Active(a) => {
                 self.active = a % SLOTS as u8;
-                if self.hf.is_none() {
+                if self.hf.is_none() && self.ft8.is_none() {
                     let f = self.slots[self.active as usize].freq;
                     self.select_rx(f, Cause::ActiveSlot).await;
                 }
@@ -288,6 +288,13 @@ impl Radio {
             }
             RadioCmd::SatRx(f) => self.sat_rx(f).await,
             RadioCmd::AcarsRx(f) => self.acars_rx(f).await,
+            RadioCmd::Ft8Rx { freq, lsb } => self.ft8_rx(freq, lsb).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::Ft8Tones { chunk, packed } => self.ft8_tones(chunk, packed),
+            #[cfg(feature = "tx")]
+            RadioCmd::Ft8Tx { elapsed_ms, audio_hz, power } => self.ft8_tx_cmd(elapsed_ms, audio_hz, power).await,
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::Ft8Tones { .. } | RadioCmd::Ft8Tx { .. } => {}
             RadioCmd::SatUp(f) => self.sat_up(f).await,
             RadioCmd::SatTone { tone, hd, power } => self.sat_tone(tone, hd, power),
             #[cfg(feature = "tx")]
