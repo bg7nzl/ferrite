@@ -713,6 +713,9 @@ impl Settings {
         if self.local as usize >= crate::local::RANGES.len() {
             self.local = Self::DEFAULT.local; // CHAN-34
         }
+        if !self.ft8_grid.is_empty() && ferrite_core::ft8qso::parse_grid4(self.ft8_grid.as_bytes()).is_none() {
+            self.ft8_grid = Text::EMPTY;
+        }
         if self.ft8_tx_hz < ferrite_core::ft8qso::TX_DELTA_MIN_HZ || self.ft8_tx_hz > ferrite_core::ft8qso::TX_DELTA_MAX_HZ {
             self.ft8_tx_hz = Self::DEFAULT.ft8_tx_hz;
         }
