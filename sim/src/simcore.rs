@@ -661,7 +661,9 @@ impl SimCore {
             // Satellite mode (SAT-5): the clock (a fixed day when the simulator's isn't set) and the fix or fixed position.
             let sat_t = if secs < 1_700_000_000 { ferrite_app::sat::SIM_T0 + now / 1000 } else { secs as u32 };
             let here = store.extra.fix.get().map(|f| (f.pos.lat, f.pos.lon, f.alt_m));
-            app.sat_clock(Some(sat_t), true, here);
+            // F-01/PM-4: the second and the start of that second on the same clock, never the old `app.now`.
+            app.set_now(now);
+            app.sat_clock_at(Some((sat_t, now - now % 1000)), true, here);
             app.tick(now, &radio.live, store);
             while let Some(c) = app.pop_cmd() {
                 send(radio, c);
@@ -1207,6 +1209,18 @@ impl SimCore {
     /// The store on the simulated SPI flash.
     pub fn store(&self) -> &FlashStore<SimFlash, Sample> {
         &self.store
+    }
+    /// FT8MAP-2: a decoded line as the DSP task would hand it to the UI task.
+    pub fn ftx_heard(
+        &mut self,
+        payload: &[u8; 10],
+        freq_hz_tenths: u16,
+        snr_db: i8,
+        start_hop: i16,
+        origin_ms: u16,
+        capture_slot: u32,
+    ) {
+        self.app.ftx_heard(&*self.store, payload, freq_hz_tenths, snr_db, start_hop, origin_ms, capture_slot);
     }
     /// The fake GPS module run by the power manager (GPS-26 to GPS-33): `Some(indoor)` starts it (or moves it
     /// indoors or out), None stops it (the status bar back to F5's state).

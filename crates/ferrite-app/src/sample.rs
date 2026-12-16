@@ -260,6 +260,16 @@ pub struct Sample {
     pub call: Cell<Option<Buf<10>>>,
     /// ACARS (chapter 27b): the sample traffic, heard just before power-on (ACARS-8).
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on (empty until something is heard).
+    pub ftx: crate::ftx::FtxLive,
+    /// FT8MAP-2: the map's recent fields (empty until something is heard).
+    pub ftx_recent: crate::ftx_recent::RecentFields,
+    /// FT8MAP-13: what the FT8 map last drew.
+    pub map_marks: crate::screens::ftx_map::MapMarks,
+    /// In-memory FT8 QSO records for simulator & unit tests (newest first).
+    ftx_qsos: core::cell::RefCell<([ferrite_core::ftx_qso::FtxQso; 32], usize)>,
+    /// FT8MAP-17: how often the QSO log was cleared.
+    ftx_qso_clear: Cell<u32>,
 }
 
 /// A channel's position as set since: its number and the position (None: cleared).
@@ -351,6 +361,11 @@ impl Sample {
             pos_set: core::array::from_fn(|_| Cell::new(None)),
             no_positions: Cell::new(false),
             acars: crate::acars::AcarsLive::new(),
+            ftx: crate::ftx::FtxLive::new(),
+            ftx_recent: crate::ftx_recent::RecentFields::new(),
+            map_marks: crate::screens::ftx_map::MapMarks::new(),
+            ftx_qsos: core::cell::RefCell::new(([ferrite_core::ftx_qso::FtxQso::EMPTY; 32], 0)),
+            ftx_qso_clear: Cell::new(0),
         }
     }
 
@@ -565,6 +580,35 @@ impl Data for Sample {
 
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
         Some(&self.acars)
+    }
+
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        Some(&self.ftx)
+    }
+
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        Some(&self.ftx_recent)
+    }
+
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        Some(&self.map_marks)
+    }
+
+    fn ftx_qsos(&self) -> u16 {
+        self.ftx_qsos.borrow().1 as u16
+    }
+
+    fn ftx_qso(&self, i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        let g = self.ftx_qsos.borrow();
+        let n = g.1;
+        if (i as usize) >= n {
+            return None;
+        }
+        Some(g.0[n - 1 - i as usize])
+    }
+
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        self.ftx_qso_clear.get()
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
@@ -834,6 +878,62 @@ impl Data for Sample {
             Op::PagerName(i, n) => self.pager_names.get(i as usize).map(|c| c.set(n)).is_some(),
             Op::AcarsOwn(own) => {
                 self.acars_own.set(own);
+                true
+            }
+            Op::PutFtxQso(q) => {
+                let mut g = self.ftx_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                let b_id = ferrite_core::ftx_qso::band_id(q.freq);
+                if let Some(pos) = (0..*n).rev().find(|&i| {
+                    arr[i].start_time == q.start_time
+                        && ferrite_core::ftx_qso::band_id(arr[i].freq) == b_id
+                        && ferrite_core::ftx_qso::ieq(arr[i].my_call.as_bytes(), q.my_call.as_bytes())
+                        && ferrite_core::ftx_qso::ieq(arr[i].peer_call.as_bytes(), q.peer_call.as_bytes())
+                }) {
+                    let old = arr[pos];
+                    let mut m = q;
+                    m.stage = m.stage.max(old.stage);
+                    m.doubtful = old.doubtful && q.doubtful;
+                    if m.my_grid == [0; 4] {
+                        m.my_grid = old.my_grid;
+                    }
+                    if m.peer_grid == [0; 4] {
+                        m.peer_grid = old.peer_grid;
+                    }
+                    if m.tx_hz == 0 {
+                        m.tx_hz = old.tx_hz;
+                    }
+                    if m.rx_hz == 0 {
+                        m.rx_hz = old.rx_hz;
+                    }
+                    if m.end_time < old.end_time {
+                        m.end_time = old.end_time;
+                    }
+                    arr[pos] = m;
+                } else {
+                    if *n == arr.len() {
+                        arr.copy_within(1.., 0);
+                        *n -= 1;
+                    }
+                    arr[*n] = q;
+                    *n += 1;
+                }
+                true
+            }
+            Op::ClearFtxQsos => {
+                self.ftx_qsos.borrow_mut().1 = 0;
+                self.ftx_qso_clear.set(self.ftx_qso_clear.get().wrapping_add(1));
+                true
+            }
+            Op::AppendFtxQso(q) => {
+                let mut g = self.ftx_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                if *n == arr.len() {
+                    arr.copy_within(1.., 0);
+                    *n -= 1;
+                }
+                arr[*n] = q;
+                *n += 1;
                 true
             }
             Op::NewPreset => match self.presets.iter().find(|p| p.get().is_none()) {

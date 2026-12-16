@@ -32,6 +32,8 @@ pub(crate) const R_LINE: usize = 17; // edit: the other two slots (17-18)
 pub(crate) const R_PAGE: usize = 19; // a screen's page: see App::new_page
 pub(crate) const R_SCROLL: usize = 20; // the scroll cue (DISP-24)
 pub(crate) const REGIONS: usize = 21;
+/// FT8's map views (FT8MAP-1 to FT8MAP-13): the last map or list state drawn.
+pub(crate) const R_MAP: usize = 18;
 
 /// What a screen draws from besides the App: the Radio task's snapshot, the radio-wide state, the channels.
 pub struct Cx<'a, S: ChannelStore> {
@@ -382,7 +384,10 @@ impl App {
             return;
         }
         if self.lpm_home() {
-            return; // PWR-24.7: Low Power Mode's home draws its own band
+            // PWR-24.7: Low Power Mode's home draws its own band, over the hint bar. Forget the hint so the
+            // next ordinary frame draws it again (the screen is still Home, so a screen change won't).
+            self.drawn.hash[R_HINT] = 0;
+            return;
         }
         let h = self.screen.hints(self);
         if self.dirty(R_HINT, Mix::new().h(&0u8).any(&h.as_slice()).get()) {

@@ -33,7 +33,7 @@ use ferrite_app::persist::{Persist, Sink, Source};
 use ferrite_app::settings::Settings;
 use ferrite_app::App;
 use ferrite_core::freq::{mhz, Freq10};
-use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MESSAGES, MIGRATE_MARK, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
+use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, FTX_QSO, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MESSAGES, MIGRATE_MARK, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
 use ferrite_core::txplan::Region;
 use ferrite_ui::text::Buf;
 
@@ -266,6 +266,8 @@ pub struct FlashStore<N: Nor, D: Data> {
     boot0: Cell<u32>,
     /// Satellite mode's records (SAT-2, [`crate::sats`]).
     pub(crate) sats: crate::sats::SatState,
+    /// Persistent FT8 QSO log (`FTX_QSO`, 252 records of 64 B).
+    ftx_qso: crate::ftx_qso::FtxQsoLog,
 }
 
 impl<N: Nor, D: Data> FlashStore<N, D> {
@@ -327,6 +329,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             utc: Cell::new(false),
             boot0: Cell::new(TIME0),
             sats: crate::sats::SatState::new(),
+            ftx_qso: crate::ftx_qso::FtxQsoLog::new(),
         }
     }
 
@@ -407,6 +410,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             }
         }
         self.heard.mount(&self.f).await?;
+        self.ftx_qso.mount(&self.f).await?;
         self.wps.mount(&self.f).await?;
         self.sat_mount()?;
         self.contacts.0.mount(&self.f).await?;
@@ -632,7 +636,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// skipped; never calibration, the SSB patch or the update area), then the header (a cut before it formats
     /// again next time). Stock's old codeplug, record and voice prompts are in the install's backup (decision 333).
     async fn format(&self) -> Result {
-        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG] {
+        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, FTX_QSO, EVENT_LOG] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase(s).await?;
@@ -1623,7 +1627,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// zone as on a new radio.
     async fn wipe(&self) -> Result {
         self.zones.set(0);
-        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES] {
+        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES, FTX_QSO] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase_blanked(s).await?;
@@ -1634,6 +1638,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.msgs.forget();
         self.msgs_gone.set([0; MSGS_GONE_WORDS]);
         self.heard.forget();
+        self.ftx_qso.clear_index();
         self.wps.forget();
         self.contacts.0.forget();
         self.sats.held.set(0);
@@ -1759,6 +1764,8 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::PutPreset(i, _) => self.preset_slot(i).is_some() || (i == self.presets() && self.presets() < MAX_PRESETS),
             Op::Dtmf(i, _) | Op::DtmfName(i, _) => i < DTMF_MEMS,
             Op::AcarsOwn(_) => true,
+            // FT8 QSO log: a finished or unfinished exchange. Not a satellite op; RadioData drops it.
+            Op::PutFtxQso(_) | Op::ClearFtxQsos | Op::AppendFtxQso(_) => true,
             Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
             Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
@@ -1869,6 +1876,9 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             }
             Op::Quick(i, t) => self.aprs_save(Some((i, t))).await,
             Op::PutSat(_) | Op::DeleteSat(_) | Op::ClearSats | Op::SatInfo(_) | Op::SatPrefs(..) => self.sat_perform(op).await,
+            Op::PutFtxQso(q) => self.ftx_qso.upsert(&self.f, &q).await,
+            Op::ClearFtxQsos => self.ftx_qso.wipe(&self.f).await,
+            Op::AppendFtxQso(q) => self.ftx_qso.append(&self.f, &q).await,
             _ => Ok(()),
         }
     }
@@ -2511,6 +2521,37 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
     fn acars(&self) -> Option<&ferrite_app::acars::AcarsLive> {
         self.extra.acars()
     }
+    fn ftx(&self) -> Option<&ferrite_app::ftx::FtxLive> {
+        self.extra.ftx()
+    }
+    fn ftx_recent(&self) -> Option<&ferrite_app::ftx_recent::RecentFields> {
+        self.extra.ftx_recent()
+    }
+    fn map_marks(&self) -> Option<&ferrite_app::screens::ftx_map::MapMarks> {
+        self.extra.map_marks()
+    }
+    fn ftx_qsos(&self) -> u16 {
+        self.ftx_qso.len()
+    }
+    fn ftx_qso(&self, i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        self.ftx_qso.read(&self.f, i)
+    }
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        self.ftx_qso.clear_gen()
+    }
+    fn ftx_worked(
+        &self,
+        my_call: &[u8],
+        my_grid4: Option<[u8; 4]>,
+        band: u8,
+        peer_call: &[u8],
+        peer_grid4: Option<[u8; 4]>,
+    ) -> (bool, bool) {
+        self.ftx_qso.worked(&self.f, my_call, my_grid4, band, peer_call, peer_grid4)
+    }
+    fn gps(&self) -> Option<&ferrite_app::gpsdata::GpsData> {
+        self.extra.gps()
+    }
     fn stations(&self) -> u16 {
         self.extra.stations()
     }
@@ -2845,6 +2886,40 @@ mod tests {
     use crate::sim::SimFlash;
 
     type Store = FlashStore<SimFlash, NoData>;
+
+    /// A completed FT8 QSO must land in the flash log the Records page reads. `accepts` used to skip
+    /// `Op::PutFtxQso`, so the radio handed it to `RadioData`, which refused it, and the page stayed empty.
+    #[test]
+    fn ftx_qso_request_reaches_flash() {
+        use ferrite_core::ftx_qso::{FtxQso, StrBuf};
+        let s = FlashStore::mount(SimFlash::new(), ferrite_app::radio_data::RadioData::default());
+        s.set_deferred(true); // the radio queues; the Storage task writes
+        let q = FtxQso {
+            start_time: 1_700_000_000,
+            end_time: 1_700_000_045,
+            my_call: StrBuf::from_bytes(b"BG7NZL"),
+            peer_call: StrBuf::from_bytes(b"K1ABC"),
+            stage: 5,
+            doubtful: false,
+            rst_sent: -8,
+            rst_rcvd: -12,
+            my_grid: *b"OL63",
+            peer_grid: *b"FN42",
+            freq: mhz(14) + 7_400,
+            tx_hz: 1500,
+            rx_hz: 1420,
+            mode: ferrite_core::ftx_qso::LogMode::FT8,
+        };
+        assert!(s.request(Op::PutFtxQso(q)), "store must queue the QSO");
+        let j = s.next_job().expect("queued write");
+        assert!(block(s.run(j)));
+        assert!(s.next_job().is_none());
+        assert_eq!(Data::ftx_qsos(&s), 1);
+        let got = Data::ftx_qso(&s, 0).unwrap();
+        assert_eq!(got.peer_call.as_bytes(), b"K1ABC");
+        assert!(!got.doubtful);
+        assert_eq!(got.stage, 5);
+    }
 
     /// APRS-17.2: the KISS card's counts reach the screens through the store (they stayed 0 on the radio while the
     /// store didn't pass them on: fix-batch, black, Oct 22).

@@ -143,7 +143,7 @@ fn khz(d: i32, b: &mut Buf<12>) {
 /// The downlink's S-meter (0-9, 6 dB a unit from -127 dBm) and whether its squelch is open, from the snapshot.
 fn s_level(live: &LiveAll) -> (i16, bool) {
     let (rssi, open) = match live.mode {
-        ModeLive::Sat { rssi, open } => (rssi, open),
+        ModeLive::Sat { rssi, open, .. } => (rssi, open),
         _ => (-127, false),
     };
     (((rssi + 127) / 6).clamp(0, 9), open)

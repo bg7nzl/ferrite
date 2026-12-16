@@ -635,3 +635,52 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
+## 73 B27 FTX
+MENU       -> =
+BACK       -> Home | FtxRx { freq: 0, lsb: false }; VoxScreen(true)
+UP         -> =
+DOWN       -> =
+LEFT       -> = | toast "FTX" "Full band"
+RIGHT      -> = | toast "FTX" "Full band"
+ABC        -> =
+V/M        -> =
+STAR       -> =
+HASH       -> = | toast "FTX" "Full band"
+0          -> =
+1          -> =
+2          -> =
+3          -> =
+4          -> =
+5          -> =
+6          -> =
+7          -> =
+8          -> =
+9          -> =
+SIDE1      -> =
+SIDE2      -> =
+hold MENU  -> =
+hold BACK  -> Home | FtxRx { freq: 0, lsb: false }; VoxScreen(true)
+hold UP    -> =
+hold DOWN  -> =
+hold LEFT  -> = | toast "FTX" "Full band"
+hold RIGHT -> = | toast "FTX" "Full band"
+hold ABC   -> =
+hold V/M   -> =
+hold STAR  -> =
+hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
+hold 0     -> =
+hold 1     -> =
+hold 2     -> =
+hold 3     -> =
+hold 4     -> =
+hold 5     -> =
+hold 6     -> =
+hold 7     -> =
+hold 8     -> =
+hold 9     -> =
+hold SIDE1 -> =
+hold SIDE2 -> =
+PTT        -> = | toast "FTX" "Receive only here"
+knob +1    -> = | FtxRx { freq: 1810000, lsb: false }
+knob -1    -> = | FtxRx { freq: 1013600, lsb: false }
+

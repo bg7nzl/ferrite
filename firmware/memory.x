@@ -112,6 +112,7 @@ SECTIONS
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
     /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
     *(.rodata.*5acars6sample6FRAMES*);
+    /* esftx's receiver and its FFT tables stay in zero-wait flash: the DSP task reads them every sample. */
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
@@ -129,6 +130,7 @@ SECTIONS
     *(.text.*11ferrite_app?*);
     *(.text.*10ferrite_ui?*);
     *(.text.*13ferrite_store?*);
+    *(.text.*12ferrite_core7ftx_qso?*);
     *(.text.*7ferrite5tasks2ui*);
     /* The APRS task (run by the UI task) and the APRS library it parses and builds frames with; the modem
      * (uafsk) stays fast: the DSP task runs it. `5uaprs?*`, not `5uaprs*`: a core generic made for uaprs ends in
@@ -156,6 +158,7 @@ SECTIONS
      * patch streamed by the Radio task, once per switch to a sideband (HF-19). */
     *(.text.*12ferrite_core4part*);
     *(.text.*7ferrite5store9part_read*);
+    *(.text.*7ferrite5store5alloc*);
     *(.text.*4core3str7pattern*);
     *(.text.*4core3str8converts9from_utf8*);
     *(.text.*12ferrite_core4freq6format*);
@@ -181,6 +184,20 @@ SECTIONS
     *(.text.*5Radio10scope_tick*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
+    /* FT8 outer orchestration and message/tone helpers: thread mode only (the UI task's `tasks::ftx`).
+     * esftx's per-sample receiver stays in zero-wait flash. LDPC, packing and the waterfall painter do not. */
+    *(.text.*7ferrite5tasks3ftx*);
+    *(.text.*5esftx7message?*);
+    *(.text.*5esftx6encode?*);
+    *(.text.*5esftx3fec?*);
+    *(.text.*5esftx8callsign?*);
+    *(.text.*12ferrite_core6wfdisp8color_of*);
+    *(.text.*12ferrite_core6wfdisp12colorize_row*);
+    *(.text.*12ferrite_core6wfdisp9row_index*);
+    *(.text.*12ferrite_core6wfdisp11scroll_step*);
+    *(.text.*5ftxwf7UiState*);
+    *(.text.*5ftxwf8take_row*);
+    *(.text.*5ftxwf5clear*);
     . = ALIGN(4);
     __eslow_text = .;
   } > FLASH

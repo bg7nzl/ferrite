@@ -342,6 +342,7 @@ fn keyed_remote_mode(app: &App, live: &LiveAll, l: &mut Line) {
         Mode::Xb => b"xb",
         Mode::Sat => b"sat",
         Mode::Acars => b"acars",
+        Mode::Ftx => b"ftx",
     });
 }
 
@@ -784,6 +785,8 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Sat(s) => sat_lines(app, &s, d),
         Screen::Sstv(s) => sstv_lines(app, cx, &s, d),
         Screen::Acars(a) => acars_lines(app, cx, &a, d),
+        Screen::Ftx(s) => ftx_lines(app, cx, &s, d),
+        Screen::FtxRecords(s) => ftx_rec_lines(cx.store.data(), &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
             if let Some(l) = d.ln() {
@@ -1014,6 +1017,103 @@ fn acars_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::acars::Acars
         kn(l, "blocks", m.blocks as u32);
         kn(l, "data", m.is_data() as u32);
         kn(l, "line", s.line as u32);
+    }
+}
+
+/// FT8 (MENU 0 4 6): `ftx n=0 sel=0 freq=14.074 band=20m sb=USB proto=FT8 mode=STRM center=1200 seq=1 radio=1`, then one
+/// `row` per list line. A title is `row 0 "" "14:23:00 20m RX" grey`; a decode is `"+0.5 +05 1482"` and its text,
+/// with `sel` on the cursor.
+fn ftx_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::ftx::Ftx, d: &mut Desc) {
+    ftx_readback(d, s, cx.store.data(), app.ftx_dsp_cfg(cx.live, cx.store).is_some());
+}
+
+fn ftx_readback(d: &mut Desc, s: &screens::ftx::Ftx, data: &dyn crate::data::Data, radio: bool) {
+    let live = data.ftx();
+    let n = live.map_or(0, |a| a.len());
+    let freq = crate::ftx::rx_freq(s);
+    let name = crate::ftx::band_label(s);
+    if let Some(l) = d.ln() {
+        l.push(b"ftx");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        let mut f = Buf::<16>::new();
+        screens::lists::mhz_text(freq, &mut f);
+        kq(l, "freq", f.as_bytes());
+        kq(l, "band", name.as_bytes());
+        kq(l, "sb", if s.lsb { b"LSB" } else { b"USB" });
+        kq(l, "proto", match s.proto() {
+            ferrite_core::msg::FtxProto::Ft8 => b"FT8".as_slice(),
+            ferrite_core::msg::FtxProto::Ft4 => b"FT4",
+        });
+        kq(l, "mode", match s.mode {
+            ferrite_core::msg::FtxMode::Stream => b"STRM".as_slice(),
+            ferrite_core::msg::FtxMode::Wide => b"WIDE",
+            ferrite_core::msg::FtxMode::Zoom => b"ZOOM",
+        });
+        let center = if s.ft4 { crate::ftx::FT4_CENTER_HZ } else { crate::ftx::center_hz(s.mode, s.win) };
+        kn(l, "center", center as u32);
+        kn(l, "seq", s.seq as u32);
+        kn(l, "radio", radio as u32);
+    }
+    for i in 0..n {
+        match live.and_then(|a| a.at(i)) {
+            Some(crate::ftx::Item::Title(text, len)) => row(d, 0, b"", &text[..len as usize], i == s.cur.sel, false, true),
+            Some(crate::ftx::Item::Heard(h)) => {
+                let mut left = Buf::<20>::new();
+                let mut dt = [0u8; 4];
+                crate::ftx::dt_text(h.dt, &mut dt);
+                left.push(&dt);
+                left.push(b" ");
+                let sn = h.snr.clamp(-99, 99);
+                left.push(if sn < 0 { b"-" } else { b"+" });
+                let a = sn.unsigned_abs();
+                if a < 10 {
+                    left.push(b"0");
+                }
+                let _ = uwrite!(left, "{} {}", a, h.hz);
+                row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
+            }
+            Some(crate::ftx::Item::Tx { hz, text, len }) => {
+                let mut left = Buf::<20>::new();
+                let _ = uwrite!(left, "TX {}", hz);
+                row(d, 0, left.as_bytes(), &text[..len as usize], i == s.cur.sel, false, false);
+            }
+            None => {}
+        }
+    }
+}
+
+fn ftx_rec_lines(data: &dyn crate::data::Data, s: &screens::ftx_rec::FtxRecords, d: &mut Desc) {
+    let n = data.ftx_qsos();
+    if let Some(l) = d.ln() {
+        l.push(b"ftxrec");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        kn(l, "detail", s.detail as u32);
+    }
+    if s.detail {
+        if let Some(r) = data.ftx_qso(s.cur.sel) {
+            if let Some(l) = d.ln() {
+                l.push(b"qso");
+                kq(l, "my", r.my_call.as_bytes());
+                kq(l, "peer", r.peer_call.as_bytes());
+                kn(l, "stage", r.stage as u32);
+                kn(l, "doubtful", r.doubtful as u32);
+                kn(l, "start", r.start_time);
+                kn(l, "end", r.end_time);
+            }
+        }
+    } else {
+        for i in 0..n.min(16) {
+            if let Some(r) = data.ftx_qso(i) {
+                let mut left = Buf::<16>::new();
+                let _ = uwrite!(left, "TX{}", r.stage);
+                if r.doubtful {
+                    left.push(b"*");
+                }
+                row(d, 0, left.as_bytes(), r.peer_call.as_bytes(), i == s.cur.sel, false, false);
+            }
+        }
     }
 }
 
@@ -1532,6 +1632,8 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Tones(_) => "Tones",
         Screen::Sstv(_) => "Sstv",
         Screen::Acars(_) => "Acars",
+        Screen::Ftx(_) => "Ftx",
+        Screen::FtxRecords(_) => "FtxRecords",
         Screen::Text(_) => "Text",
         Screen::Save(_) => "Save",
         Screen::Confirm(_) => "Confirm",
