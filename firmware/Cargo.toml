@@ -37,7 +37,10 @@ bringup = ["bench"]
 # playback, the suite, `afsk-bk` and its TMR5 bit clock), raw chip and memory access (`bk`, `si`, `mem`, `gpio`),
 # `rx both`, `mic`, the raw GPS sends and the Bluetooth queries. In the bring-up and tx-bench builds; the receive and
 # tx builds a user installs leave them out (their terminal says "not in this build").
-bench = ["ferrite-core/bench", "ferrite-app/bench", "ferrite-radio/bench", "ferrite-ui/prof", "cable-log", "line-cmds"]
+bench = ["ferrite-core/bench", "ferrite-app/bench", "ferrite-radio/bench", "ferrite-ui/prof", "cable-log", "line-cmds", "acars"]
+# ACARS (chapter 27b): the DSP task's decoder slot, the UI task's ACARS task and the heard list. Off in a user build
+# (RS44's static RAM); the bench builds keep it (`acars feed`).
+acars = ["ferrite-app/acars"]
 # The line commands (decision 347): bench builds only; a user build's Console uses the binary records.
 line-cmds = ["ferrite-app/line-cmds"]
 # The cable log (TERM-28): bench builds only (Alex, Nov 3, 2026); without it `bringup::line`/`linef` compile to

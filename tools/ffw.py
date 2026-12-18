@@ -48,11 +48,11 @@ MIGRATE_MARK = (0x00E000, 0x00F000)
 FORBIDDEN = [("calibration", CALIBRATION), ("the update area", UPDATE_AREA), ("the layout header", LAYOUT_HEADER),
              ("the migration mark", MIGRATE_MARK)]
 # The layout 3 regions SPI parts may go in (layout.rs): the text pack, the dictionary, the airline table, language
-# packs, boot screens, fonts.
+# packs, boot screens. `FONTS` is the user glyph pack (CHANUTF), not an update file's part.
 AIRLINES = (0x0C0000, 0x0C8000)  # layout.rs AIRLINES: the airline table (ACARS-6), its own header, no build's
 PART_REGIONS = [("text pack", (0x090000, 0x0A0000)), ("dictionary", (0x0B0000, 0x0C0000)), ("airline table", AIRLINES),
                 ("language packs", (0x210000, 0x240000)),
-                ("boot screens", (0x240000, 0x280000)), ("fonts", (0x280000, 0x2C0000))]
+                ("boot screens", (0x240000, 0x280000))]
 PART_HEADER = 32
 PART_FORMAT = 1
 

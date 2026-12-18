@@ -204,10 +204,155 @@ pub enum RadioCmd {
     /// Satellite mode: the uplink's CTCSS tone in 0.1 Hz (the arming tone while it plays, SAT-10), half duplex
     /// (the downlink muted while keyed, SAT-11), and the uplink's power for the next key-up (TX-9 levels, SAT-22).
     SatTone { tone: u16, hd: bool, power: u8 },
+    /// Satellite mode: this downlink is zero-IF (RS-44's FT4 receiver), said by the App rather than guessed from the
+    /// frequency. Kept until [`RadioCmd::SatRx`] leaves the mode; turning it off restores the stock IF/AFC of every
+    /// chip that entered zero-IF (the current downlink or one the downlink has left), before ordinary receive.
+    SatZif(bool),
+    /// RS-44's uplink FT4 frame (the satellite's FT4 path, not the shared FT8 dial's): `elapsed_ms` (`< 7500`) is how
+    /// far into the 7.5 s UTC slot this request was made; `audio_hz == 0` cancels/stops immediately. `power` is
+    /// TX-9's level (0 Low, 1 Mid, 2 High) and is ignored when cancelling. Sent after [`RadioCmd::FtxProto`],
+    /// [`RadioCmd::FtxDoppler`], [`RadioCmd::FtxTones`] and [`RadioCmd::TxPlan`]; the frame is FT4 and the key-up
+    /// full duplex (the downlink keeps receiving).
+    SatFtxTx { elapsed_ms: u16, audio_hz: u16, power: u8 },
+    /// Satellite mode: a slot-independent single-tone pulsed carrier (FTX State + RS-44's PTT2 carrier). Sent after
+    /// [`RadioCmd::FtxDoppler`] and [`RadioCmd::TxPlan`]. `on_ms == 0` (or `audio_hz == 0`) stops: unkey at once and
+    /// end the session. `power` is TX-9's level (0 Low, 1 Mid, 2 High). `tone` is the mirrored tone index (the same
+    /// space as [`RadioCmd::FtxTones`], 0..=3); the frequency is fixed for the window, no per-symbol stepping.
+    /// `on_ms` is clamped by the radio to 100..=1000; the session is bounded by [`RadioCmd::TxTimeout`], the duty
+    /// cycle and the battery cut.
+    SatCarrier { audio_hz: u16, power: u8, on_ms: u16, tone: u8 },
     /// ACARS (ACARS-11): the VHF chip receives this frequency in AM for the decoder while the ACARS screen is open,
     /// the other chip asleep; watch, scans and the other decoders paused. Again with another frequency retunes; 0
     /// leaves, and everything resumes.
     AcarsRx(Freq10),
+    /// FT8 receive. `freq` is 10 Hz units; `0` leaves. `lsb` asks the decoder to flip tones (`7 - t`) for lower
+    /// sideband.
+    FtxRx { freq: Freq10, lsb: bool },
+    /// Five packed bytes (`chunk` 0..6) of the 79 three-bit FT8 tones (`30` bytes total) for the next [`RadioCmd::FtxTx`].
+    FtxTones { chunk: u8, packed: [u8; 5] },
+    /// FT8 pure-carrier Vernier 8-FSK transmit on the current FT8 dial: `elapsed_ms` (`< 5000`) is how far into
+    /// the 15 s UTC slot this request was made; `audio_hz == 0` cancels/stops immediately. `power` is TX-9's
+    /// level (0 Low, 1 Mid, 2 High) and is ignored when cancelling. The frame's protocol is the one
+    /// [`RadioCmd::FtxProto`] last selected (FT8 unless RS44 chose FT4).
+    FtxTx { elapsed_ms: u16, audio_hz: u16, power: u8 },
+    /// The frame the next [`RadioCmd::FtxTx`] sends: 0 FT8 (79 tones, 160 ms, 6.25 Hz; the default) or 1 FT4 (105
+    /// tones, 48 ms, 20.8333 Hz) for the RS44 uplink. Sent just before the key-up; every unkey puts it back to FT8.
+    FtxProto(u8),
+    /// FT4 uplink Doppler correction per symbol: `start_chz` is the residual at the frame start (0.01 Hz; the
+    /// coarse absolute uplink Doppler is [`RadioCmd::SatUp`]'s), `rate_chz_s` and `accel_chz_s2` the uplink rate
+    /// and acceleration (0.01 Hz/s, 0.01 Hz/s²). The downlink slope is not this command's.
+    FtxDoppler { start_chz: i16, rate_chz_s: i16, accel_chz_s2: i16 },
+}
+
+/// The digital-mode frame the FT8 transmit path sends; [`RadioCmd::FtxProto`] selects it before a key-up. FT8 keeps
+/// its 15 s slot truncation, FT4 is RS44's 7.5 s uplink frame and is sent whole however late it starts.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FtxProto {
+    /// FT8: 79 three-bit tones, 160 ms symbols, 6.25 Hz spacing, nominal start `+0.500 s`, a late frame truncated so
+    /// its tail still ends at `+13.140 s`.
+    Ft8 = 0,
+    /// FT4: 105 two-bit tones, 48 ms symbols, 20.8333 Hz spacing, nominal start `+0.500 s`, the whole frame from
+    /// symbol 0 even when late (up to `+1.500 s`).
+    Ft4 = 1,
+}
+
+impl FtxProto {
+    /// The protocol byte a [`RadioCmd::FtxProto`] carries; anything but 1 selects FT8, the default, so a build that
+    /// never sends the command behaves as before.
+    pub const fn from_byte(b: u8) -> Self {
+        if b == 1 {
+            Self::Ft4
+        } else {
+            Self::Ft8
+        }
+    }
+
+    /// Symbols in one frame.
+    pub const fn tones(self) -> usize {
+        match self {
+            Self::Ft8 => crate::ftx_tx::FT8_TONES,
+            Self::Ft4 => crate::ftx_ft4::FT4_TONES,
+        }
+    }
+
+    /// One symbol period in microseconds (`160 ms` FT8, `48 ms` FT4).
+    pub const fn sym_us(self) -> u64 {
+        match self {
+            Self::Ft8 => crate::ftx_tx::FT8_SYM_US,
+            Self::Ft4 => crate::ftx_ft4::FT4_SYM_US,
+        }
+    }
+
+    /// Tone spacing in millihertz (`6.25 Hz` FT8, `20.8333 Hz` FT4).
+    pub const fn step_mhz(self) -> u64 {
+        match self {
+            Self::Ft8 => crate::ftx_tx::FT8_STEP_MHZ,
+            Self::Ft4 => crate::ftx_ft4::FT4_STEP_MHZ,
+        }
+    }
+
+    /// Nominal frame start from the slot boundary in microseconds (`+0.500 s` for both).
+    pub const fn nom_start_us(self) -> u64 {
+        match self {
+            Self::Ft8 => crate::ftx_tx::FT8_NOM_START_US,
+            Self::Ft4 => crate::ftx_ft4::FT4_NOM_START_US,
+        }
+    }
+
+    /// The first symbol and the next symbol edge from the slot boundary for a frame requested `elapsed_us` into the
+    /// slot, or `None` when this slot is too late for the protocol. FT8 skips the symbols already gone; FT4 always
+    /// starts at symbol 0.
+    pub const fn start(self, elapsed_us: u64) -> Option<(u8, u64)> {
+        match self {
+            Self::Ft8 => crate::ftx_tx::start_symbol(elapsed_us),
+            Self::Ft4 => match crate::ftx_ft4::frame_start_us(elapsed_us) {
+                Some(start) => Some((0, start + crate::ftx_ft4::FT4_SYM_US)),
+                None => None,
+            },
+        }
+    }
+
+    /// The frame's actual start from the slot boundary for a request `elapsed_us` in, or `None` when too late. FT8 is
+    /// always the nominal `+0.500 s` (a late frame skips symbols, the grid itself does not move); FT4 starts at
+    /// `elapsed_us` once past nominal and still sends every symbol.
+    pub const fn frame_start_us(self, elapsed_us: u64) -> Option<u64> {
+        match self {
+            Self::Ft8 => {
+                if elapsed_us >= crate::ftx_tx::FT8_MAX_START_US {
+                    None
+                } else {
+                    Some(crate::ftx_tx::FT8_NOM_START_US)
+                }
+            }
+            Self::Ft4 => crate::ftx_ft4::frame_start_us(elapsed_us),
+        }
+    }
+
+    /// Read symbol `sym`'s tone from the packed 30-byte buffer (3-bit FT8, 2-bit FT4).
+    pub const fn unpack_tone(self, buf: &[u8; crate::ftx_tx::FT8_PACKED_BYTES], sym: usize) -> u8 {
+        match self {
+            Self::Ft8 => crate::ftx_tx::unpack_tone(buf, sym),
+            Self::Ft4 => crate::ftx_ft4::unpack_tone(buf, sym),
+        }
+    }
+
+    /// Per-symbol uplink Doppler offset in millihertz, 0 for FT8. Symbol `sym` (absolute, from 0) sits on the frame's
+    /// nominal grid `nom_start_us + sym * sym_us`, whatever time a late key-up actually started: the App carries a
+    /// late start's own residual in `start_chz` instead.
+    pub fn offset_mhz(self, sym: usize, slot_t0_us: u64, start_chz: i16, rate_chz_s: i16, accel_chz_s2: i16) -> i32 {
+        match self {
+            Self::Ft8 => 0,
+            Self::Ft4 => crate::ftx_ft4::doppler_offset_mhz(
+                sym,
+                slot_t0_us,
+                slot_t0_us + crate::ftx_ft4::FT4_NOM_START_US,
+                start_chz,
+                rate_chz_s,
+                accel_chz_s2,
+            ),
+        }
+    }
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -294,6 +439,61 @@ pub struct SameDecoded {
     pub freq: Freq10,
 }
 
+/// Which receiver occupies the FT4/FT8 decoder slot.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FtxMode {
+    /// Full-passband streaming search.
+    Stream = 0,
+    /// NRRW: one slot, about 800 Hz around [`FtxDspCfg::center_hz`]. FT8, FT4 and RS-44.
+    Narrow = 1,
+}
+
+/// FT8 decoder configuration. `seq` changes when the operator presses `0` or changes mode or band,
+/// so the slot does a clean [`crate::decoders::DecoderPool::set_ftx`] reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FtxDspCfg {
+    /// FT8's receiver, or FT4's in the same shared slot ([`FtxProto`]).
+    pub mode: FtxMode,
+    pub band: u8,
+    /// The receiver's mixer centre.
+    pub center_hz: u16,
+    pub invert: bool,
+    pub seq: u8,
+    /// FT8 (the default) or FT4 (RS-44's downlink). Both use [`FtxMode`].
+    pub proto: FtxProto,
+    /// FT4's configured downlink frequency slope, centihertz per second (`.01 Hz/s`); `0` for FT8.
+    pub freq_slope_c_hz_s: i16,
+}
+
+impl FtxDspCfg {
+    /// Whether installing `self` after `previous` makes the DSP build or reset the esftx receiver,
+    /// starting a new capture. This mirrors `apply_ftx`'s reset condition exactly (and `set_ftx`'s
+    /// first-install/after-release reset, `previous == None`).
+    ///
+    /// Stream keeps counting across a `seq` step. A slope change retunes that continuous search.
+    /// NRRW is one slot: a new `seq` starts the capture (and takes the slope with it). A slope-only
+    /// change does not restart a narrow capture that is already running. Switching STRM and NRRW
+    /// always resets, because they are different receivers in the same slot.
+    #[must_use]
+    pub fn resets_receiver(self, previous: Option<Self>) -> bool {
+        let Some(prev) = previous else { return true };
+        if prev.proto != self.proto
+            || prev.band != self.band
+            || prev.center_hz != self.center_hz
+            || prev.invert != self.invert
+            || prev.mode != self.mode
+        {
+            return true;
+        }
+        if self.mode == FtxMode::Narrow {
+            prev.seq != self.seq
+        } else {
+            prev.freq_slope_c_hz_s != self.freq_slope_c_hz_s
+        }
+    }
+}
+
 /// To the DSP task: which decoder runs in the shared slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DspCmd {
@@ -317,6 +517,9 @@ pub enum DspCmd {
     /// ACARS-11: the ACARS screen is open and the Radio task tuned for it: the decoder slot is the ACARS
     /// receiver's, the capture runs (the other decoders wait).
     Acars(bool),
+    /// FT8 in the shared slot. `None` leaves it. A new `seq` forces [`crate::decoders::DecoderPool::set_ftx`]
+    /// to reset the receiver in place.
+    Ftx(Option<FtxDspCfg>),
 }
 
 /// PWR-26.9: how long the AFSK capture runs on after the APRS slot's squelch closes (the frame's last flags).
@@ -868,11 +1071,33 @@ pub enum ModeLive {
     Hf { freq: Freq10, rssi: i16, snr: u8, si4732: bool, loading: u8 },
     /// Crossband repeater.
     Xb(XbLive),
-    /// Satellite mode: the downlink's level (dBm) and squelch.
-    Sat { rssi: i16, open: bool },
+    /// Satellite mode: the downlink's level (dBm), squelch, and wrapping count of RS-44 FT4 frames finished on air
+    /// (the App advances its QSO from `tx_done`, never from a local timer that a refused key-up would fool); also
+    /// wrapping count of frames that did not go out (P1-9) and the last reason ([`SatTxMiss`]).
+    Sat { rssi: i16, open: bool, tx_done: u8, miss: u8, miss_why: SatTxMiss },
     /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
     /// and squelch.
     Acars { freq: Freq10, rssi: i16, open: bool },
+    /// FT8: tuned frequency, level (dBm), whether the SI4732 is the receiver, patch progress (`255` idle),
+    /// whether an FT8 frame is armed or transmitting now, and wrapping count of 79-symbol frames finished on air.
+    Ftx { freq: Freq10, rssi: i16, si4732: bool, loading: u8, tx: bool, tx_done: u8 },
+}
+
+/// Why a satellite-mode FT4 frame did not go out (P1-9, F17): [`ModeLive::Sat`]'s `miss_why`. Kept apart from
+/// [`crate::txplan::Refusal`] so the transmit screen's refusal texts are untouched; only the refusals carry one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SatTxMiss {
+    /// No miss yet.
+    #[default]
+    None,
+    /// The frame's start had already passed (a late App command).
+    Late,
+    /// A frame was already armed or on air.
+    Busy,
+    /// The frame never reached the transmit path (no satellite mode or plan, or a silent return).
+    NotSent,
+    /// The Radio task's own checks refused it.
+    Refused(crate::txplan::Refusal),
 }
 
 /// The SI4732's receive settings from the UI (BCR-32, HF-35; decision 292), packed to keep [`RadioCmd`] small.
@@ -1252,6 +1477,95 @@ mod tests {
         // Each reader of the GPS watch keeps a copy of the fix; the sky list only the UI.
         assert!(core::mem::size_of::<GpsFix>() <= 32);
         assert!(core::mem::size_of::<GpsSky>() <= 81);
+    }
+
+    /// FT8's frame shape is the one the transmit path already used: 79 tones, 160 ms, 6.25 Hz, nominal `+0.500 s`,
+    /// and a late frame still ends at `+13.140 s`. With no Doppler the per-symbol offset is 0, so the carrier is
+    /// unchanged.
+    #[test]
+    fn ftx_proto_unchanged() {
+        let p = FtxProto::from_byte(0);
+        assert_eq!(p, FtxProto::Ft8);
+        assert_eq!((p.tones(), p.sym_us(), p.step_mhz(), p.nom_start_us()), (79, 160_000, 6_250, 500_000));
+        assert_eq!(p.start(0), Some((0, 660_000)));
+        assert_eq!(p.start(659_999), Some((0, 660_000)));
+        assert_eq!(p.start(660_000), Some((1, 820_000)));
+        assert_eq!(p.start(4_999_000).map(|(k, _)| k), Some(28));
+        assert_eq!(p.start(5_000_000), None, "past 5 s is refused");
+        assert_eq!(p.frame_start_us(1_500_000), Some(500_000), "the grid stays nominal");
+        assert_eq!(p.frame_start_us(5_000_000), None);
+        for sym in 0..p.tones() {
+            assert_eq!(p.offset_mhz(sym, 0, 0, 0, 0), 0);
+            // Even a non-zero request cannot move an FT8 carrier.
+            assert_eq!(p.offset_mhz(sym, 0, 120, 50, 10), 0);
+        }
+    }
+
+    /// FT4 is the RS44 uplink: 105 tones, 48 ms, 20.8333 Hz, nominal `+0.500 s`, the whole frame from symbol 0 even
+    /// when late (up to `+1.500 s`).
+    #[test]
+    fn ft4_proto_frame_shape_and_late_start() {
+        let p = FtxProto::from_byte(1);
+        assert_eq!(p, FtxProto::Ft4);
+        assert_eq!((p.tones(), p.sym_us(), p.step_mhz(), p.nom_start_us()), (105, 48_000, 20_833, 500_000));
+        // Early: waits for the nominal start; at and after it the frame starts where requested, symbol 0 every time.
+        assert_eq!(p.start(0), Some((0, 548_000)));
+        assert_eq!(p.start(500_000), Some((0, 548_000)));
+        assert_eq!(p.start(1_000_000), Some((0, 1_048_000)));
+        assert_eq!(p.start(1_500_000), Some((0, 1_548_000)), "+1.5 s is still this slot");
+        assert_eq!(p.start(1_500_001), None, "past +1.5 s refused");
+        assert_eq!(p.frame_start_us(1_000_000), Some(1_000_000));
+        assert_eq!(p.frame_start_us(1_500_001), None);
+        // The whole frame from 0: 105 symbols, no truncation.
+        let (k0, _) = p.start(1_500_000).unwrap();
+        assert_eq!((k0, p.tones()), (0, 105));
+    }
+
+    /// The per-symbol Doppler is evaluated on the nominal grid, so a late key-up does not move it: rate and
+    /// acceleration grow from the frame's nominal start, not from when it actually keyed.
+    #[test]
+    fn ft4_doppler_nominal_grid_with_accel() {
+        let p = FtxProto::Ft4;
+        let slot = 1_234 * 7_500_000;
+        // 1 Hz/s over the nominal grid: symbol 12 is 12 * 48 ms = 0.576 s in, so 576 mHz.
+        assert_eq!(p.offset_mhz(12, slot, 0, 100, 0), 576);
+        // 1 Hz/s^2 term at symbol 104's start (4.992 s): 0.5 * 1 * 4.992^2 = 12.460032 Hz -> 12_460 mHz.
+        assert_eq!(p.offset_mhz(104, slot, 0, 0, 100), 12_460);
+        // A residual at the frame start is the symbol-0 offset.
+        assert_eq!(p.offset_mhz(0, slot, 37, 100, 100), 370);
+        // The same symbol reads the same on the nominal grid whichever late start the frame took (that residual
+        // belongs in start_chz).
+        let a = p.offset_mhz(20, slot, 10, 100, 0);
+        let b = crate::ftx_ft4::doppler_offset_mhz(20, slot, slot + crate::ftx_ft4::FT4_NOM_START_US, 10, 100, 0);
+        assert_eq!(a, b);
+    }
+
+    /// The same 30-byte tone buffer is read 3-bit for FT8 and 2-bit for FT4.
+    #[test]
+    fn proto_unpack_bits() {
+        let mut buf = [0u8; crate::ftx_tx::FT8_PACKED_BYTES];
+        let mut t4 = [0u8; crate::ftx_ft4::FT4_TONES];
+        for (i, x) in t4.iter_mut().enumerate() {
+            *x = ((i * 3 + 1) & 3) as u8;
+        }
+        let chunks4 = crate::ftx_ft4::pack_tones(&t4);
+        for (i, c) in chunks4.iter().enumerate() {
+            crate::ftx_ft4::set_chunk(&mut buf, i as u8, c);
+        }
+        for (i, &want) in t4.iter().enumerate() {
+            assert_eq!(FtxProto::Ft4.unpack_tone(&buf, i), want, "ft4 sym {i}");
+        }
+        let mut t8 = [0u8; crate::ftx_tx::FT8_TONES];
+        for (i, x) in t8.iter_mut().enumerate() {
+            *x = ((i * 5 + 3) % 8) as u8;
+        }
+        let chunks8 = crate::ftx_tx::pack_tones(&t8);
+        for (i, c) in chunks8.iter().enumerate() {
+            crate::ftx_tx::set_chunk(&mut buf, i as u8, c);
+        }
+        for (i, &want) in t8.iter().enumerate() {
+            assert_eq!(FtxProto::Ft8.unpack_tone(&buf, i), want, "ft8 sym {i}");
+        }
     }
 
     /// BCR-32, HF-35: the fixed AGC scale maps 1 to index 0 (the most gain) and 10 to the chip's top; 0 is

@@ -340,6 +340,15 @@ impl View for Msgs {
                 return notice_page(app, lcd, cx.dev.clock_min, &n);
             }
             if k.and_then(|k| data.message(k)).is_none() {
+                // The row under the cursor is a page (DEC-22), not a message: clear what the last message's or
+                // notice's page drew before saying so, and let its regions draw again for the next one. Without
+                // this, LEFT/▲▼ on C6's first message to a page left its header, age, state and text behind
+                // (DISP-31: a fresh repaint has nothing above the note).
+                if app.dirty(R_TOP, 0) {
+                    lcd.fill(0, w::SBAR_H, 240, w::HINT_Y - w::SBAR_H, BG);
+                    app.forget(R_ROW, 2);
+                    app.forget(R_NOTE, 1);
+                }
                 app.empty(lcd, b"No such message", b"");
             }
             if let Some(m) = k.and_then(|k| data.message(k)) {

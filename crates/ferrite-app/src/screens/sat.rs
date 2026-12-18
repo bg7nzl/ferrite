@@ -143,7 +143,7 @@ fn khz(d: i32, b: &mut Buf<12>) {
 /// The downlink's S-meter (0-9, 6 dB a unit from -127 dBm) and whether its squelch is open, from the snapshot.
 fn s_level(live: &LiveAll) -> (i16, bool) {
     let (rssi, open) = match live.mode {
-        ModeLive::Sat { rssi, open } => (rssi, open),
+        ModeLive::Sat { rssi, open, .. } => (rssi, open),
         _ => (-127, false),
     };
     (((rssi + 127) / 6).clamp(0, 9), open)
@@ -661,7 +661,7 @@ fn list(app: &mut App, lcd: &mut impl Panel, s: SatScr) {
         w::field(lcd, 8, 224 - rw - 6, 22, 40, 34, l.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
     }
     let msg: Option<(&[u8], &[u8])> = match state {
-        State::NoSats => Some((b"No satellites", b"Load them from Ferrite Console")),
+        State::NoSats => Some((b"No satellites", b"Load them from Cementite Console")),
         State::NoClock => Some((b"No clock yet", b"GPS time, or set it at 0 6 6")),
         State::NoPosition => Some((b"No position", b"A GPS fix, or the fixed one (0 6 9)")),
         _ if n == 0 && state == State::Busy => Some((b"Predicting\x2e\x2e\x2e", b"")),

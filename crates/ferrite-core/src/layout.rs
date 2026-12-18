@@ -33,8 +33,10 @@ pub const SSB_PATCH: Range<u32> = 0x00_8000..0x00_C000;
 /// The pager names (DEC-24, decision 514): 16 records of 32 B (ferrite-store `records`), from what was free
 /// (erased on every radio seen: stock left it blank).
 pub const PAGER_NAMES: Range<u32> = 0x00_C000..0x00_D000;
-/// Free: room for the settings and records above to grow.
+/// Free: room for the settings and records above to grow. The first 16 bytes hold the name-pool maintenance mark.
 pub const CONFIG_FREE: Range<u32> = 0x00_D000..0x00_E000;
+/// The name-pool maintenance mark (CHANUTF): `FNM1`, state, generation, CRC-16; inside [`CONFIG_FREE`].
+pub const NAME_MARK: Range<u32> = 0x00_D000..0x00_D010;
 /// The migration mark (decision 339, LINK-62): while Console moves the chip's data raw, a mark here says the move
 /// isn't finished, so a restart at any point waits for Console (UPD-16) and never formats; the stamp clears it.
 /// Records of 16 bytes (ferrite-store `store`), a new one in the next erased place each move.
@@ -66,8 +68,10 @@ pub const DICTIONARY: Range<u32> = 0x0B_0000..0x0C_0000;
 /// The airline table (ACARS-6, decision 495): IATA code to ICAO code and name ([`crate::airlines`]), an SPI part in
 /// every update file (`airlines.bin`), refreshed by Console from data.ferritefw.dev. The first 32 KB of what was free.
 pub const AIRLINES: Range<u32> = 0x0C_0000..0x0C_8000;
-/// Free (what goes here is for a later decision).
-pub const FREE: Range<u32> = 0x0C_8000..0x0E_0000;
+/// FT8 QSO log: 4 sectors of 63 records × 64 B (252 records); each sector's last 64 bytes stay free for scratch.
+pub const FTX_QSO: Range<u32> = 0x0C_8000..0x0C_C000;
+/// The channel-name pool (CHANUTF): UTF-8 names and their shaped glyphs. The whole of what was free.
+pub const NAME_POOL: Range<u32> = 0x0C_C000..0x0E_0000;
 /// The stock bootloader's fonts (decision 404): its update screen draws "UPDATE" and its messages with the GB2312
 /// glyphs from 0x0E0000 (75 bytes each, to 0x15BED0) and the ASCII ones at 0x15C000 (39 bytes each), read from here
 /// at every update (rt950pro_bootloader.bin 0x08002212, 0x08002232). Never written: not in [`WRITABLE`]. SSTV's
@@ -79,7 +83,7 @@ pub const SSTV: Range<u32> = 0x15_D000..0x21_0000;
 pub const LANGUAGES: Range<u32> = 0x21_0000..0x24_0000;
 /// The boot animation and custom screens (planned).
 pub const SCREENS: Range<u32> = 0x24_0000..0x28_0000;
-/// Fonts at the bigger sizes (planned).
+/// The user glyph pack (CHANUTF): channel-name bitmaps at 26/22/12 px and their directory.
 pub const FONTS: Range<u32> = 0x28_0000..0x2C_0000;
 /// The event log (INBOX-6): a ring of 992 records of 128 B, 31 a sector.
 pub const EVENT_LOG: Range<u32> = 0x2C_0000..0x2E_0000;
@@ -110,7 +114,7 @@ pub static WRITABLE: [Range<u32>; 3] =
 pub const DATA: Range<u32> = 0..UPDATE_AREA.start;
 
 /// Every region in address order, with its name as the developer page and the build report show it.
-pub const REGIONS: [(&str, Range<u32>); 31] = [
+pub const REGIONS: [(&str, Range<u32>); 32] = [
     ("Layout header", LAYOUT_HEADER),
     ("Settings and slots", SETTINGS),
     ("User trims", TRIMS),
@@ -133,7 +137,8 @@ pub const REGIONS: [(&str, Range<u32>); 31] = [
     ("Packet mailbox (held)", MAILBOX),
     ("Dictionary", DICTIONARY),
     ("Airline table (ACARS)", AIRLINES),
-    ("Free", FREE),
+    ("FTX QSO log", FTX_QSO),
+    ("Name pool", NAME_POOL),
     ("Stock bootloader's fonts (kept)", BOOT_FONTS),
     ("SSTV pictures", SSTV),
     ("Language packs", LANGUAGES),
@@ -204,7 +209,8 @@ mod tests {
         assert_eq!((sectors(&CONTACTS) * 127, sectors(&WAYPOINTS) * 127), (1016, 2032));
         assert_eq!((sectors(&HEARD) * 31, sectors(&MESSAGES) * 31, sectors(&EVENT_LOG) * 31), (496, 496, 992));
         assert_eq!(sectors(&SCRATCH_RING), 32);
-        assert_eq!((SSB_PATCH.len(), LANGUAGES.len(), FREE.len()), (16 << 10, 192 << 10, 96 << 10));
+        assert_eq!((SSB_PATCH.len(), LANGUAGES.len(), FTX_QSO.len(), NAME_POOL.len()), (16 << 10, 192 << 10, 16 << 10, 80 << 10));
+        assert!(NAME_MARK.start >= CONFIG_FREE.start && NAME_MARK.end <= CONFIG_FREE.end, "the name mark sits in config free");
         assert_eq!((AIRLINES.start, AIRLINES.len()), (0x0C_0000, 32 << 10), "ACARS-6: 32 KB at the start of what was free");
         assert!(sectors(&SSTV) >= 4 * 41, "SSTV-4: four pictures of 41 sectors");
         assert!(!overlaps(&V2_HEADER, &LAYOUT_HEADER) && CHANNELS.contains(&V2_HEADER.start), "layout 2's header sits where channels go now");

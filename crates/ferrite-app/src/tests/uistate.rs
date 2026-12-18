@@ -225,7 +225,7 @@ fn setup_pages_read_back() {
         heads.push(find(&v, "setup page=").to_owned());
         t.tap(Key::Menu);
     }
-    assert_eq!(heads[0], r#"setup page=1 of=8 head="Welcome to Ferrite""#);
+    assert_eq!(heads[0], r#"setup page=1 of=8 head="Welcome to Cementite""#);
     assert_eq!(heads[1], r#"setup page=2 of=8 head="Your callsign""#);
     assert_eq!(heads[7], r#"setup page=8 of=8 head="All set""#);
     assert_eq!(id(t.app.screen()), "Home", "OK on the last page starts the radio");

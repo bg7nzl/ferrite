@@ -387,9 +387,55 @@ pub struct Settings {
     /// older record reads 0, Terminal.
     pub theme_color: u8,
     /// 0 7 3 4 (VFO-18.3): on the airband with the 8.33 kHz step, show and type the frequency itself (118.008 33)
-    /// instead of the ICAO channel name (118.010, VFO-18.2). Stored at the record's end: an older record reads
-    /// false, the names.
+    /// instead of the ICAO channel name (118.010, VFO-18.2). Stored after the colour: an older record reads
+    /// false, the names. The FT8 tail follows it.
     pub air_freq: bool,
+    /// FT8 manual grid override (4 or 6 chars; empty falls back to GPS/fixed or gridless).
+    pub ftx_grid: Text<6>,
+    /// FT8 TX base audio offset (Hz, 100..=2600, default 1500).
+    pub ftx_tx_hz: u16,
+    /// FT8 Hold TX offset: `false` (default, matching `ft8d`) follows reply audio Hz; `true` keeps `ftx_tx_hz`.
+    pub ftx_hold_tx: bool,
+    /// FT8 TX power (TX-9): 0 Low, 1 Mid, 2 High. Default Low, the level FT8 keyed at before this choice.
+    /// Stored at the record's end: an older record reads 0.
+    pub ftx_power: u8,
+    /// The FTX protocol the screen opens on: 0 FT8 (the default), 1 FT4. Stored after [`Self::ftx_power`]: an
+    /// older record reads 0, FT8, the protocol the screen opened on before this choice.
+    pub ftx_proto: u8,
+    /// T3-01: the FTX QSO mode ([`QsoMode`]): 0 Stateless, 1 State (the default). Stored after [`Self::ftx_proto`].
+    pub ftx_qso_mode: u8,
+    /// RS-44 uplink incremental tuning, in steps of 0.1 kHz (`-100..=100`, −10.0..=+10.0 kHz). Positive raises
+    /// the uplink carrier; the downlink dial is unchanged. Default 0. Stored after [`Self::ftx_qso_mode`]: an
+    /// older record reads 0.
+    pub ftx_rs44_xit: i16,
+}
+
+/// T3-01: how the FTX screen answers a QSO, stored as [`Settings::ftx_qso_mode`]. Stateless builds each reply
+/// from the just-heard line alone ([`ferrite_core::ftx_qso::StatelessEngine`]); State keeps the QSO in an engine
+/// (T3-02). State is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsoMode {
+    Stateless = 0,
+    State = 1,
+}
+
+impl QsoMode {
+    /// The stored byte as a mode; anything but 0 is State, the default, so a damaged value cannot change it.
+    pub const fn from_byte(b: u8) -> Self {
+        if b == 0 {
+            Self::Stateless
+        } else {
+            Self::State
+        }
+    }
+
+    /// The settings row's value. The FTX settings list appends ` (Exp)` for Stateless; this name does not.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stateless => "Stateless",
+            Self::State => "State",
+        }
+    }
 }
 
 /// 0 7 9's choices, seconds (0 never; MENU-28) and names. 30 s by default.
@@ -645,6 +691,13 @@ impl Settings {
         resume_tool: 0,
         theme_color: 0,
         air_freq: false,
+        ftx_grid: Text::EMPTY,
+        ftx_tx_hz: 1500,
+        ftx_hold_tx: false,
+        ftx_power: 0,
+        ftx_proto: 0,
+        ftx_qso_mode: QsoMode::State as u8, // T3-01: State is the default (the user's choice)
+        ftx_rs44_xit: 0,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
@@ -700,6 +753,15 @@ impl Settings {
         if self.local as usize >= crate::local::RANGES.len() {
             self.local = Self::DEFAULT.local; // CHAN-34
         }
+        if !self.ftx_grid.is_empty() && ferrite_core::ftx_qso::parse_grid4(self.ftx_grid.as_bytes()).is_none() {
+            self.ftx_grid = Text::EMPTY;
+        }
+        if self.ftx_tx_hz < ferrite_core::ftx_qso::TX_DELTA_MIN_HZ || self.ftx_tx_hz > ferrite_core::ftx_qso::TX_DELTA_MAX_HZ {
+            self.ftx_tx_hz = Self::DEFAULT.ftx_tx_hz;
+        }
+        if self.ftx_power > 2 {
+            self.ftx_power = Self::DEFAULT.ftx_power;
+        }
         if self.sat_min_el as usize >= SAT_MIN_EL.len() {
             self.sat_min_el = SAT_MIN_EL_START; // SAT-22
         }
@@ -708,6 +770,15 @@ impl Settings {
         }
         if self.theme_color as usize >= COLORS.len() {
             self.theme_color = Self::DEFAULT.theme_color; // DISP-18.2
+        }
+        if self.ftx_proto > 1 {
+            self.ftx_proto = Self::DEFAULT.ftx_proto; // 0 FT8 or 1 FT4; a damaged record opens on FT8
+        }
+        if self.ftx_qso_mode > 1 {
+            self.ftx_qso_mode = Self::DEFAULT.ftx_qso_mode; // T3-01: 0 Stateless or 1 State; a damaged record is State
+        }
+        if !(-100..=100).contains(&self.ftx_rs44_xit) {
+            self.ftx_rs44_xit = Self::DEFAULT.ftx_rs44_xit; // RS44 XIT: ±10.0 kHz; a damaged record is 0
         }
     }
 

@@ -214,7 +214,7 @@ fn hit_chan_name(app: &App, slot: u8, f: u32, store: &impl ChannelStore) -> Buf<
     let mut b = Buf::new();
     if app.slot(slot).on_channel() {
         if let Some(c) = app.scan_chan(slot, f, store).and_then(|(z, p)| app.zat(store, z, p)) {
-            b.set(c.name());
+            b.set(if c.name_is_ref() { &b"?"[..] } else { c.name() });
         }
     }
     b
@@ -245,7 +245,7 @@ fn list_key(s: Scan, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
             if tune_hit(app, s, store) {
                 if chan {
                     let sl = *app.slot(s.slot);
-                    let name = sl.ch.map_or(Buf::<16>::new(), |c| Buf::from(c.name()));
+                    let name = sl.ch.map_or(Buf::<16>::new(), |c| Buf::from(if c.name_is_ref() { &b"?"[..] } else { c.name() }));
                     app.show_toast(b"Channel", name.as_bytes(), false);
                 } else {
                     let fq = w::freq3(app.slot(s.slot).freq());
@@ -377,7 +377,7 @@ impl View for Scan {
             if let Some(c) = channel_on(app, cx.store, sl.zone, lv.freq) {
                 chan_label(c.num, &mut name);
                 name.push(" \u{b7} ".as_bytes());
-                name.push(c.name());
+                name.push(if c.name_is_ref() { &b"?"[..] } else { c.name() });
             }
         }
         let st = if lv.squelch_open { w::s_text(lv.rssi) } else { Buf::new() };

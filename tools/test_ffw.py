@@ -123,7 +123,8 @@ class Check(unittest.TestCase):
         for addr, most, what in [(0x00F000, 0x1000, "calibration"), (0x00E000, 0x1000, "migration mark"),
                                  (0x00E000, 0x2000, "calibration"), (0x000000, 0x1000, "layout header"),
                                  (0x300000, 0x1000, "update area"), (0x2FF000, 0x2000, "update area"),
-                                 (0x010000, 0x1000, "outside"), (0x2C0000, 0x1000, "outside"),
+                                 (0x010000, 0x1000, "outside"), (0x280000, 0x1000, "outside"),
+                                 (0x2C0000, 0x1000, "outside"),
                                  (0x091800, 0x1000, "sector")]:
             def edit(m, addr=addr, most=most):
                 m["files"][1]["addr"] = addr
@@ -184,7 +185,7 @@ class FakeRadio:
             return ffw.BUSY, b""
         if ty == ffw.DATA_WRITE and p[0] == 0:
             a = struct.unpack("<I", p[1:5])[0]
-            assert not ffw.spi_target_problem("x", a, 4096, 4096) or 0x090000 <= a < 0x2C0000
+            assert not ffw.spi_target_problem("x", a, 4096, 4096) or 0x090000 <= a < 0x280000
             self.chip[a:a + 4096] = b"\xff" * 4096
             self.ops.append(("erase", a))
         elif ty == ffw.DATA_WRITE and p[0] == 1:

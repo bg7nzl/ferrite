@@ -29,7 +29,7 @@ TEXT = ASCII + "\u00b7\u00b0\u00b1"  # the middle dot separates values ("VFO · 
 NAME = "".join(sorted(set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -./_#+&()'!")))
 NAME_GPS = NAME + '"\u00b0'
 DIG = " -.0123456789"  # frequencies
-WORDMARK = " EFIRT"
+WORDMARK = " CEFIMNRT"
 
 # Characters the font files lack, drawn from tools/art.py at the font's cap height, centred in its advance; only
 # in the fonts named (they cost flash in every font they are in). ★ marks a zone's priority channel (decision 157).
@@ -60,7 +60,7 @@ FONT_LIST = [  # name, file, px, chars, tabular, use
     ("dig_28", NUM, 28, DIG, True, "active slot last digits"),
     ("dig_26", NUM, 26, DIG, True, "watched slot frequency"),
     ("dig_17", NUM, 17, DIG, True, "watched slot last digits"),
-    ("word_40", WORD, 40, WORDMARK, False, "FERRITE wordmark, boot screen"),
+    ("word_40", WORD, 40, WORDMARK, False, "CEMENTITE wordmark, boot screen"),
 ]
 # The big fonts, run-length encoded (as the logo; font4.rs decodes a glyph's rows in turn): 6.2 KB smaller. The 12
 # and 15 px fonts stay plain: their glyphs are mostly literal pixels and would grow (size review, Oct 20, 2026).

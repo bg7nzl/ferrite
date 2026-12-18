@@ -7,6 +7,7 @@
 //! store as rows are drawn, and the whole page is skipped while nothing it shows changed ([`App::gate`]).
 
 use super::shared::*;
+use crate::chan::{Channel, ChannelStore};
 use crate::data::Pos;
 use crate::App;
 use core::hash::Hash;
@@ -250,6 +251,8 @@ pub struct Row2<'a> {
     pub selected: bool,
     /// [`ROW2C_H`] tall, the title in the 12 px bold font (`big` is ignored): Traffic's ten to a page.
     pub compact: bool,
+    /// CHANUTF: the channel whose name the title draws (glyph path for v3 names).
+    pub channel: Option<Channel>,
 }
 
 /// Where a two-line row's parts go, from its top: the tag's box (top, height) and the label's baseline and painted
@@ -279,15 +282,48 @@ impl Row2<'_> {
 /// The tag column: wide enough for "iGate", "Pager" and "Selcall".
 pub(crate) const TAG_W: i32 = 46;
 
+/// CHANUTF: how a channel row's title is drawn from the glyph path.
+pub(crate) struct RowNameCtx<'a> {
+    pub ch: &'a Channel,
+    pub store: &'a dyn ChannelStore,
+    pub shift: i32,
+}
+
+/// The width the title column of a row has (before the right-hand value and arrow).
+pub(crate) fn row2_title_view(r: &Row2) -> i32 {
+    let mut x = 8;
+    if !r.tag.is_empty() {
+        let tw = text4_width(r.tag, &UI_12) + 8;
+        x += if r.tag_w > 0 { r.tag_w as i32 } else { TAG_W }.max(tw + 4);
+    }
+    let mut xr = 232;
+    if r.arrow.is_some() {
+        xr = 214;
+    }
+    if !r.right.is_empty() {
+        let rw = text4_width(r.right, &UI_12B);
+        xr -= rw + 6;
+    }
+    if r.dot {
+        x += 10;
+    }
+    (xr - x).max(0)
+}
+
 /// A two-line row at y, off-screen in bands with its part of the scroll cue (DISP-25).
 pub(crate) fn row2(lcd: &mut impl Panel, y: i32, r: &Row2, cue: w::Cue) {
+    row2_named(lcd, y, r, cue, None);
+}
+
+/// `row2`, drawing the title from the name glyphs when `name` is given.
+pub(crate) fn row2_named(lcd: &mut impl Panel, y: i32, r: &Row2, cue: w::Cue, name: Option<&RowNameCtx>) {
     ferrite_ui::canvas::banded(lcd, 0, y, 240, r.h(), BG, |b| {
-        row2_now(b, y, r);
+        row2_now(b, y, r, name);
         cue.draw(b);
     });
 }
 
-fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2) {
+fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2, name: Option<&RowNameCtx>) {
     let g = &GEO[r.compact as usize];
     let h = g.h;
     let bg = if r.selected { BLUE } else { BG };
@@ -330,7 +366,29 @@ fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2) {
         lcd.fill_r(x, y + g.arrow - 4, 6, 6, 3, if r.selected { BLUE_FG } else { BLUE });
         tx += 10;
     }
-    lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + g.rows.0.max(1), y + g.rows.1);
+    if let Some(n) = name {
+        let (view, y0, y1) = ((xr - tx).max(0), y + g.rows.0.max(1), y + g.rows.1);
+        if view > 0 {
+            ferrite_ui::canvas::banded(lcd, tx, y0, view, (y1 - y0).max(1), bg, |b| {
+                crate::name_draw::draw(
+                    b,
+                    tx,
+                    y0,
+                    y1,
+                    base,
+                    view,
+                    n.shift,
+                    n.ch,
+                    n.store,
+                    ferrite_core::name::SIZE_12,
+                    fg,
+                    bg,
+                );
+            });
+        }
+    } else {
+        lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + g.rows.0.max(1), y + g.rows.1);
+    }
     // line 2
     let srw = text4_width(r.sub_right, &UI_12);
     if srw > 0 {
@@ -346,6 +404,24 @@ impl App {
         if self.dirty(R_ROW + i, hash(r)) {
             row2(lcd, LIST_Y + i as i32 * r.h(), r, self.cue());
         }
+    }
+
+    /// A channel row (`r.channel` set): its title draws through the glyph path, scrolling when selected and too
+    /// wide for the title column (CHANUTF).
+    pub(crate) fn row2_name(&mut self, lcd: &mut impl Panel, i: usize, r: &Row2, store: &impl ChannelStore) {
+        let Some(ch) = r.channel.as_ref() else {
+            return self.row2(lcd, i, r);
+        };
+        let view = row2_title_view(r);
+        let total = crate::name_draw::width(ch, store, ferrite_core::name::SIZE_12);
+        let key = hash(r);
+        let shift = if r.selected { self.name_scroll.offset(key, total, view, self.now) } else { 0 };
+        if !self.dirty(R_ROW + i, Mix::new().n(hash(r)).n(shift as u32).get()) {
+            return;
+        }
+        let cue = self.cue();
+        let ctx = RowNameCtx { ch, store: store as &dyn ChannelStore, shift };
+        row2_named(lcd, LIST_Y + i as i32 * r.h(), r, cue, Some(&ctx));
     }
 
     /// One-line row `i` (name, value, dot) of a list page.

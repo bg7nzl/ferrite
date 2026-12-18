@@ -196,7 +196,7 @@ fn hello_and_info_give_the_build() {
         let v = 4 + a[3] as usize;
         let cmds = if cfg!(feature = "line-cmds") { ferrite_core::link::caps::LINE_CMDS } else { 0 };
         let g = super::lists_gen(&pc.st).to_le_bytes();
-        assert_eq!(a[v..], [b, ferrite_core::link::caps::AUDIO | cmds, 3, 3, g[0], g[1], g[2], g[3]], "HELLO, tx {tx} on {on} bench {bench}; LINK-35.2's caps (decision 385: no LZ, not asked; AUDIO, the cable; the line commands by build), then the layouts (LINK-62) and the lists hash (LINK-71)");
+        assert_eq!(a[v..], [b, ferrite_core::link::caps::AUDIO | cmds | ferrite_core::link::caps::CHAN_UTF8, 3, 3, g[0], g[1], g[2], g[3]], "HELLO, tx {tx} on {on} bench {bench}; LINK-35.2's caps (decision 385: no LZ, not asked; AUDIO, the cable; the line commands by build; CHAN_UTF8), then the layouts (LINK-62) and the lists hash (LINK-71)");
         let (_, a) = pc.ask(msg::INFO, &[]);
         let v = 1 + a[0] as usize + 8;
         let c = v + 1 + a[v] as usize;
@@ -1858,6 +1858,42 @@ fn write_many_channels() {
     assert_eq!(pc.ask(msg::WRITE_MANY, &[what::CHANNEL]).0, Status::BadArg as u8);
 }
 
+/// CHANUTF: a v3 name pointer is only accepted in a write session that is writing the name mark / pool / pack;
+/// another writer's pointer is refused `invalid` and changes nothing.
+#[test]
+fn v3_name_pointer_needs_a_name_session() {
+    let mut pc = Pc::new(true);
+    let num = pc.st.free_num(700).unwrap();
+    let r = ferrite_core::name::NameRef { off: 32, raw_len: 6, glyphs: 2, flags: 0, crc: 0x1234 };
+    let rec = |n: u16| {
+        let c = Channel { num: n, zone: NO_ZONE, rx: 14_652_000, name: r.to_bytes(), cfg: SlotCfg::default(), flags: 0, tones: 0 };
+        let mut out = std::vec![0u8; 64];
+        let mut w = Window { b: &mut out, from: 0, n: 0 };
+        channel_save(&c, &mut w);
+        let k = w.n;
+        out.truncate(k);
+        out
+    };
+    let (s, a) = pc.write_many(what::CHANNEL, &[(num, rec(num))]);
+    assert_eq!(s, Status::Invalid as u8);
+    assert_eq!(std::str::from_utf8(&a[1..]).unwrap(), "name: v3 pointer outside a name session");
+    assert!(pc.st.get(num).is_none(), "nothing written");
+
+    let mut mark = [0u8; 16];
+    mark[0..4].copy_from_slice(b"FNM1");
+    mark[4] = 1;
+    let mc = ferrite_core::link::crc16(&mark[..14]);
+    mark[14..16].copy_from_slice(&mc.to_le_bytes());
+    assert_eq!(pc.write(what::NAME_MARK, 0, &mark, 200).0, 0);
+    let (s, a) = pc.write_many(what::CHANNEL, &[(num, rec(num))]);
+    assert_eq!((s, a.as_slice()), (0, &[1u8][..]), "accepted in the name session");
+    assert!(pc.st.get(num).is_some_and(|c| c.name == r.to_bytes()));
+    // Clearing the mark ends the name session; a pointer after it is refused again.
+    assert_eq!(pc.write(what::NAME_MARK, 0, &[0u8; 16], 200).0, 0);
+    let (s, _) = pc.write_many(what::CHANNEL, &[(num + 1, rec(num + 1))]);
+    assert_eq!(s, Status::Invalid as u8);
+}
+
 /// LINK-41, CHAN-26 (Console#50): a channel written over the link takes what the radio's editor takes: an HF channel
 /// in USB, LSB or CW (8.176 MHz USB, as a CHIRP CSV or Console's own export has it), but not USB on 2 m, nor past
 /// 30 MHz where HF mode offers no SSB.
@@ -2065,7 +2101,7 @@ fn ssb_write_shapes() {
     let mut pc = Pc::new(true);
     assert_eq!(pc.ask(msg::SSB_WRITE, &[CHECK]), (Status::Ok as u8, std::vec![0]), "none held");
     let (st, why) = pc.ask(msg::SSB_WRITE, &begin(15_832, &[0x5A; 32]));
-    assert_eq!((st, &why[..]), (Status::Invalid as u8, &b"ssb: not the stock patch Ferrite knows"[..]));
+    assert_eq!((st, &why[..]), (Status::Invalid as u8, &b"ssb: not the stock patch Cementite knows"[..]));
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_830, &KNOWN_SHA256)).0, Status::BadArg as u8, "not whole records");
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(16_384, &KNOWN_SHA256)).0, Status::BadArg as u8, "past the region");
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_832, &KNOWN_SHA256)[..36]).0, Status::BadArg as u8);
@@ -2358,4 +2394,86 @@ fn dec_4_5_long_page_flags_on_the_link() {
         assert!(super::log_record(&mut o, 7, &Event { part, unread, ..base }));
         assert_eq!(p[10], want, "part {part}");
     }
+}
+
+#[test]
+fn ftx_cfg_and_qso_read_and_write_over_link() {
+    use ferrite_core::ftx_qso::{decode_cfg_link, decode_link, encode_cfg_link, encode_link, FtxCfg, FtxQso, StrBuf, NO_RST};
+    use ferrite_core::link::{ADD, FT8_CFG_LEN, FTX_QSO_LEN};
+
+    let mut pc = Pc::new(true);
+    let read_cfg = |pc: &mut Pc| {
+        let (s, a) = pc.ask(msg::READ, &[what::FT8_CFG, 0, 0, 0, 0, 200]);
+        assert_eq!(s, 0);
+        assert_eq!(u16::from_le_bytes([a[0], a[1]]) as usize, FT8_CFG_LEN);
+        decode_cfg_link(&a[2..]).unwrap()
+    };
+    let write_cfg = |pc: &mut Pc, rec: &[u8]| {
+        let mut p = std::vec![what::FT8_CFG, 0, 0, 0, 0];
+        p.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+        p.extend_from_slice(rec);
+        pc.ask(msg::WRITE, &p).0
+    };
+
+    // Default FT8 settings read cleanly.
+    assert_eq!(read_cfg(&mut pc), FtxCfg::DEFAULT);
+
+    // Valid write updates all 4 fields and uppercases lowercase grid.
+    let mut raw = encode_cfg_link(&FtxCfg { grid: StrBuf::from_bytes(b"ol63ab"), tx_hz: 1850, hold_tx: true, power: 2 });
+    assert_eq!(write_cfg(&mut pc, &raw), 0);
+    assert_eq!(read_cfg(&mut pc), FtxCfg { grid: StrBuf::from_bytes(b"OL63AB"), tx_hz: 1850, hold_tx: true, power: 2 });
+
+    // Invalid grid / tx_hz / power refused without mutating state.
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::from_bytes(b"RR73"), tx_hz: 1500, hold_tx: false, power: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 50, hold_tx: false, power: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 1500, hold_tx: false, power: 3 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    assert_eq!(write_cfg(&mut pc, &[0; 5]), Status::BadArg as u8);
+    assert_eq!(read_cfg(&mut pc).tx_hz, 1850, "unchanged by refusals");
+
+    // FT8 QSO log: empty read, then wipe + append via WRITE_MANY, then READ_MANY returns newest first.
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FTX_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(a, [0, 0]);
+
+    let older = FtxQso {
+        start_time: 1_700_000_100,
+        end_time: 1_700_000_160,
+        my_call: StrBuf::from_bytes(b"BG7NZL"),
+        peer_call: StrBuf::from_bytes(b"W1AW"),
+        stage: 5,
+        doubtful: false,
+        rst_sent: -8,
+        rst_rcvd: -12,
+        my_grid: *b"OL63",
+        peer_grid: *b"FN31",
+        freq: 1_407_400,
+        tx_hz: 1500,
+        rx_hz: 1200,
+        mode: ferrite_core::ftx_qso::LogMode::FT8,
+    };
+    let newer = FtxQso { start_time: 1_700_000_200, end_time: 1_700_000_260, peer_call: StrBuf::from_bytes(b"K1ABC"), rst_sent: NO_RST, ..older };
+    let mut wm = std::vec![what::FTX_QSO];
+    // Clear
+    wm.extend_from_slice(&ADD.to_le_bytes());
+    wm.push(0);
+    // Append older then newer
+    for q in [&older, &newer] {
+        wm.extend_from_slice(&ADD.to_le_bytes());
+        wm.push(FTX_QSO_LEN as u8);
+        wm.extend_from_slice(&encode_link(q));
+    }
+    let (s, _) = pc.ask(msg::WRITE_MANY, &wm);
+    assert_eq!(s, 0);
+
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FTX_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(u16::from_le_bytes([a[0], a[1]]), 2);
+    // Entry 0 is newest (`newer`), entry 1 is `older`.
+    let r0 = decode_link(&a[5..5 + FTX_QSO_LEN]).unwrap();
+    let r1 = decode_link(&a[5 + FTX_QSO_LEN + 3..5 + 2 * FTX_QSO_LEN + 3]).unwrap();
+    assert_eq!(r0, newer);
+    assert_eq!(r1, older);
 }

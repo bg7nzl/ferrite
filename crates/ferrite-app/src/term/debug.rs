@@ -718,7 +718,7 @@ impl Job {
                     } else if id == CAS_NMEA && arg == 0 {
                         out.push(b"  NMEA off if the cable log's 5 s counts drop to 0 sentences (gps nmea on undoes)");
                     } else if id == CAS_NMEA {
-                        out.push(b"  NMEA back if the cable log's 5 s counts climb again (Ferrite's set, GPS-34)");
+                        out.push(b"  NMEA back if the cable log's 5 s counts climb again (Cementite's set, GPS-34)");
                     } else if id == CAS_STANDBY {
                         out.push(b"  asleep if the cable log's 5 s counts drop to 0 sentences");
                     } else {

@@ -41,7 +41,7 @@ enum Ask {
 /// The eight pages: heading, text, what they ask (SETUP-2).
 const PAGES: [(&str, crate::text::Txt, Ask); 8] = [
     (
-        "Welcome to Ferrite",
+        "Welcome to Cementite",
         txt!("A few questions, one per page. Each has a default, so OK on every page gives a working radio. OK goes on, BACK goes back, # skips the rest (where you type, # changes the letters)."),
         Ask::Nothing,
     ),
@@ -53,7 +53,7 @@ const PAGES: [(&str, crate::text::Txt, Ask); 8] = [
     ("Region", txt!("Where you may transmit, and defaults like weather alerts."), Ask::Region),
     (
         "Owner card",
-        txt!("Optional. Boot screen (MENU 0 7 3 3) can show it; later, edit it in Ferrite Console."),
+        txt!("Optional. Boot screen (MENU 0 7 3 3) can show it; later, edit it in Cementite Console."),
         Ask::Owner,
     ),
     ("Time", txt!("Time zone, clock and units. The GPS sets the time once it has a fix."), Ask::Time),
@@ -517,7 +517,7 @@ fn summary_note(app: &App) -> Buf<160> {
     if app.set.callsign.is_empty() {
         note.push(crate::text::load(txt!("No callsign: automatic transmissions stay off. ")).as_bytes());
     }
-    note.push(crate::text::load(txt!("Add channels with hold 9 on a VFO, or load them with Ferrite Console. Run setup again: MENU 0 9 7 1.")).as_bytes());
+    note.push(crate::text::load(txt!("Add channels with hold 9 on a VFO, or load them with Cementite Console. Run setup again: MENU 0 9 7 1.")).as_bytes());
     note
 }
 

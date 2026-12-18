@@ -37,7 +37,7 @@ fn escape_sequences() {
     assert_eq!(r.term.page(), Page::Main);
     // Ctrl-L redraws everything
     r.send(b"\x0c");
-    assert!(r.vt.has("Ferrite terminal"));
+    assert!(r.vt.has("Cementite terminal"));
     // bytes that are no key are ignored
     r.send(&[0x01, 0x80]);
     assert_eq!(r.term.page(), Page::Main);

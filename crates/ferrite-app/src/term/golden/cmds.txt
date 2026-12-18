@@ -642,7 +642,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.10
+  | # Cementite dump v1, firmware 0.9.10
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu
@@ -803,7 +803,7 @@
 > sat
   writes false
   list Sats
-  | No satellites. Load them from Ferrite Console, or sat add to paste a TLE.
+  | No satellites. Load them from Cementite Console, or sat add to paste a TLE.
 > sat add
   writes true
   sat paste
@@ -907,7 +907,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.10
+  | # Cementite dump v1, firmware 0.9.10
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu

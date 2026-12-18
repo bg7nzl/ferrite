@@ -14,12 +14,14 @@ use crate::tasks::{check, CHECK_CAL, CHECK_FLASH, CHECK_MCU, CHECK_STATE, FAILED
 use core::sync::atomic::Ordering::Relaxed;
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_time::{Duration, Instant, Timer};
+use ferrite_app::chan::ChannelStore;
 use ferrite_app::ports::{Port, Ports};
 use ferrite_app::term::Sink;
 use ferrite_app::App;
 use ferrite_core::chipid;
 use ferrite_core::keys;
-use ferrite_core::msg::{Device, LiveAll, RadioCmd};
+use ferrite_core::msg::{Device, FtxMode, LiveAll, RadioCmd};
+use ferrite_core::wfdisp::WF_ROWS;
 use ferrite_core::VERSION;
 use ferrite_ui::boot::{self, BootInfo, Check, State};
 use ferrite_ui::gfx::BG;
@@ -127,6 +129,69 @@ async fn send_shutdown(app: &mut App, held: &mut Option<RadioCmd>) {
         }
         Timer::after_millis(5).await;
     }
+}
+
+/// SBAR-23: the UI task's poll frame is sized by its largest temporary, and an async task keeps that frame for
+/// every poll of its whole life. `Ports` (two link sessions, Live View's track, the zip block) and the `App` are
+/// built once, at start-up, so they are built here on frames of their own and written into the task's state:
+/// the main loop's frame then holds neither (ferrite#73; the same trick as `OwnFrame` for the start-up steps).
+#[inline(never)]
+fn init_ports(slot: &mut core::mem::MaybeUninit<Ports>) {
+    // SAFETY: `slot` is uninitialised and written exactly once; `Ports` has no drop glue and lives as long as
+    // the task, which never drops its state.
+    unsafe { slot.as_mut_ptr().write(Ports::new()) };
+}
+
+/// [`init_ports`] for the `App` (about 2.4 KB): its `Settings` and `AlertInfo` are borrowed for its lifetime.
+#[inline(never)]
+fn init_app(
+    slot: &mut core::mem::MaybeUninit<App>,
+    set: &'static mut ferrite_app::settings::Settings,
+    alert: &'static mut ferrite_app::screens::alert::AlertInfo,
+) {
+    // SAFETY: as `init_ports`.
+    unsafe { slot.as_mut_ptr().write(App::new(set, alert)) };
+}
+
+/// SBAR-23: the App's start-up (the satellites, the saved slots, the first-boot / reset / PIN decisions) on a
+/// frame of its own: `store.restore` and the boot decisions build temporaries of a kilobyte or more, and an
+/// async task's poll frame keeps room for them for the whole run.
+#[inline(never)]
+fn start_app(app: &mut App, store: &'static crate::store::Store, menu_held: bool, key_seen: bool, checks: &[Check]) {
+    app.sat_attach(crate::sat::data(store)); // chapter 28a: the satellites (the store's, SAT-2) and their passes
+    // The slots as they were saved (frequencies, VFO settings, the channel each is on, watch, Battery Save).
+    store.restore(app);
+    // After the self-test: setup on first boot (BOOT-12); MENU held: the settings reset (PIN-6, BOOT-14), which
+    // asks before the PIN; else the PIN if one is set (BOOT-13), then the tool open at power off, unless a check
+    // failed or this start follows a fault or a hang (BOOT-19: a tool that faults doesn't reopen in a loop).
+    if cfg!(feature = "bringup") {
+        // No setup, reset or PIN: nothing is stored. A key at boot: straight to the key test (hold BACK leaves).
+        if key_seen {
+            app.open(ferrite_app::screens::nav::Dest::KeyTest);
+        }
+        app.notice(b"Bring-up build", b"nothing is saved");
+    } else if store.first_boot() {
+        app.first_boot();
+    } else if menu_held {
+        app.power_on_reset();
+    } else {
+        let failed = checks.iter().any(|c| c.state == State::Fail);
+        app.power_on(!failed && crate::restart::RESTARTED.load(Relaxed) == 0);
+    }
+    app.redraw_all();
+    if cfg!(all(feature = "tx", feature = "bench")) {
+        app.dry_at_boot(); // TX-48.1: the bench build starts every power-on with Dry TX on
+    }
+}
+
+/// SBAR-23: a start-up value built on a frame of its own and written into the task's state, so the poll frame
+/// doesn't keep room for the temporary for the whole run (ferrite#73). `T` has no drop glue and lives as long as
+/// the task.
+#[inline(never)]
+fn init_in_place<T>(slot: &mut core::mem::MaybeUninit<T>, make: impl FnOnce() -> T) {
+    // SAFETY: `slot` is uninitialised and written exactly once; the caller keeps it in its own state and never
+    // drops it.
+    unsafe { slot.as_mut_ptr().write(make()) };
 }
 
 /// The calibration sector's tables for the Radio task and the battery gauge, from one read (read only, chapter
@@ -536,7 +601,7 @@ pub async fn task() {
         (false, ferrite_store::store::Mounted::FirstBoot) => b"store: first boot (Ferrite's areas formatted)",
         (false, ferrite_store::store::Mounted::Failed) => b"store: FAILED (nothing is saved this power-on)",
         // UPD-16: another layout's data, left alone for Console (the App shows D25 from its first tick)
-        (false, ferrite_store::store::Mounted::Update(_)) => b"store: another layout's data: finish the update in Ferrite Console",
+        (false, ferrite_store::store::Mounted::Update(_)) => b"store: another layout's data: finish the update in Cementite Console",
     });
     // TERM-28: after the boot report the normal build logs only with Cable log on (0 9 9 5); the bring-up build
     // always. Either way the first byte from the PC ends it.
@@ -547,31 +612,10 @@ pub async fn task() {
 
     // Hand-off: the whole screen cleared, then the app draws everything once (HOME-2).
     lcd.0.fill(0, 0, 240, 320, BG);
-    let mut app = App::new(set, store::last_alert());
-    app.sat_attach(crate::sat::data(store)); // chapter 28a: the satellites (the store's, SAT-2) and their passes
-    // The slots as they were saved (frequencies, VFO settings, the channel each is on, watch, Battery Save).
-    store.restore(&mut app);
-    // After the self-test: setup on first boot (BOOT-12); MENU held: the settings reset (PIN-6, BOOT-14), which
-    // asks before the PIN; else the PIN if one is set (BOOT-13), then the tool open at power off, unless a check
-    // failed or this start follows a fault or a hang (BOOT-19: a tool that faults doesn't reopen in a loop).
-    if cfg!(feature = "bringup") {
-        // No setup, reset or PIN: nothing is stored. A key at boot: straight to the key test (hold BACK leaves).
-        if key_seen {
-            app.open(ferrite_app::screens::nav::Dest::KeyTest);
-        }
-        app.notice(b"Bring-up build", b"nothing is saved");
-    } else if store.first_boot() {
-        app.first_boot();
-    } else if menu_held {
-        app.power_on_reset();
-    } else {
-        let failed = checks.iter().any(|c| c.state == State::Fail);
-        app.power_on(!failed && crate::restart::RESTARTED.load(Relaxed) == 0);
-    }
-    app.redraw_all();
-    if cfg!(all(feature = "tx", feature = "bench")) {
-        app.dry_at_boot(); // TX-48.1: the bench build starts every power-on with Dry TX on
-    }
+    let mut app_slot = core::mem::MaybeUninit::<App>::uninit();
+    init_app(&mut app_slot, set, store::last_alert());
+    let app = unsafe { app_slot.assume_init_mut() };
+    start_app(app, store, menu_held, key_seen, &checks);
     // SAFE-8.2 (decision 364): a start after a fault or a hang says so, on the screen and the cable log.
     match crate::restart::RESTARTED.load(Relaxed) {
         0 => {}
@@ -588,7 +632,9 @@ pub async fn task() {
         }
     }
     // Radio-wide state for the status bar and Status page; GPS, battery and the link fill it in later.
-    let mut dev = Device { tx_built: cfg!(feature = "tx"), bench: cfg!(feature = "bench"), battery_pct: 100, ..Default::default() };
+    let mut dev_slot = core::mem::MaybeUninit::<Device>::uninit();
+    init_in_place(&mut dev_slot, || Device { tx_built: cfg!(feature = "tx"), bench: cfg!(feature = "bench"), battery_pct: 100, ..Default::default() });
+    let dev = unsafe { dev_slot.assume_init_mut() };
     dev.ram_statics = crate::hal::sys::statics(); // SELF-9.2
     // SELF-9.1: the idle time counted by the thread executor's sleep, and when it was last read.
     let mut idle_mark = (crate::IDLE_US.load(Relaxed), Instant::now());
@@ -623,12 +669,16 @@ pub async fn task() {
         (t.cal_fault, t.cal_at) = cal_fault(); // CAL-20.4
     }
     let mut live_rx = LIVE.receiver().unwrap();
-    let mut live = LiveAll::default();
+    let mut live_slot = core::mem::MaybeUninit::<LiveAll>::uninit();
+    init_in_place(&mut live_slot, LiveAll::default);
+    let live = unsafe { live_slot.assume_init_mut() };
     if let Some(l) = live_rx.try_get() {
-        live = l;
+        *live = l;
     }
     // GPS (roadmap 5a): the fix into the store's GPS data, the status bar's GPS and clock, the arrival alarm.
-    let mut gps = crate::tasks::gps::GpsUi::new();
+    let mut gps_slot = core::mem::MaybeUninit::<crate::tasks::gps::GpsUi>::uninit();
+    init_in_place(&mut gps_slot, crate::tasks::gps::GpsUi::new);
+    let gps = unsafe { gps_slot.assume_init_mut() };
     // Key codes down (mapped ones only): the app is ticked often while any is held.
     let mut down = 0u32;
     #[cfg(feature = "bench")]
@@ -644,17 +694,38 @@ pub async fn task() {
     // ... and over Bluetooth (roadmap 3d): one terminal, held by one port at a time, and a link session on each
     // port (LINK-28). The link protocol on the cable (chapter 29) is trusted as the cable is (LINK-7); TERM-2
     // routes the bytes.
-    let mut ports = Ports::new();
+    let mut ports_slot = core::mem::MaybeUninit::<Ports>::uninit();
+    init_ports(&mut ports_slot);
+    let ports = unsafe { ports_slot.assume_init_mut() };
     let fastest = ferrite_core::link::RATES.iter().copied().filter(|&r| crate::hal::uart::rate_ok(crate::report::UART_CPS, r)).max();
     ports.set_cable_max_baud(fastest.unwrap_or(115_200));
     // Bring-up: the receiver on the cable log once a second while it changes.
-    let mut logged = (LiveAll::default(), Instant::now());
+    let mut logged_slot = core::mem::MaybeUninit::<(LiveAll, Instant)>::uninit();
+    init_in_place(&mut logged_slot, || (LiveAll::default(), Instant::now()));
+    let logged = unsafe { logged_slot.assume_init_mut() };
     // The APRS task (chapter 25): it feeds the App and the store, so it runs here.
-    let mut aprs = super::aprs::Aprs::new();
+    let mut aprs_slot = core::mem::MaybeUninit::<super::aprs::Aprs>::uninit();
+    init_in_place(&mut aprs_slot, super::aprs::Aprs::new);
+    let aprs = unsafe { aprs_slot.assume_init_mut() };
     // SAME and the pager decoder (roadmap 6b).
-    let mut decode = super::decode::Decode::new();
-    let mut sstv = super::sstv::Sstv::new();
-    let mut acars = super::acars::Acars::new();
+    let mut decode_slot = core::mem::MaybeUninit::<super::decode::Decode>::uninit();
+    init_in_place(&mut decode_slot, super::decode::Decode::new);
+    let decode = unsafe { decode_slot.assume_init_mut() };
+    let mut sstv_slot = core::mem::MaybeUninit::<super::sstv::Sstv>::uninit();
+    init_in_place(&mut sstv_slot, super::sstv::Sstv::new);
+    let sstv = unsafe { sstv_slot.assume_init_mut() };
+    #[cfg(feature = "acars")]
+    let mut acars_slot = core::mem::MaybeUninit::<super::acars::Acars>::uninit();
+    #[cfg(feature = "acars")]
+    init_in_place(&mut acars_slot, super::acars::Acars::new);
+    #[cfg(feature = "acars")]
+    let acars = unsafe { acars_slot.assume_init_mut() };
+    let mut ftx_slot = core::mem::MaybeUninit::<super::ftx::Ftx>::uninit();
+    init_in_place(&mut ftx_slot, super::ftx::Ftx::new);
+    let ftx = unsafe { ftx_slot.assume_init_mut() };
+    let mut ftx_wf_slot = core::mem::MaybeUninit::<super::ftxwf::UiState>::uninit();
+    init_in_place(&mut ftx_wf_slot, super::ftxwf::UiState::new);
+    let ftx_wf = unsafe { ftx_wf_slot.assume_init_mut() };
     // MODE-6: the command taken from the App that the Radio task's channel had no room for; it goes first.
     let mut held: Option<RadioCmd> = None;
     // LINK-38: when the screen was last drawn, and whether input since wants it drawn now.
@@ -729,9 +800,9 @@ pub async fn task() {
             while !held && ports.ready_for(port) {
                 let Some(b) = ring.get() else { break };
                 fed = true;
-                match ports.route(&app, port, b, now_ms()) {
+                match ports.route(app, port, b, now_ms()) {
                     ferrite_app::ports::To::Kiss => aprs.kiss_in(b), // KISS has this port (chapter 26)
-                    to => ports.feed(&mut app, store, &dev, &live, to, b, now_ms()),
+                    to => ports.feed(app, store, dev, live, to, b, now_ms()),
                 }
                 while let Some(w) = app.pop_write() {
                     store.apply(w);
@@ -842,8 +913,8 @@ pub async fn task() {
             // Decisions 290, 331: the DSP task, which preempts this one, puts its audio frames into TERM_OUT only while
             // no frame of the session's is half written: `Out` holds the flag for each frame's copy, not the poll.
             // PWR-26.15: an idle link (no bytes, no session, nothing waiting) once a second
-            if fed || house || ports.busy() || ports.live(&app, now_ms()) {
-                ports.poll(&mut app, store, &dev, &live, now_ms(), &mut Out(&TERM_OUT, cable_free), &mut Out(&BT_OUT, true));
+            if fed || house || ports.busy() || ports.live(app, now_ms()) {
+                ports.poll(app, store, dev, live, now_ms(), &mut Out(&TERM_OUT, cable_free), &mut Out(&BT_OUT, true));
             }
             if cable_free {
                 crate::hal::uart::tx_ring(crate::report::UART_CPS, &TERM_OUT); // decision 290: the interrupt sends it
@@ -879,21 +950,24 @@ pub async fn task() {
             }
             // BACKUP-7 (decision 261): the way back to stock has the cable from here until it resets.
             if let Some(seq) = ports.take_restore() {
-                send_shutdown(&mut app, &mut held).await;
+                if ftx_wf.is_active() {
+                    ftx_wf_off(&mut lcd, ftx_wf);
+                }
+                send_shutdown(app, &mut held).await;
                 super::restore::run(store, &mut lcd, seq, app.settings().leds != 0).await; // DISP-30: LEDs per 0 7 6
             }
             if ports.take_reboot() {
                 // LINK-24: the radio quiet, everything written (at most 3 s; 15 s after raw writes, whose queue
                 // can hold 8 erases and the stamp: LINK-62, decision 339), the answer out, then a system reset: the
                 // stock bootloader listens for the updater first, as after hwtest's `reboot`.
-                send_shutdown(&mut app, &mut held).await;
-                store.flush(&app);
+                send_shutdown(app, &mut held).await;
+                store.flush(app);
                 store::wake(store);
                 let t = Instant::now();
                 let most = Duration::from_secs(if store.raw() { 15 } else { 3 });
                 // PWR-17.1: a save already under way made the flush wait: flushed again once it is done
-                while (!store.idle() || store.unsaved(&app)) && t.elapsed() < most {
-                    if store.unsaved(&app) && store.flush(&app) {
+                while (!store.idle() || store.unsaved(app)) && t.elapsed() < most {
+                    if store.unsaved(app) && store.flush(app) {
                         store::wake(store);
                     }
                     Timer::after_millis(10).await;
@@ -904,9 +978,9 @@ pub async fn task() {
             LINK_HELLOS.store(ports.hellos(), Relaxed);
             crate::chan::BT_HELLOS.store(ports.bt_hellos(), Relaxed);
             // KISS-6.2: no XON/XOFF into a link's frames or KISS
-            LINK_ON.store(ports.binary(&app, Port::Cable, now_ms()), Relaxed);
-            BT_LINK_ON.store(ports.binary(&app, Port::Bt, now_ms()), Relaxed);
-            dev.bt = ports.bt_connected(&app, now_ms());
+            LINK_ON.store(ports.binary(app, Port::Cable, now_ms()), Relaxed);
+            BT_LINK_ON.store(ports.binary(app, Port::Bt, now_ms()), Relaxed);
+            dev.bt = ports.bt_connected(app, now_ms());
             dev.link = ferrite_core::msg::LinkLive {
                 cable: ports.link_on(Port::Cable, now_ms()),
                 baud_100: (CABLE_BAUD.load(Relaxed) / 100) as u16,
@@ -1016,22 +1090,35 @@ pub async fn task() {
             }
         }
         sec!(1); // link poll
+        // F-01/PM-2: the GPS step and the FT8 poll below read the App's clock before `tick` re-stamps it; give them
+        // the current time base so an anchor built here is not behind (or, through `wrapping_sub`, ahead of) it.
+        app.set_now(now_ms());
+        // GPS before APRS on the housekeeping turn so `GpsAuto` (`app.gps_cfg`) and the latest fix are ready first.
+        if house {
+            gps.step(app, store, dev); // PWR-26.15: fixes come once a second
+        }
+        sec!(4); // gps
         // TERM-28.1: only the bring-up build (no store) holds them; the normal build's cable log never does.
         if !(cfg!(feature = "bringup") && bringup::ON.load(Relaxed)) {
             // PWR-26.15: once a second, or at once when a frame or a page waits
             if house || aprs.due() {
-                aprs.poll(&mut app, store, &live, &dev, now_ms());
+                aprs.poll(app, store, live, dev, now_ms());
             }
             if house || !super::dsp::PAGES.is_empty() {
-                decode.poll(&mut app, store, &live);
+                decode.poll(app, store, live);
             }
             // SSTV (chapter 27a): every turn while its screen is open or a picture goes out
-            if house || sstv.due(&app) {
-                sstv.poll(&mut app, store, &live, now_ms());
+            if house || sstv.due(app) {
+                sstv.poll(app, store, live, now_ms());
             }
             // ACARS-11: every turn while it decodes, or a frame waits
-            if house || acars.due(&app, &live) {
-                acars.poll(&app, store, &live);
+            #[cfg(feature = "acars")]
+            if house || acars.due(app, live) {
+                acars.poll(app, store, live);
+            }
+            // FT8: every turn while its screen is open, a candidate waits, or a waterfall is ready
+            if house || ftx.due(app, store, live) {
+                urgent |= ftx.poll(app, store, live);
             }
         }
         sec!(2); // aprs, decode
@@ -1049,14 +1136,14 @@ pub async fn task() {
         }
         // MODE-6: never waiting on the Radio task: what its channel has no room for waits in the App's queue (and
         // `held`), in order, and goes on the next turn (every 10 ms meanwhile).
-        to_radio(&mut app, &mut held);
+        to_radio(app, &mut held);
         // Channel writes (save as channel, the channel editor, the browser) and the settings and slots (2 s after
         // their last change) queue for the Storage task.
         while let Some(w) = app.pop_write() {
             store.apply(w);
         }
         if house {
-            store.autosave(now_ms(), &app); // PWR-26.15: its 2 s delay doesn't need more
+            store.autosave(now_ms(), app); // PWR-26.15: its 2 s delay doesn't need more
         }
         store::wake(store);
         // PWR-17: the power switch off (PE0 high, twice 50 ms apart): "Saving...", the radio off, the pending
@@ -1071,9 +1158,12 @@ pub async fn task() {
                 // TX-33, PWR-17: each step in the cable log with the time (ms since boot; the Radio task's
                 // "shutdown" lines carry the same clock), so the order and the 3 s can be judged off the radio.
                 power_log(if auto_off { "auto off" } else { "switch off" });
+                if ftx_wf.is_active() {
+                    ftx_wf_off(&mut lcd, ftx_wf);
+                }
                 app.power_off();
-                app.render(&mut lcd, &live, &dev, store);
-                send_shutdown(&mut app, &mut held).await;
+                app.render(&mut lcd, live, dev, store);
+                send_shutdown(app, &mut held).await;
                 power_log("radio told");
                 // TX-33: power is released only after the safe state; the Radio task clears its keyed flag when
                 // its unkey is done (at most 1 s: the unkey wait is far shorter).
@@ -1085,19 +1175,19 @@ pub async fn task() {
                     power_log("radio unkeyed");
                 }
                 // Everything queued, then the settings, written before the power goes (at most 3 s).
-                store.flush(&app);
+                store.flush(app);
                 store::wake(store);
                 power_log("saving");
                 let t = Instant::now();
                 // PWR-17.1: a save already under way refused the flush (the settings changed since, in the last
                 // seconds before the switch went off): flushed again once it is done, within the same 3 s
-                while (!store.idle() || store.unsaved(&app)) && t.elapsed() < Duration::from_secs(3) {
-                    if store.unsaved(&app) && store.flush(&app) {
+                while (!store.idle() || store.unsaved(app)) && t.elapsed() < Duration::from_secs(3) {
+                    if store.unsaved(app) && store.flush(app) {
                         store::wake(store);
                     }
                     Timer::after_millis(10).await;
                 }
-                power_log(if store.idle() && !store.unsaved(&app) { "saved" } else { "save cut at 3 s" });
+                power_log(if store.idle() && !store.unsaved(app) { "saved" } else { "save cut at 3 s" });
                 power_log("off");
                 if bringup::ON.load(Relaxed) {
                     Timer::after_millis(20).await; // the last lines out on the cable before the power goes
@@ -1117,10 +1207,6 @@ pub async fn task() {
             }
         }
         sec!(3); // radio cmds, store
-        if house {
-            gps.step(&mut app, store, &mut dev); // PWR-26.15: fixes come once a second
-        }
-        sec!(4); // gps
         // LINK-38: a redraw for live changes alone at most every FRAME_MIN_MS. During a scan the Radio task reports
         // every step and each scan page redraw is ~14 KB (12-17 ms): back to back they left the Link task (same
         // executor) a turn only between draws, too little to answer the link or carry the cable log. Keys and the
@@ -1139,6 +1225,9 @@ pub async fn task() {
                 Timer::after_millis((PANEL_SLEEP_MS - gap) as u64).await;
             }
             if want_sleep {
+                if ftx_wf.is_active() {
+                    ftx_wf_off(&mut lcd, ftx_wf);
+                }
                 lcd.0.on(false);
                 lcd.0.sleep(true);
             } else {
@@ -1161,6 +1250,10 @@ pub async fn task() {
             lcd.0.sleep(false);
             Timer::after_millis(PANEL_SLPOUT_MS).await;
             lcd.0.modes();
+            if ftx_wf.is_active() {
+                lcd.0.scroll_area(ferrite_core::wfdisp::VSCR_TFA, ferrite_core::wfdisp::VSCR_BFA);
+                lcd.0.scroll_to(ftx_wf.vsp());
+            }
             lcd.0.on(true);
             modes_at = now_ms();
             panel_at = modes_at; // a sleep in waits 120 ms after a sleep out, as after a wake
@@ -1177,8 +1270,8 @@ pub async fn task() {
         let lpm_wait = lpm_since.map(|t| ferrite_core::clocktree::lpm_low_in(now.wrapping_sub(t), since_input, panel_asleep, LPM_CLOCK_MS, LPM_BOOST_MS));
         let fixed = app.settings().mcu_fixed;
         let audio = crate::hal::audio::busy();
-        let mut why = app.clock_reasons(&live, now);
-        if ports.live(&app, now) {
+        let mut why = app.clock_reasons(live, now);
+        if ports.live(app, now) {
             why |= ferrite_core::clocktree::why::LINK;
         }
         if audio || crate::hal::clock::AUDIO_WAITING.load(Relaxed) != 0 {
@@ -1241,17 +1334,32 @@ pub async fn task() {
         // Nov 4, 2026); keys and the knob raise the clock and draw at once
         let frame_min = if crate::hal::clock::is_low() { frame_min.max(IDLE_FRAME_MS) } else { frame_min };
         let asleep = panel_asleep;
+        let on_ftx_mon = !asleep && is_ftx_monitor(app);
+        if !on_ftx_mon && ftx_wf.is_active() {
+            ftx_wf_off(&mut lcd, ftx_wf);
+        }
         let draw = !asleep && (urgent && !keys_wait || since >= frame_min);
         let (c0, b0, i0) = (crate::hal::time::cycles(), crate::bus::LCD_BYTES.load(Relaxed), crate::IRQ_CYCLES.load(Relaxed));
         ferrite_ui::prof::take(); // bench builds: this draw's profile alone
         if draw {
-            app.render(&mut lcd, &live, &dev, store);
+            app.render(&mut lcd, live, dev, store);
             (last_draw, urgent) = (now_ms(), false);
             #[cfg(feature = "bench")]
             if let Some(at) = sq_at.take() {
                 bringup::linef(|b| {
                     let _ = ufmt::uwrite!(b, "squelch to screen {} ms, at {} MHz", now_ms().wrapping_sub(at), crate::hal::clock::mhz());
                 });
+            }
+        }
+        if on_ftx_mon {
+            let (sec, ms) = ferrite_app::ftx::utc_clock(app, store.data());
+            if !ftx_wf.is_active() {
+                ftx_wf_on(&mut lcd, ftx_wf, sec, ms);
+            }
+            let (red, blue) = ftx_edges(app);
+            ftx_sync_blue(&mut lcd, ftx_wf, red, blue);
+            if let Some((write_y, vsp)) = ftx_wf.poll_row(sec, ms) {
+                ftx_wf_push(&mut lcd, ftx_wf, write_y, vsp, red, blue);
             }
         }
         sec!(5); // clock, draw
@@ -1307,7 +1415,7 @@ pub async fn task() {
         );
         backlight::set(bl); // DISP-16, DISP-23: 0 while dark
         backlight::keypad(keys); // DISP-22: the same level, 0 while off
-        let leds = app.leds(&live, &dev);
+        let leds = app.leds(live, dev);
         LED_RED.write(leds.red == LED_ACTIVE_HIGH);
         LED_GREEN.write(leds.green == LED_ACTIVE_HIGH);
         let mut period = if down != 0 || ports.busy() { TICK_HELD_MS } else if asleep { TICK_DARK_MS } else { TICK_IDLE_MS };
@@ -1328,6 +1436,9 @@ pub async fn task() {
         }
         if app.sat_busy() {
             period = period.min(1); // SAT-6: the next slice of the prediction at once
+        }
+        if ftx.busy() {
+            period = period.min(1); // FT8: next waterfall decode slice or queued candidate at once
         }
         #[cfg(feature = "bench")]
         if bt_q.is_some() {
@@ -1355,18 +1466,18 @@ pub async fn task() {
         let woke = loop {
             let wait = select(Timer::at(deadline), TERM_WAKE.wait());
             match select4(INPUT.receive(), live_rx.changed(), wait, ALERTS.ready_to_receive()).await {
-                Either4::Second(l) if l.levels_only(&live) => live = l,
+                Either4::Second(l) if l.levels_only(live) => *live = l,
                 w => break w,
             }
         };
         #[cfg(feature = "bench")]
         WAKES[match woke { Either4::First(_) => 0, Either4::Second(_) => 1, Either4::Third(_) => 2, Either4::Fourth(_) => 3 }].fetch_add(1, Relaxed);
         match woke {
-            Either4::Second(l) => live = l,
+            Either4::Second(l) => *live = l,
             // WX-4: a decoded SAME header opens the alert over any screen.
             Either4::Fourth(()) => {
                 urgent = true;
-                super::decode::Decode::take_alert(&mut app, store)
+                super::decode::Decode::take_alert(app, store)
             }
             Either4::First(Input::Key(keypad::Event::Press(code))) => {
                 urgent = true;
@@ -1405,7 +1516,7 @@ pub async fn task() {
         }
         #[cfg(feature = "bench")]
         let tc = crate::hal::time::cycles();
-        app.tick(now_ms(), &live, store);
+        app.tick(now_ms(), live, store);
         #[cfg(feature = "bench")]
         PASS[7].fetch_add(crate::hal::time::cycles().wrapping_sub(tc), Relaxed);
         // SAT-6: satellite passes predicted in time slices of SAT_SLICE_US between keys and redraws (CPU-bound, not
@@ -1416,14 +1527,14 @@ pub async fn task() {
             let busy = app.sat_work(&mut || crate::hal::time::cycles().wrapping_sub(c0) < SAT_SLICE_US * mhz);
             at.1 += (crate::hal::time::cycles().wrapping_sub(c0) / mhz) as u64;
             if !busy {
-                sat_log(&app, now_ms().wrapping_sub(at.0), at.1);
+                sat_log(app, now_ms().wrapping_sub(at.0), at.1);
                 predict_at = None;
                 // The finished list drawn now: a last slice within FRAME_MIN_MS of a draw had no draw of its own, and
                 // with nothing else to wake it the screen kept the half-filled list until a key (black, Nov 3, 2026).
                 urgent = true;
             }
         } else if let Some(at) = predict_at.take() {
-            sat_log(&app, now_ms().wrapping_sub(at.0), at.1);
+            sat_log(app, now_ms().wrapping_sub(at.0), at.1);
         }
         if let Some(e) = app.take_xb_log() {
             // XB-20.6: every crossband start and stop, with who and why, in the cable log
@@ -1507,9 +1618,9 @@ fn front_key(i: &Input) -> bool {
 fn boot_report(flash: Option<(u32, u32)>, checks: &[Check], key_seen: bool) {
     bringup::linef(|b| {
         if cfg!(feature = "bringup") {
-            let _ = ufmt::uwrite!(b, "Ferrite {} bring-up build: nothing is written to the SPI flash", VERSION);
+            let _ = ufmt::uwrite!(b, "Cementite {} bring-up build: nothing is written to the SPI flash", VERSION);
         } else {
-            let _ = ufmt::uwrite!(b, "Ferrite {} {}", VERSION, ferrite_core::build());
+            let _ = ufmt::uwrite!(b, "Cementite {} {}", VERSION, ferrite_core::build());
             if !ferrite_core::OFFICIAL {
                 b.push(b" (unofficial build)"); // SELF-5.1
             }
@@ -1605,4 +1716,152 @@ fn linkz_bench() -> [u32; 11] {
         (v[5], v[6], v[7]) = (v[5] + n as u32, v[6] + c1.wrapping_sub(c0), v[7] + c2.wrapping_sub(c1));
     }
     v
+}
+
+fn is_ftx_monitor(app: &App) -> bool {
+    matches!(app.screen(), ferrite_app::Screen::Ftx(s) if s.shows_waterfall())
+}
+
+/// One decode-window edge: the first and last column, when there is one.
+type EdgeSpan = Option<(u16, u16)>;
+
+/// Red active NRRW edges and blue pending edges. Stream has no window. FT4 and RS-44 use the same
+/// 800 Hz edges when NRRW is selected.
+fn ftx_edges(app: &App) -> (EdgeSpan, EdgeSpan) {
+    let ferrite_app::Screen::Ftx(s) = app.screen() else {
+        return (None, None);
+    };
+    if !s.shows_waterfall() {
+        return (None, None);
+    }
+    let red = if s.mode == FtxMode::Stream {
+        None
+    } else {
+        let center = ferrite_app::ftx::center_hz(s.mode, s.win);
+        Some(ferrite_core::wfdisp::window_cols(
+            s.mode == FtxMode::Narrow,
+            center,
+        ))
+    };
+    let blue = match s.pending_mode_win() {
+        Some((mode, win)) if mode != FtxMode::Stream => {
+            let center = ferrite_app::ftx::center_hz(mode, win);
+            Some(ferrite_core::wfdisp::window_cols(
+                mode == FtxMode::Narrow,
+                center,
+            ))
+        }
+        _ => None,
+    };
+    (red, blue)
+}
+
+fn edge_mask(edges: Option<(u16, u16)>) -> u16 {
+    use ferrite_core::wfdisp::edge_index;
+    let Some((lo, hi)) = edges else { return 0 };
+    let mut mask = 0;
+    for col in [lo, hi] {
+        if let Some(i) = edge_index(col) {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// Move a 32-row column from screen order into the ST7789 scroll-area order.
+fn ftx_blit_column(lcd: &mut Screen, col: u16, vsp: u16, px: &[u16; WF_ROWS]) {
+    use ferrite_core::wfdisp::{VSCR_TFA, WF_TOP_Y};
+    let off = u8::try_from(vsp.wrapping_sub(VSCR_TFA)).unwrap_or(0);
+    let order = ferrite_core::wfdisp::column_order(off);
+    let mut out = [0u16; WF_ROWS];
+    let mut j = 0;
+    while j < WF_ROWS {
+        out[j] = px[usize::from(order[j])];
+        j += 1;
+    }
+    lcd.0.blit(col, WF_TOP_Y, 1, WF_ROWS as u16, &out);
+}
+
+/// Restore/repaint the blue pending edges on the currently visible 32 rows.
+fn ftx_sync_blue(
+    lcd: &mut Screen,
+    wf: &mut super::ftxwf::UiState,
+    red: Option<(u16, u16)>,
+    blue: Option<(u16, u16)>,
+) {
+    use ferrite_core::wfdisp::{
+        overlay_column, restore_column, COLOR_EDGE, COLOR_PENDING, EDGE_COLS, WF_ROWS,
+    };
+    if !wf.is_active() {
+        return;
+    }
+    let target = edge_mask(blue);
+    let old = wf.shadow.blue_mask();
+    if target == 0 && old == 0 {
+        return;
+    }
+    let reds = edge_mask(red);
+    let vsp = wf.vsp();
+    let mut px = [0u16; WF_ROWS];
+    for (i, &col) in EDGE_COLS.iter().enumerate() {
+        let bit = 1u16 << i;
+        let was = old & bit != 0;
+        let now = target & bit != 0;
+        if was && !now {
+            if reds & bit != 0 {
+                overlay_column(wf.shadow.rows(i), &mut px, COLOR_EDGE);
+            } else {
+                restore_column(wf.shadow.rows(i), &mut px);
+            }
+            ftx_blit_column(lcd, u16::from(col), vsp, &px);
+        } else if now {
+            // Repaint an unchanged line too: a full screen redraw (theme, wake) clears the waterfall, and
+            // 2 columns x 32 px is cheap. TX rows stay TX inside overlay_column.
+            overlay_column(wf.shadow.rows(i), &mut px, COLOR_PENDING);
+            ftx_blit_column(lcd, u16::from(col), vsp, &px);
+        }
+    }
+    wf.shadow.set_blue_mask(target);
+}
+
+#[inline(never)]
+fn ftx_wf_on(lcd: &mut Screen, wf: &mut super::ftxwf::UiState, sec: u32, ms: u16) {
+    use ferrite_core::wfdisp::{VSCR_BFA, VSCR_TFA, WF_COLS, WF_ROWS, WF_TOP_Y};
+    lcd.0.fill(0, WF_TOP_Y, WF_COLS as u16, WF_ROWS as u16, 0x0000);
+    lcd.0.scroll_area(VSCR_TFA, VSCR_BFA);
+    lcd.0.scroll_to(VSCR_TFA);
+    wf.activate(sec, ms);
+}
+
+#[inline(never)]
+fn ftx_wf_off(lcd: &mut Screen, wf: &mut super::ftxwf::UiState) {
+    lcd.0.scroll_area(0, 0);
+    lcd.0.scroll_to(0);
+    lcd.0.partial(None);
+    wf.deactivate();
+}
+
+#[inline(never)]
+fn ftx_wf_push(
+    lcd: &mut Screen,
+    wf: &mut super::ftxwf::UiState,
+    write_y: u16,
+    vsp: u16,
+    red: Option<(u16, u16)>,
+    blue: Option<(u16, u16)>,
+) {
+    use ferrite_core::wfdisp::{self, WF_COLS};
+    let mut hold = [0u8; WF_COLS];
+    super::ftxwf::take_row(&mut hold);
+    wf.shadow.new_row(&hold);
+    let mut px = [0u16; WF_COLS];
+    wfdisp::colorize_row(&hold, &mut px);
+    if let Some((lo, hi)) = red {
+        wfdisp::draw_window_edges(&hold, &mut px, lo, hi);
+    }
+    if let Some((lo, hi)) = blue {
+        wfdisp::draw_pending_edges(&hold, &mut px, lo, hi);
+    }
+    lcd.0.blit(0, write_y, WF_COLS as u16, 1, &px);
+    lcd.0.scroll_to(vsp);
 }

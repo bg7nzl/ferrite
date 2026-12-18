@@ -37,6 +37,7 @@ pub mod lights;
 pub mod local;
 pub mod lpm;
 pub mod link;
+pub mod name_draw;
 pub mod pager;
 pub mod persist;
 pub mod ports;
@@ -46,6 +47,9 @@ pub mod sample;
 pub mod sat;
 pub mod sstv;
 pub mod acars;
+pub mod ftx;
+pub mod ftx_recent;
+pub mod ftx_sat;
 pub mod screens;
 pub mod slotctl;
 pub mod settings;
@@ -482,6 +486,8 @@ pub struct App {
     /// Where BACK returns from screens opened with [`App::open`], newest last (MENU-24).
     back: [Option<Screen>; BACK_DEPTH],
     pub(crate) drawn: Drawn,
+    /// CHANUTF: the current name's scroll animation (big card or selected list/edit row).
+    pub(crate) name_scroll: screens::shared::NameScroll,
     /// The zones page's Nearby row (CHAN-29): the nearest positioned channel, found again only when the fix moved
     /// about 100 m or the channels changed. 12 bytes.
     pub(crate) near: screens::zones::NearCache,
@@ -626,6 +632,7 @@ impl App {
             band_counts: (0, [0; 5]),
             local: local::Local::OFF,
             drawn: Drawn { screen: None, sbar: None, hash: [0; REGIONS], meter: [None; SLOTS], card: [0; SLOTS], cue: ferrite_ui::widgets::Cue { y: 0, h: 0, ty: 0, th: 0 }, popup_gone: false, qmenu_gone: false, table_end: 0, popup: 0 },
+            name_scroll: screens::shared::NameScroll::default(),
             radio: screens::activity::RadioUi::new(),
             set,
             alert_info: alert,
@@ -1011,6 +1018,13 @@ impl App {
         self.drawn.sbar = None;
     }
 
+    /// The App's monotonic millisecond clock now (audit F-01, PM-2): the platform tasks (the firmware's GPS and FT8
+    /// poll, the simulator) set this before they read a time, so their anchor and [`App::tick`]'s later stamp share
+    /// one time base and the anchor is not left behind or, with an old clock, ahead of it.
+    pub fn set_now(&mut self, now: u32) {
+        self.now = now;
+    }
+
     /// The clock set by hand at 0 6 6 (GPS-23): UTC seconds for the clock's owner (the GPS loop on the radio,
     /// the simulator) to take; GPS time takes over again when a fix comes, while 0 6 6 says "GPS" (GPS-7).
     pub(crate) fn set_clock_by_hand(&mut self, utc: u32) {
@@ -1319,6 +1333,12 @@ impl App {
 
     pub fn key_down(&mut self, key: Key, now: u32, store: &impl ChannelStore) {
         self.tick_keys(now, store);
+        // Any key press first stops a PTT2 carrier hold/session (R12, before every early return below). A
+        // repeated down while the key is already held (bounce / auto-repeat) is the same press and does not stop it.
+        let held_before = self.keys.is_held(key);
+        if !held_before {
+            crate::ftx::carrier_cancel(self, store.data());
+        }
         // XB-20.5: a key (not PTT or SIDE1) stops a running crossband repeater, lit or dark, locked or not, and does
         // nothing else: it wakes the screen and its release and holds are ignored, as a waking key's.
         if screens::xb::key_stops(self, key) {
@@ -1376,6 +1396,10 @@ impl App {
             }
             // KEY-7: from any screen; works locked too (KEY-14.1, KEY-14.2). Each screen says what PTT does there. PTT B keys
             // slot B; PTT A and the side connector's key the active slot (decision 77, as nicFW).
+            if let Screen::Ftx(ftx) = self.screen {
+                screens::ftx::on_ptt(ftx, self, k, true, held_before, store.data());
+                return;
+            }
             let s = self.ptt_target(k);
             // APRS-18: in compose any PTT sends; a PTT that would key the APRS slot opens compose from any screen.
             // Neither keys voice.
@@ -1396,6 +1420,11 @@ impl App {
 
     pub fn key_up(&mut self, key: Key, now: u32, store: &impl ChannelStore) {
         self.tick_keys(now, store);
+        // Any key release stops a PTT2 carrier hold/session, except the FTX screen's PTT2 release itself: `on_ptt`
+        // must see that record to say `Carrier OFF` or the short-hold `No auto in State` (R2/R4).
+        if !(matches!(self.screen, Screen::Ftx(_)) && key == Key::Ptt(ferrite_core::keys::PTT_B)) {
+            crate::ftx::carrier_cancel(self, store.data());
+        }
         self.lpm_combo_up(key);
         if self.local_ptt_up(key) {
             return; // LINK-20: the press that ended a remote transmission
@@ -1409,7 +1438,11 @@ impl App {
             // HOME-17: a PTT the quick menu took comes up: it never went down for the screen, so nor does it come up
             let bit = screens::qmenu::ptt_bit(k);
             if self.ptt_block & bit == 0 {
-                self.screen.ptt(self, false);
+                if let Screen::Ftx(ftx) = self.screen {
+                    screens::ftx::on_ptt(ftx, self, k, false, false, store.data());
+                } else {
+                    self.screen.ptt(self, false);
+                }
             }
             self.ptt_block &= !bit;
             self.ptt_released(); // TX-25: whatever the screen did, PTT up unkeys
@@ -1573,6 +1606,7 @@ impl App {
         }
         screens::qmenu::expire(self); // HOME-17: 5 s idle, dark, locked or away from home
         self.acars_scan_tick(live, store); // ACARS-12
+        crate::ftx::slot_tick(self, live, store.data());
         self.reconcile_mode(); // MODE-2: however the screen or a setting changed
     }
 
@@ -1707,10 +1741,19 @@ impl App {
     /// yet open as a "coming" placeholder ([`screens::nav::enter`]).
     pub fn open(&mut self, dest: Dest) {
         // PWR-24.4: Low Power Mode has no scan, band scope, counter, tone search (its chip awake throughout, as the
-        // counter's: ferrite#142), broadcast, HF mode, crossband (two VFOs) or satellite mode (both chips awake, and
-        // no GPS: ferrite#133): nothing that keeps a receiver sweeping or listening; menus and editing stay.
+        // counter's: ferrite#142), broadcast, HF mode, crossband (two VFOs) or satellite mode (both chips awake,
+        // and no GPS: ferrite#133): nothing that keeps a receiver sweeping or listening; menus and editing stay.
         if self.low_power()
-            && matches!(dest, Dest::Scan | Dest::BandScope | Dest::Counter | Dest::ToneSearch | Dest::HfMode | Dest::Crossband | Dest::Satellites)
+            && matches!(
+                dest,
+                Dest::Scan
+                    | Dest::BandScope
+                    | Dest::Counter
+                    | Dest::ToneSearch
+                    | Dest::HfMode
+                    | Dest::Crossband
+                    | Dest::Satellites
+            )
         {
             return self.lpm_refuse();
         }

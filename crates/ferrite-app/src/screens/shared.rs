@@ -32,6 +32,8 @@ pub(crate) const R_LINE: usize = 17; // edit: the other two slots (17-18)
 pub(crate) const R_PAGE: usize = 19; // a screen's page: see App::new_page
 pub(crate) const R_SCROLL: usize = 20; // the scroll cue (DISP-24)
 pub(crate) const REGIONS: usize = 21;
+/// FT8's map views (FT8MAP-1 to FT8MAP-13): the last map or list state drawn.
+pub(crate) const R_MAP: usize = 18;
 
 /// What a screen draws from besides the App: the Radio task's snapshot, the radio-wide state, the channels.
 pub struct Cx<'a, S: ChannelStore> {
@@ -78,6 +80,40 @@ impl Hasher for Fnv {
     fn write(&mut self, b: &[u8]) {
         for &x in b {
             self.0 = (self.0 ^ x as u32).wrapping_mul(16_777_619);
+        }
+    }
+}
+
+/// CHANUTF: the scroll animation for the one name that scrolls (the current big card or selected list/edit row).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NameScroll {
+    key: u16,
+    start: u16,
+}
+
+impl NameScroll {
+    /// Pixels to the left at `now`: 700 ms hold, 30 px/s, a 24 px gap at the end, then back to the start.
+    pub(crate) fn offset(&mut self, key: u32, width: i32, view: i32, now: u32) -> i32 {
+        let (key, now) = (key as u16, now as u16);
+        if width <= view {
+            self.key = key;
+            self.start = now;
+            return 0;
+        }
+        if self.key != key {
+            self.key = key;
+            self.start = now;
+        }
+        let travel = width - view + 24;
+        let move_ms = (travel as u32).saturating_mul(1000) / 30;
+        let cycle = 700 + move_ms + 700;
+        let t = now.wrapping_sub(self.start) as u32 % cycle.max(1);
+        if t < 700 {
+            0
+        } else if t < 700 + move_ms {
+            ((t - 700) * 30 / 1000).min(travel as u32) as i32
+        } else {
+            travel
         }
     }
 }
@@ -382,7 +418,10 @@ impl App {
             return;
         }
         if self.lpm_home() {
-            return; // PWR-24.7: Low Power Mode's home draws its own band
+            // PWR-24.7: Low Power Mode's home draws its own band, over the hint bar. Forget the hint so the
+            // next ordinary frame draws it again (the screen is still Home, so a screen change won't).
+            self.drawn.hash[R_HINT] = 0;
+            return;
         }
         let h = self.screen.hints(self);
         if self.dirty(R_HINT, Mix::new().h(&0u8).any(&h.as_slice()).get()) {
@@ -493,7 +532,8 @@ impl App {
     }
 
     /// A channel slot's name, the cards' main line in channel mode (HOME-4); empty for a VFO, a scan or a
-    /// channel without a name, which show their frequency large instead.
+    /// channel without a name, which show their frequency large instead. A v3 name reads `?` here: the drawing
+    /// path resolves its glyphs through [`crate::name_draw`].
     pub(crate) fn chan_name(&self, s: u8, live: &LiveAll) -> Buf<16> {
         let mut n = Buf::<16>::new();
         if s as usize >= ferrite_core::msg::SLOTS {
@@ -502,10 +542,27 @@ impl App {
         let sl = &self.slots[s as usize];
         if !live.slots[s as usize].scanning && !self.aprs_slot(s) {
             if let Some(c) = sl.ch.filter(|_| sl.on_channel()) {
-                n.set(c.name());
+                if c.name_is_ref() {
+                    n.push(b"?");
+                } else {
+                    n.set(c.name());
+                }
             }
         }
         n
+    }
+
+    /// The channel whose name a card shows (for the glyph path), when the card is in name display mode.
+    pub(crate) fn card_chan(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Option<crate::chan::Channel> {
+        if s as usize >= ferrite_core::msg::SLOTS || self.set.ch_display != 0 {
+            return None;
+        }
+        let lv = &live.slots[s as usize];
+        if lv.scanning {
+            return self.scanned(s, lv.chan, store);
+        }
+        let sl = &self.slots[s as usize];
+        (!self.aprs_slot(s)).then(|| sl.ch.filter(|_| sl.on_channel())).flatten()
     }
 
     /// The card's name: [`Self::chan_name`], or while a channel list scans the name of the channel it is on
@@ -515,7 +572,7 @@ impl App {
     pub(crate) fn card_name(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Buf<16> {
         let lv = &live.slots[s as usize];
         let scanned = if lv.scanning { self.scanned(s, lv.chan, store) } else { None };
-        let name = if lv.scanning { scanned.map_or_else(Buf::new, |c| Buf::from(c.name())) } else { self.chan_name(s, live) };
+        let name = if lv.scanning { scanned.map_or_else(Buf::new, |c| if c.name_is_ref() { Buf::from(b"?".as_slice()) } else { Buf::from(c.name()) }) } else { self.chan_name(s, live) };
         let sl = &self.slots[s as usize];
         match self.set.ch_display {
             1 if !name.is_empty() || sl.on_channel() && !lv.scanning && !self.aprs_slot(s) => {
@@ -531,7 +588,13 @@ impl App {
 
     /// A channel scan's last hit by name (HOME-4.1); empty for a band scan or a channel without a name.
     pub(crate) fn hit_name(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Buf<16> {
-        self.scanned(s, live.slots[s as usize].hit_chan, store).map_or_else(Buf::new, |c| Buf::from(c.name()))
+        self.scanned(s, live.slots[s as usize].hit_chan, store).map_or_else(Buf::new, |c| {
+            if c.name_is_ref() {
+                Buf::from(b"?".as_slice())
+            } else {
+                Buf::from(c.name())
+            }
+        })
     }
 
     /// The channel at a channel scan's position plus 1 as the Radio task reports it (0: none): the scan list is the

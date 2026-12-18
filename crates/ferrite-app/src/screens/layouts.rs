@@ -69,17 +69,39 @@ pub fn single(app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
     }
     // Channel mode: the name large, the frequency small under it (HOME-4).
     let name = app.card_name(a, live, cx.store);
+    let name_ch = app.card_chan(a, live, cx.store);
+    let name_empty = match &name_ch {
+        Some(c) => !crate::name_draw::has_name(c),
+        None => name.is_empty(),
+    };
+    let name_key = name_ch.map_or([0u8; 16], |c| c.name);
+    let (big_size, big_base, big_shift) = if let Some(c) = name_ch.filter(|_| !name_empty) {
+        let w26 = crate::name_draw::width(&c, cx.store, ferrite_core::name::SIZE_26);
+        let (size, base) = if w26 <= 224 { (ferrite_core::name::SIZE_26, 70) } else { (ferrite_core::name::SIZE_22, 68) };
+        let total = crate::name_draw::width(&c, cx.store, size);
+        let key = Mix::new().n(2).h(&c.name[..]).n(total as u32).get();
+        (size, base, app.name_scroll.offset(key, total, 224, app.now))
+    } else {
+        (ferrite_core::name::SIZE_22, 68, 0)
+    };
     // HOME-19: the channel's distance and direction right of the small frequency (only under a name)
-    let pl = if name.is_empty() { Buf::new() } else { super::home::place(app, a, live, cx.store) };
-    if let Some(clear) = app.dirty_shape(2, Mix::new().h(&fl).h(&name).h(&pl).get(), name.is_empty()) {
+    let pl = if name_empty { Buf::new() } else { super::home::place(app, a, live, cx.store) };
+    if let Some(clear) = app
+        .dirty_shape(2, Mix::new().h(&fl).h(&name).h(&pl).h(&name_key[..]).n(big_shift as u32).get(), name_empty)
+    {
         redraw_box!(clear, lcd, (8, 42, 224, 52, BG), {
-            if name.is_empty() {
+            if name_empty {
                 w::freq_centred(lcd, 8, 232, 88, fl, &DIG_46, &DIG_28, FREQ, SUB, BG); // HOME-3: centred
             } else {
-                // 26 px when the whole name fits, else 22 px (HOME-4.3).
-                let nb = name.as_bytes();
-                let (font, base) = if text4_width(nb, &NAME_26) <= 224 { (&NAME_26, 70) } else { (&NAME_22, 68) };
-                w::field(lcd, 8, 224, 43, 76, base, w::fit(nb, font, 224), &w::st(font, TEXT, BG, Align::Left));
+                if let Some(c) = name_ch {
+                    canvas::banded(lcd, 8, 43, 224, 33, BG, |b| {
+                        crate::name_draw::draw(b, 8, 43, 76, big_base, 224, big_shift, &c, cx.store, big_size, TEXT, BG);
+                    });
+                } else {
+                    let nb = name.as_bytes();
+                    let (font, base) = if text4_width(nb, &NAME_26) <= 224 { (&NAME_26, 70) } else { (&NAME_22, 68) };
+                    w::field(lcd, 8, 224, 43, 76, base, w::fit(nb, font, 224), &w::st(font, TEXT, BG, Align::Left));
+                }
                 let pw = super::home::place_field(lcd, 232, 78, 94, 92, pl.as_bytes(), BG);
                 w::freq(lcd, 8, 232 - pw, 92, fl, &DIG_17, &DIG_17, SUB, SUB, BG);
             }
@@ -241,7 +263,7 @@ pub fn single(app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let holder = app.aprs_slot(o).then(|| app.aprs_holder()).flatten();
         match (holder, sl.ch.filter(|_| sl.on_channel())) {
             (Some(h), _) => t.push(h.name().as_bytes()),
-            (None, Some(ch)) => t.push(ch.name()),
+            (None, Some(ch)) => t.push(if ch.name_is_ref() { &b"?"[..] } else { ch.name() }),
             (None, None) => t.push(band_name(sl.freq()).as_bytes()),
         }
         let y = 256 + 21 * i as i32;
@@ -314,23 +336,44 @@ pub fn activity(app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>)
         let fl = app.label(s, f); // VFO-18.2
         // Channel mode: the name at the left, the frequency small at the right (HOME-4).
         let name = app.card_name(s, live, cx.store);
+        let name_ch = app.card_chan(s, live, cx.store);
+        let name_empty = match &name_ch {
+            Some(c) => !crate::name_draw::has_name(c),
+            None => name.is_empty(),
+        };
+        let name_key = name_ch.map_or([0u8; 16], |c| c.name);
+        let name_shift = if active {
+            if let Some(ch) = name_ch.filter(|_| !name_empty) {
+                let total = crate::name_draw::width(&ch, cx.store, ferrite_core::name::SIZE_22);
+                let key = Mix::new().n(2).n(s as u32).h(&ch.name[..]).n(total as u32).get();
+                app.name_scroll.offset(key, total, 150, app.now)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut right = Buf::<16>::new();
         if lv.scanning {
             let _ = ufmt::uwrite!(right, "{} hits", lv.hits);
-        } else if !name.is_empty() {
+        } else if !name_empty {
             right.set(w::freq3(fl).as_bytes());
         }
-        let (x, c, fo) = if name.is_empty() { (140, TEXT, &UI_12B) } else { (170, SUB, &UI_12) };
+        let (x, c, fo) = if name_empty { (140, TEXT, &UI_12B) } else { (170, SUB, &UI_12) };
         let info = app.dirty(R_INFO + p, Mix::new().h(&right).get());
-        if app.dirty(R_FREQ + p, Mix::new().h(&fl).h(&name).get()) {
+        if app.dirty(R_FREQ + p, Mix::new().h(&fl).h(&name).h(&name_key[..]).n(name_shift as u32).get()) {
             // Off-screen, sent once with the text at its right, which shares the rows (DISP-25).
             canvas::banded(lcd, 15, y + 22, 211, 24, SURFACE, |b| {
-                if name.is_empty() {
+                if name_empty {
                     w::freq(b, 15, 140, y + 44, fl, &DIG_26, &DIG_17, TEXT, SUB, SURFACE);
+                } else if let Some(ch) = name_ch {
+                    // CHANUTF-6/10: the active small card scrolls at 22 px; the side cards stay truncated.
+                    canvas::banded(b, 15, y + 22, 150, 24, SURFACE, |bb| {
+                        crate::name_draw::draw(bb, 15, y + 22, y + 46, y + 42, 150, name_shift, &ch, cx.store, ferrite_core::name::SIZE_22, TEXT, SURFACE);
+                    });
                 } else {
                     let nb = name.as_bytes();
-                    let font = if text4_width(nb, &NAME_22) <= 150 { &NAME_22 } else { &UI_15B };
-                    w::field(b, 15, 150, y + 22, y + 46, y + 42, w::fit(nb, font, 150), &w::st(font, TEXT, SURFACE, Align::Left));
+                    w::field(b, 15, 150, y + 22, y + 46, y + 42, w::fit(nb, &NAME_22, 150), &w::st(&NAME_22, TEXT, SURFACE, Align::Left));
                 }
                 w::field(b, x, 226 - x, y + 26, y + 44, y + 42, right.as_bytes(), &w::st(fo, c, SURFACE, Align::Right));
             });

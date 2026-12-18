@@ -82,6 +82,8 @@ pub struct Session {
     now: u32,
     /// A `WRITE_MANY` being applied (LINK-41).
     many: Option<Many>,
+    /// CHANUTF: this write session wrote `NAME_MARK` / `NAME_POOL` / `FONT_PACK`, so v3 channel pointers are allowed.
+    name_session: bool,
     /// A `STREAM` under way (LINK-50).
     stream: Option<Stream>,
     /// LINK-51: the shared compression block is free for this session (set by the ports before each poll), and
@@ -160,6 +162,7 @@ impl Session {
             run: Run::Off,
             now: 0,
             many: None,
+            name_session: false,
             stream: None,
             lz_free: false,
             lz: false,
@@ -187,6 +190,7 @@ impl Session {
         self.by = if trusted { crate::remote::BY_CABLE } else { crate::remote::BY_BT };
         self.run = Run::Off;
         self.many = None;
+        self.name_session = false;
         self.lz = false; // LINK-51: the shared block goes back
         self.audio = 0; // LINK-13.5: listening ends with the connection
         self.ssb = None; // LINK-73: a patch half sent is begun again
@@ -510,13 +514,13 @@ impl Session {
             // LINK-30: on Bluetooth with the PIN lock on, nothing else until AUTH.
             _ if !self.authorised(app) => Status::NotAuthorised,
             msg::INFO => info(app, st, dev, &mut o),
-            msg::READ => read(app, st.data().fix(), &|| st.data().acars_own(), p, &mut o),
+            msg::READ => read(app, st, st.data().fix(), &|| st.data().acars_own(), p, &mut o),
             msg::USED => used(st, p, &mut o),
             msg::READ_MANY => read_many(st, p, &mut o),
             msg::LOG_READ => log_read(st, p, &mut o),
             msg::WRITE | msg::DELETE | msg::BEGIN | msg::WRITE_MANY => match self.may_write(app) {
                 Status::Ok => match ty {
-                    msg::WRITE => self.write(app, &|op| st.data().request(op), &|| st.data().acars_own(), p, &mut o),
+                    msg::WRITE => self.write(app, &|op| st.data().request(op), &|| st.data().acars_own(), &|r| st.name_mark_write(r), p, &mut o),
                     msg::WRITE_MANY => self.write_many(p),
                     msg::DELETE => self.delete(app, st, p),
                     _ => self.begin(app, p),
@@ -770,11 +774,11 @@ impl Session {
                 }
                 let want = ferrite_core::ssb::Patch { len, sha: sha.try_into().unwrap() };
                 if want.sha != ferrite_core::ssb::KNOWN_SHA256 {
-                    o.put(b"ssb: not the stock patch Ferrite knows");
+                    o.put(b"ssb: not the stock patch Cementite knows");
                     return Status::Invalid;
                 }
                 if d.layout_found() != 0 {
-                    o.put(b"ssb: finish the update in Ferrite Console first");
+                    o.put(b"ssb: finish the update in Cementite Console first");
                     return Status::Invalid;
                 }
                 if d.ssb() == Some(want) {
@@ -825,7 +829,8 @@ impl Session {
         let lz = if self.lz { caps::LZ } else { 0 };
         let audio = if self.by == crate::remote::BY_CABLE { caps::AUDIO } else { 0 };
         let cmds = if cfg!(feature = "line-cmds") { caps::LINE_CMDS } else { 0 };
-        o.put(&[lz | audio | cmds]);
+        let names = caps::CHAN_UTF8; // CHANUTF: v3 pointers, NAME_POOL / FONT_PACK / NAME_MARK
+        o.put(&[lz | audio | cmds | names]);
         layouts(st, o); // LINK-62
         o.put(&lists_gen(st).to_le_bytes()); // LINK-71
         Status::Ok
@@ -861,6 +866,7 @@ impl Session {
     fn begin(&mut self, app: &mut App, p: &[u8]) -> Status {
         let Some(b) = p.get(..2) else { return Status::BadArg };
         (self.session, self.total, self.done) = (true, u16::from_le_bytes([b[0], b[1]]), 0);
+        self.name_session = false;
         app.link_write_progress();
         Status::Ok
     }
@@ -870,10 +876,11 @@ impl Session {
             app.link_write_done();
         }
         (self.session, self.cancelled, self.asm_len) = (false, false, 0);
+        self.name_session = false;
     }
 
     /// `req` queues a store op, `own` reads your own ACARS frequencies (LINK-74).
-    fn write(&mut self, app: &mut App, req: &dyn Fn(Op) -> bool, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
+    fn write(&mut self, app: &mut App, req: &dyn Fn(Op) -> bool, own: &dyn Fn() -> [u32; crate::acars::OWN], mark: &dyn Fn(&[u8]) -> bool, p: &[u8], o: &mut Out) -> Status {
         if p.len() < 7 {
             return Status::BadArg;
         }
@@ -900,6 +907,15 @@ impl Session {
             what::APRS if idx == 0 => sub::aprs_apply(app, rec, o), // LINK-43
             what::RADIO if idx == 0 => radio_apply(app, rec), // LINK-66
             what::ACARS_OWN if idx == 0 => acars_own_apply(app, req, own, rec, o), // LINK-74
+            what::FT8_CFG if idx == 0 => ftx_cfg_apply(app, rec, o),
+            what::NAME_MARK if idx == 0 && rec.len() == 16 => {
+                if mark(rec) {
+                    self.name_session = rec != [0u8; 16];
+                    Status::Ok
+                } else {
+                    Status::Busy
+                }
+            }
             _ => Status::Refused,
         };
         if s == Status::Ok && self.session {
@@ -913,7 +929,7 @@ impl Session {
     /// assembled is dropped.
     fn write_many(&mut self, p: &[u8]) -> Status {
         let Some((&w, recs)) = p.split_first() else { return Status::BadArg };
-        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO) {
+        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO | what::NAME_POOL | what::FONT_PACK) {
             return Status::BadArg; // the settings are one record, larger than a frame: WRITE
         }
         let mut r = recs;
@@ -941,8 +957,11 @@ impl Session {
         } else {
             let at = m.at as usize;
             let (idx, l) = (le16(&self.asm[at..]), self.asm[at + 2] as usize);
-            let s = apply(app, st, m.what, idx, &self.asm[at + 3..at + 3 + l], &mut o);
+            let s = apply(app, st, m.what, idx, &self.asm[at + 3..at + 3 + l], &mut o, self.name_session);
             if s == Status::Ok {
+                if matches!(m.what, what::NAME_POOL | what::FONT_PACK) {
+                    self.name_session = true; // CHANUTF: the session is writing the pool / pack
+                }
                 (m.done, m.at) = (m.done + 1, (at + 3 + l) as u8);
                 if self.session {
                     self.done = self.done.saturating_add(1);
@@ -1325,9 +1344,9 @@ fn data_read<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> Status {
 /// LINK-60 (decision 339): the layout header and the migration mark are the store's own (the begin and the stamp
 /// write them), never a raw write's.
 fn stores_own(addr: u32, len: u32) -> bool {
-    use ferrite_core::layout::{LAYOUT_HEADER, MIGRATE_MARK};
+    use ferrite_core::layout::{FONTS, LAYOUT_HEADER, MIGRATE_MARK, NAME_MARK, NAME_POOL};
     let end = addr as u64 + len as u64;
-    [LAYOUT_HEADER, MIGRATE_MARK].iter().any(|r| (addr as u64) < r.end as u64 && end > r.start as u64)
+    [LAYOUT_HEADER, MIGRATE_MARK, NAME_POOL, FONTS, NAME_MARK].iter().any(|r| (addr as u64) < r.end as u64 && end > r.start as u64)
 }
 
 /// `DATA_WRITE` (LINK-60): a sector erased, bytes programmed or the header stamped, queued for the store's owner
@@ -1472,6 +1491,40 @@ fn radio_apply(app: &mut App, rec: &[u8]) -> Status {
     Status::Ok
 }
 
+/// FT8 internal settings record (`what::FT8_CFG`): Grid, TX offset, Hold offset, Power.
+fn ftx_cfg_record(app: &App, w: &mut Window) {
+    let c = ferrite_core::ftx_qso::FtxCfg {
+        grid: ferrite_core::ftx_qso::StrBuf::from_bytes(app.set.ftx_grid.as_bytes()),
+        tx_hz: app.set.ftx_tx_hz,
+        hold_tx: app.set.ftx_hold_tx,
+        power: app.set.ftx_power,
+    };
+    w.put(&ferrite_core::ftx_qso::encode_cfg_link(&c));
+}
+
+/// FT8 internal settings written (`what::FT8_CFG`): checked as the radio's FT8 settings screen checks them.
+fn ftx_cfg_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
+    if rec.len() != ferrite_core::link::FT8_CFG_LEN {
+        return Status::BadArg;
+    }
+    let c = match ferrite_core::ftx_qso::decode_cfg_link(rec) {
+        Ok(c) => c,
+        Err(why) => {
+            o.put(why.as_bytes());
+            return Status::Invalid;
+        }
+    };
+    let mut g = crate::settings::Text::EMPTY;
+    for &b in c.grid.as_bytes() {
+        g.push(b);
+    }
+    app.set.ftx_grid = g;
+    app.set.ftx_tx_hz = c.tx_hz;
+    app.set.ftx_hold_tx = c.hold_tx;
+    app.set.ftx_power = c.power;
+    Status::Ok
+}
+
 /// Settings the link never changes (LINK-5): the region, Extend TX, the PIN, setup, the cable port (the link
 /// would lose its own port), the KISS port and the spare bytes. Dry TX (TX-48) isn't in the record at all. A written
 /// record keeps the radio's. The callsign is written, in capitals as on the radio (LINK-26, decision 77: as nicFW's
@@ -1554,6 +1607,21 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             Some(c) => channel_save(&c, win),
             None => return Status::NotFound,
         },
+        // CHANUTF: the name pool (0) and glyph pack (1) as fixed 200-byte chunks, as written
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            let total = name_region_len(kind);
+            let start = idx as u32 * name_chunk_step();
+            if start >= total {
+                return Status::BadArg;
+            }
+            let n = (total - start).min(name_chunk_step()) as usize;
+            let mut b = [0u8; ferrite_core::name::NAME_CHUNK];
+            if !st.name_chunk_read(kind, idx, &mut b[..n]) {
+                return Status::NotFound;
+            }
+            win.put(&b[..n]);
+        }
         what::ZONE => match st.zone_name(idx).filter(|_| idx < st.zones()) {
             Some(n) => zone_save(n.as_bytes(), &st.data().zone_cfg(idx), win),
             None => return Status::NotFound,
@@ -1580,7 +1648,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             }
             None => return Status::NotFound,
         },
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         // LINK-71: a list sector's hash
         what::LIST_HASH => match st.sector_hash(idx).filter(|_| idx < what::LIST_SECTORS) {
             Some(h) => win.put(&h.to_le_bytes()),
@@ -1591,7 +1659,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
     Status::Ok
 }
 
-fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
+fn read<S: ChannelStore>(app: &App, st: &S, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
     if p.len() < 6 {
         return Status::BadArg;
     }
@@ -1605,6 +1673,13 @@ fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate:
         what::RADIO if idx == 0 => radio_record(app, fix, &mut win), // LINK-66
         // LINK-74: your own ACARS frequencies, from flash
         what::ACARS_OWN if idx == 0 => own().iter().for_each(|f| win.put(&f.to_le_bytes())),
+        what::FT8_CFG if idx == 0 => ftx_cfg_record(app, &mut win),
+        // CHANUTF: the 16-byte name-pool maintenance mark (`FNM1`, or all 0xFF / zeroes when none is set)
+        what::NAME_MARK if idx == 0 => {
+            let mut m = [0xFFu8; 16];
+            let _ = st.name_mark_read(&mut m);
+            win.put(&m);
+        }
         _ => return Status::BadArg,
     }
     let total = win.n;
@@ -1625,8 +1700,23 @@ fn indexes<S: ChannelStore>(st: &S, w: u8) -> Option<u16> {
         what::PRESET => Some(st.data().presets() as u16),
         what::CONTACT => Some(st.data().contacts()),
         what::LIST_HASH => Some(what::LIST_SECTORS), // LINK-71
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            Some(name_region_len(kind).div_ceil(name_chunk_step()) as u16)
+        }
         _ => lists::indexes(st, w),
     }
+}
+
+/// CHANUTF: the byte step of one `NAME_POOL` / `FONT_PACK` chunk.
+fn name_chunk_step() -> u32 {
+    ferrite_core::name::NAME_CHUNK as u32
+}
+
+/// CHANUTF: the length of a named region (`kind` 0 name pool, 1 glyph pack).
+fn name_region_len(kind: u8) -> u32 {
+    let r = if kind == 0 { ferrite_core::layout::NAME_POOL } else { ferrite_core::layout::FONTS };
+    r.end - r.start
 }
 
 /// Whether index `i` of `w` holds a record; a channel from the store's zone map (RAM on the radio), without
@@ -1638,7 +1728,11 @@ fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
         what::ZONE => st.zone_name(i).is_some(),
         what::CONTACT => i < st.data().contacts(),
         what::LIST_HASH => true,
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::held(st, w, i),
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            (i as u32) * name_chunk_step() < name_region_len(kind)
+        }
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO => lists::held(st, w, i),
         _ => st.data().preset(i as u8).is_some(),
     }
 }
@@ -1849,12 +1943,33 @@ fn acars_own_apply(app: &mut App, req: &dyn Fn(Op) -> bool, cur: &dyn Fn() -> [u
 /// A channel, zone or preset written (`WRITE_MANY`): checked like the radio's own editors (LINK-5), then saved the
 /// same way.
 #[inline(never)] // one copy, not one in `many_step` (flash)
-fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o: &mut Out) -> Status {
+fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o: &mut Out, name_session: bool) -> Status {
     let invalid = |o: &mut Out, why: &[u8]| {
         o.put(why);
         Status::Invalid
     };
     match w {
+        // CHANUTF: the name pool and glyph pack go in fixed 200-byte chunks; index 0 erases the region first.
+        what::NAME_POOL => {
+            if rec.len() > ferrite_core::name::NAME_CHUNK {
+                return Status::BadArg;
+            }
+            if st.name_pool_write(idx, rec) {
+                Status::Ok
+            } else {
+                Status::Busy
+            }
+        }
+        what::FONT_PACK => {
+            if rec.len() > ferrite_core::name::NAME_CHUNK {
+                return Status::BadArg;
+            }
+            if st.font_pack_write(idx, rec) {
+                Status::Ok
+            } else {
+                Status::Busy
+            }
+        }
         what::CHANNEL if idx < MAX_CHANNELS && rec.is_empty() => {
             // LINK-41.2: a record of length 0 deletes the channel (none there: nothing to do)
             if crate::term::radio_channel(app) == Some(idx) {
@@ -1885,8 +2000,20 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             if r.n != rec.len() {
                 return Status::BadArg;
             }
-            let Some(nm) = name_of::<16>(&name) else { return invalid(o, "name: printable ASCII only".as_bytes()) };
-            c.set_name(nm.as_bytes());
+            let is_ref = if name[0] == ferrite_core::name::NAME_REF_TAG {
+                if ferrite_core::name::NameRef::from_bytes(&name).is_none() {
+                    return invalid(o, "name: bad name pointer".as_bytes());
+                }
+                if !name_session {
+                    return invalid(o, "name: v3 pointer outside a name session".as_bytes());
+                }
+                c.name = name;
+                true
+            } else {
+                let Some(nm) = name_of::<16>(&name) else { return invalid(o, "name: printable ASCII only".as_bytes()) };
+                c.set_name(nm.as_bytes());
+                false
+            };
             if c.zone != NO_ZONE && c.zone >= st.zones() {
                 return invalid(o, "zone: no such zone".as_bytes());
             }
@@ -1900,7 +2027,8 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             if !mode_ok || c.cfg.step as usize >= STEPS.len() {
                 return invalid(o, "mode or step out of range".as_bytes());
             }
-            if let Some(m) = out_of_range(&c, &name) {
+            let no_name = [0u8; 16];
+            if let Some(m) = out_of_range(&c, if is_ref { &no_name } else { &name }) {
                 return invalid(o, m.as_bytes());
             }
             if let Err(m) = crate::term::cmd::check(&c) {
@@ -2016,7 +2144,7 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             }
             request(st, Op::SaveContact(c))
         }
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
         _ => Status::Refused, // nothing else is written over the link (LINK-3)
     }
 }

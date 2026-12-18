@@ -756,3 +756,95 @@ fn remote_ptt_refused_on_the_satellite_screens() {
     assert!(t.app.radio.keyed.is_none(), "nothing keyed");
     assert!(!sat_cmds(&mut t).iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::SatUp(_))), "nothing transmitted");
 }
+
+/// The App's UTC milliseconds from its satellite anchor (the same formula as `ftx::utc_clock` and `rs44`).
+fn anchored_utc_ms(app: &crate::App) -> u64 {
+    let (sec, at) = app.sat.utc.expect("a clock");
+    u64::from(sec) * 1000 + u64::from(app.now.wrapping_sub(at))
+}
+
+/// PM-1/PM-2/PM-5 (audit F-01): a GPS anchor carries the sub-second phase through many house steps and second
+/// boundaries; the old whole-second re-anchoring is red against the same `<50 ms` gate.
+#[test]
+fn pre_f01_gps_anchor_preserves_subsecond_phase() {
+    use crate::gpsdata::GpsData;
+    use ferrite_core::msg::GpsFix;
+    let unix = 1_791_383_530u32;
+    let at_ms = 5_300u32; // parsed 700 ms into the second
+    let g = GpsData::new();
+    g.set_fix(GpsFix { on: true, unix, at_ms, ..GpsFix::default() });
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    let mut prev = None;
+    let mut worst = 0u64;
+    for now in (6_000u32..=20_000).step_by(200) {
+        g.tick(now);
+        let (sec, ms) = g.utc_now_ms().expect("a time");
+        let referenced = u64::from(unix) * 1000 + u64::from(now - at_ms);
+        // The platform's current time base, then the anchor = now - ms (PM-2).
+        app.set_now(now);
+        app.sat_clock_at(Some((sec, now - u32::from(ms))), true, None);
+        let at = app.sat.utc.expect("anchored").1;
+        assert!(at <= app.now, "no future anchor at {now}: {at} > {}", app.now);
+        let got = anchored_utc_ms(&app);
+        let err = got.abs_diff(referenced);
+        worst = worst.max(err);
+        assert!(err < 50, "UTC {got} vs {referenced}: {err} ms at {now}");
+        if let Some(p) = prev {
+            assert!(got >= p, "backward at {now}: {p} -> {got}");
+            assert!(got - p <= 250, "a >50 ms jump at {now}: {p} -> {got}");
+        }
+        prev = Some(got);
+    }
+    assert!(worst < 50, "worst error {worst} ms");
+
+    // The old path bound the whole second to the App's current `now`, dropping the sub-second phase: red.
+    let now = 6_000u32;
+    g.tick(now);
+    let (sec, ms) = g.utc_now_ms().expect("a time");
+    assert_eq!(ms, 700);
+    let referenced = u64::from(unix) * 1000 + u64::from(now - at_ms);
+    let mut coarse = crate::App::new(crate::tests::set(), crate::tests::alert());
+    coarse.set_now(now);
+    coarse.sat_clock(Some(sec), true, None);
+    assert!(anchored_utc_ms(&coarse).abs_diff(referenced) >= 50, "the old whole-second anchor must fail the <50 ms gate");
+}
+
+/// PM-1/PM-3 (audit F-01): repeated updates within one UTC second leave the anchor alone; the next second moves it
+/// exactly 1000 ms; GPS sleep carries the last anchor on; an explicit correction is taken.
+#[test]
+fn pre_f01_repeated_updates_do_not_reanchor_or_jump() {
+    let sec = 1_791_383_530u32;
+    let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+    app.set_now(1_700);
+    app.sat_clock_at(Some((sec, 1_000)), true, None);
+    assert_eq!(app.sat.utc, Some((sec, 1_000)));
+    // Same second again, even with a different anchor the update says: the anchor does not move.
+    app.set_now(1_800);
+    app.sat_clock_at(Some((sec, 1_400)), true, None);
+    app.set_now(1_999);
+    app.sat_clock_at(Some((sec, 1_900)), true, None);
+    assert_eq!(app.sat.utc, Some((sec, 1_000)), "same-second updates re-anchored");
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec) * 1000 + 999);
+    // The next second advances the anchor exactly 1000 ms.
+    app.set_now(2_700);
+    app.sat_clock_at(Some((sec + 1, 2_000)), true, None);
+    assert_eq!(app.sat.utc, Some((sec + 1, 2_000)));
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec + 1) * 1000 + 700);
+    // A continuous injected sequence: exactly 1000 ms a second, never backward, no jump wider than its step.
+    let mut prev = anchored_utc_ms(&app);
+    for k in 2..=8u32 {
+        let now = 2_700 + (k - 1) * 1_000;
+        app.set_now(now);
+        app.sat_clock_at(Some((sec + k, 2_000 + (k - 1) * 1_000)), true, None);
+        let got = anchored_utc_ms(&app);
+        assert_eq!(got - prev, 1_000, "second {k}: {prev} -> {got}");
+        assert!(got >= prev, "backward at second {k}");
+        prev = got;
+    }
+    // GPS asleep: no update; the last valid anchor keeps running with the monotonic clock (PM-3).
+    app.set_now(12_000);
+    assert_eq!(anchored_utc_ms(&app), prev + (12_000 - 9_700));
+    // An explicit correction (manual reset or a true re-sync) is allowed and is not a backward jump in normal use.
+    app.sat_clock_at(Some((sec + 40, 13_000)), false, None);
+    assert_eq!(app.sat.utc, Some((sec + 40, 13_000)), "an explicit correction is taken");
+}

@@ -402,7 +402,7 @@ fn caps(s: &[u8]) -> crate::chan::Name {
 
 /// A previewed row for channel `c`: its place from `here` when both it and the fix have a position.
 fn pv_row(app: &App, store: &impl ChannelStore, c: &Channel, here: Option<Pos>, near: Option<Near>) -> PvRow {
-    let mut r = PvRow { name: crate::chan::Name::from(c.name()), ..PvRow::default() };
+    let mut r = PvRow { name: crate::chan::Name::from(if c.name_is_ref() { &b"?"[..] } else { c.name() }), ..PvRow::default() };
     if r.name.is_empty() {
         let mut l = Buf::<32>::new();
         chan_label(c.num, &mut l);
@@ -667,8 +667,8 @@ fn value(store: &impl ChannelStore, z: ZoneId, c: &ZoneCfg, row: usize, b: &mut 
         _ => match c.pri[row - 6].and_then(|n| (0..store.zone_len(z)).filter_map(|i| store.zone_at(z, i)).find(|ch| ch.num == n)) {
             // the channel's name (the number and name together didn't fit beside "Priority 1" at 14 px); the
             // number when it has none
-            Some(ch) if !ch.name().is_empty() => {
-                b.push(ch.name());
+            Some(ch) if ch.name_is_ref() || !ch.name().is_empty() => {
+                b.push(if ch.name_is_ref() { &b"?"[..] } else { ch.name() });
                 Ok(())
             }
             Some(ch) => {

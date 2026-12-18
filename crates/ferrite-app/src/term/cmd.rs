@@ -668,7 +668,7 @@ const TAIL_WORDS: [&str; 3] = ["global", "off", "on"];
 /// defaults. Every field `load` reads back is here, so a dump and a load give the same channel.
 fn ch_line<S: ChannelStore>(c: &Channel, st: &S, out: &mut Line) {
     let g = &c.cfg;
-    head(b"ch ", c.num, c.name(), out);
+    head(b"ch ", c.num, crate::name_draw::display(c), out);
     out.push(b" ");
     out.push(mhz5(c.rx).as_bytes());
     if g.split {
@@ -857,7 +857,7 @@ fn save<S: ChannelStore>(app: &mut App, st: &S, c: Channel, t: &mut Toks) -> Res
         app.put_channel(c);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
@@ -872,7 +872,7 @@ fn save_pos<S: ChannelStore>(app: &mut App, st: &S, c: Channel, pos: Option<Pos>
         app.put_channel_pos(c, pos);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
@@ -1482,7 +1482,7 @@ fn sat_list_line<S: ChannelStore>(st: &S, i: u16, out: &mut Line) -> bool {
     let held = d.sat_places();
     if held == 0 {
         if i == 0 {
-            out.push("No satellites. Load them from Ferrite Console, or sat add to paste a TLE.".as_bytes());
+            out.push("No satellites. Load them from Cementite Console, or sat add to paste a TLE.".as_bytes());
         }
         return i == 0;
     }
@@ -2688,7 +2688,7 @@ pub fn dump_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, p: &mut DumpP
         p.i += 1;
         match p.sec {
             0 if i == 0 => {
-                put!(out, "# Ferrite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
+                put!(out, "# Cementite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
                 return true;
             }
             0 if (i as usize) <= HEAD.len() => {
@@ -2863,7 +2863,7 @@ static HELP_BENCH: [Txt; 35] = [
     txt!("  crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)"),
     txt!("  bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)"),
     txt!("  gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)"),
-    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set"),
+    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set"),
     txt!("  gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)"),
     txt!("  gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s"),
     txt!("  mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up"),
@@ -2948,7 +2948,7 @@ pub fn slot_line<S: ChannelStore>(app: &App, st: &S, s: u8, out: &mut Line) {
     match g.channel {
         Some(n) => {
             match st.get(n) {
-                Some(c) => head(b"ch ", n, c.name(), out),
+                Some(c) => head(b"ch ", n, crate::name_draw::display(&c), out),
                 None => num(out, b"ch ", n as u32 + 1),
             }
             out.push(b" ");
