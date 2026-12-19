@@ -246,6 +246,23 @@ mod tests {
         assert_eq!(drain(&mut r).last(), Some(&RadioCmd::Squelch(5)));
     }
 
+    /// The satellite pulsed carrier is a Keep command with no merge key: a stop can never be dropped ahead of
+    /// other kinds or replace a waiting carrier (or be replaced by a new start). Also the size budget holds.
+    #[test]
+    fn sat_carrier_keep_and_no_key() {
+        let start = RadioCmd::SatCarrier { audio_hz: 1000, power: 1, on_ms: 500, tone: 2 };
+        let stop = RadioCmd::SatCarrier { audio_hz: 0, power: 0, on_ms: 0, tone: 0 };
+        assert_eq!(class(&start), Class::Keep);
+        assert_eq!(key(&start), None);
+        assert_eq!(class(&stop), Class::Keep);
+        assert_eq!(key(&stop), None);
+        assert!(core::mem::size_of::<RadioCmd>() <= 8);
+        let mut r = CmdRing::<8>::new();
+        r.push(start);
+        r.push(stop);
+        assert_eq!(drain(&mut r), [start, stop], "carrier and stop stay in order, neither merged");
+    }
+
     /// MODE-6.3: a ring full of Keep commands drops the oldest; an empty one pops nothing.
     #[test]
     fn full_of_keep_drops_the_oldest() {

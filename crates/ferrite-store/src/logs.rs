@@ -1,12 +1,13 @@
 //! The records that grow with use (`docs/firmware-design.md`, "SPI flash layout"; manual INBOX-6 – INBOX-8,
 //! APRS-11, GPS-10):
 //!
-//! - [`Ring`]: the event log (EVENT_LOG, 992 records) and the APRS messages (APRS's last six sectors, 186
-//!   records). 128-byte records, 31 to a sector, record `seq` at slot `seq % capacity`; entering a sector erases
-//!   it, so the oldest 31 go at once (INBOX-8). Appends only program erased bytes; marking an event or message
-//!   read, and a message's tries, acks and failure, only clear bits in bytes the CRC leaves out, so none of it
-//!   erases anything. A power cut mid-append leaves a torn record after the newest: mount blanks it through the
-//!   scratch sector (or erases a sector a cut erase left as noise).
+//! - [`Ring`]: the event log (EVENT_LOG, 992 records), the APRS messages (APRS's last six sectors, 186
+//!   records) and the APRS heard list (HEARD, 496 records): 128-byte records, 31 to a sector; and the FTX log
+//!   (FTX_LOG, 3,024 records): 64-byte records, 63 to a sector. Record `seq` at slot `seq % capacity`; entering
+//!   a sector erases it, so the oldest `PER` go at once (INBOX-8). Appends only program erased bytes; marking an
+//!   event or message read, and a message's tries, acks and failure, only clear bits in bytes the CRC leaves
+//!   out, so none of it erases anything. A power cut mid-append leaves a torn record after the newest: mount
+//!   blanks it through the scratch sector (or erases a sector a cut erase left as noise).
 //! - [`Waypoints`]: up to 256 records of 32 bytes in WAYPOINTS, kept packed oldest first, so the list (newest
 //!   first) is the slots backwards. Adding programs the next slot; deleting moves the later ones down a slot,
 //!   sector by sector through the scratch sector (a cut can leave one waypoint twice, never lose one).
@@ -32,10 +33,9 @@ pub const REC: u32 = 128;
 pub const PER: u32 = 31;
 const MAGIC: [u8; 2] = [0xE7, 0x01];
 /// Offsets in a record: seq (0..4), time (4..8), magic (8..10), the read byte (10, outside the CRC), body from 11,
-/// CRC-16 at 126 over 0..10 and 11..body end.
+/// CRC-16 at `REC - 2` over 0..10 and 11..body end.
 const READ: usize = 10;
 const BODY: usize = 11;
-const CRC_AT: usize = 126;
 /// INBOX-6.1: 0 when the record was stamped with the clock UTC (GPS, or set by hand); erased (0xFF, and every
 /// record from before this byte) when not. Outside the CRC, in events and messages alike.
 pub const CLOCK: usize = 125;
@@ -62,11 +62,11 @@ impl Clock {
     }
 }
 
-/// A ring of 128-byte records over whole sectors.
-pub struct Ring {
+/// A ring of `REC`-byte records, `PER` to a sector, over whole sectors.
+pub struct Ring<const REC: usize, const PER: usize> {
     start: u32,
     sectors: u32,
-    /// Where the CRC stops (bytes after it, up to 126, may be programmed later).
+    /// Where the CRC stops (bytes after it, up to `REC - 2`, may be programmed later).
     body_end: usize,
     newest: Cell<Option<u32>>,
     oldest: Cell<u32>,
@@ -74,30 +74,30 @@ pub struct Ring {
     boot: Cell<u32>,
 }
 
-impl Ring {
+impl<const REC: usize, const PER: usize> Ring<REC, PER> {
     pub const fn new(start: u32, end: u32, body_end: usize) -> Self {
         Ring { start, sectors: (end - start) / SECTOR, body_end, newest: Cell::new(None), oldest: Cell::new(0), boot: Cell::new(0) }
     }
 
     pub fn cap(&self) -> u32 {
-        self.sectors * PER
+        self.sectors * PER as u32
     }
 
     fn addr(&self, seq: u32) -> u32 {
         let s = seq % self.cap();
-        self.start + s / PER * SECTOR + s % PER * REC
+        self.start + s / PER as u32 * SECTOR + s % PER as u32 * REC as u32
     }
 
-    fn crc(&self, b: &[u8; REC as usize]) -> u16 {
-        let mut t = [0u8; CRC_AT];
+    fn crc(&self, b: &[u8; REC]) -> u16 {
+        let mut t = [0u8; REC];
         t[..READ].copy_from_slice(&b[..READ]);
         let n = self.body_end - BODY;
         t[READ..READ + n].copy_from_slice(&b[BODY..self.body_end]);
         crc16(&t[..READ + n])
     }
 
-    fn valid(&self, b: &[u8; REC as usize], seq: u32) -> bool {
-        u32_at(b, 0) == seq && b[8..10] == MAGIC && self.crc(b) == u16_at(b, CRC_AT)
+    fn valid(&self, b: &[u8; REC], seq: u32) -> bool {
+        u32_at(b, 0) == seq && b[8..10] == MAGIC && self.crc(b) == u16_at(b, REC - 2)
     }
 
     /// Records stored.
@@ -121,20 +121,20 @@ impl Ring {
             let base = self.start + sec * SECTOR;
             // Scanned in a block of its own: the record buffer isn't kept across the repairs' waits.
             let (good, bad) = {
-                let mut b = [0u8; REC as usize];
-                let (mut good, mut bad) = (0, 0u32);
+                let mut b = [0u8; REC];
+                let (mut good, mut bad) = (0u32, 0u64);
                 for k in 0..PER {
-                    f.raw_read(base + k * REC, &mut b)?;
-                    if b == [0xFF; REC as usize] {
+                    f.raw_read(base + k as u32 * REC as u32, &mut b)?;
+                    if b == [0xFF; REC] {
                         continue;
                     }
                     let seq = u32_at(&b, 0);
-                    if seq % self.cap() == sec * PER + k && self.valid(&b, seq) {
+                    if seq % self.cap() == sec * PER as u32 + k as u32 && self.valid(&b, seq) {
                         good += 1;
                         newest = Some(newest.map_or(seq, |n: u32| n.max(seq)));
                         oldest = oldest.min(seq);
                     } else {
-                        bad |= 1 << k;
+                        bad |= 1u64 << k;
                     }
                 }
                 (good, bad)
@@ -144,8 +144,8 @@ impl Ring {
             } else if bad != 0 {
                 scratch::rewrite(f, base, &|o, piece| {
                     for (i, x) in piece.iter_mut().enumerate() {
-                        let k = (o + i as u32) / REC;
-                        if k < PER && bad & 1 << k != 0 {
+                        let k = (o + i as u32) / REC as u32;
+                        if (k as usize) < PER && bad & (1u64 << k) != 0 {
                             *x = 0xFF;
                         }
                     }
@@ -165,16 +165,11 @@ impl Ring {
     }
 
     /// Record `i`, newest first.
-    pub fn read<N: Nor>(&self, f: &Flash<N>, i: u16) -> Option<[u8; REC as usize]> {
+    pub fn read<N: Nor>(&self, f: &Flash<N>, i: u16) -> Option<[u8; REC]> {
         let seq = self.seq(i)?;
-        let mut b = [0u8; REC as usize];
+        let mut b = [0u8; REC];
         f.read(self.addr(seq), &mut b).ok()?;
         self.valid(&b, seq).then_some(b)
-    }
-
-    /// The age of record `b` (INBOX-6.1).
-    pub fn ago(&self, b: &[u8; REC as usize], c: Clock) -> u32 {
-        c.ago(u32_at(b, 4), b[CLOCK] == 0, u32_at(b, 0) >= self.boot.get())
     }
 
     /// Record `i`'s sequence number, newest first.
@@ -183,7 +178,7 @@ impl Ring {
     }
 
     /// The record with this sequence number, if still stored.
-    pub fn by_seq<N: Nor>(&self, f: &Flash<N>, seq: u32) -> Option<[u8; REC as usize]> {
+    pub fn by_seq<N: Nor>(&self, f: &Flash<N>, seq: u32) -> Option<[u8; REC]> {
         let n = self.newest.get()?;
         if seq > n || seq < self.oldest.get() {
             return None;
@@ -192,23 +187,23 @@ impl Ring {
     }
 
     /// Appends a record: `rec`'s seq, magic and CRC are filled in here, its time and body by the caller.
-    pub async fn append<N: Nor>(&self, f: &Flash<N>, rec: &mut [u8; REC as usize]) -> Result<u32> {
+    pub async fn append<N: Nor>(&self, f: &Flash<N>, rec: &mut [u8; REC]) -> Result<u32> {
         let seq = self.newest.get().map_or(0, |n| n + 1);
         let a = self.addr(seq);
         let base = a - a % SECTOR;
-        if (seq % self.cap()).is_multiple_of(PER) {
+        if (seq % self.cap()).is_multiple_of(PER as u32) {
             if !f.blank(base, SECTOR)? {
                 f.erase(base).await?;
             }
             // The sector held the lap before's records seq - cap .. that sector's end.
-            let lap_end = (seq - (seq % self.cap()) % PER + PER).saturating_sub(self.cap());
+            let lap_end = (seq - (seq % self.cap()) % PER as u32 + PER as u32).saturating_sub(self.cap());
             self.oldest.set(self.oldest.get().max(lap_end));
-        } else if !f.blank(a, REC)? {
+        } else if !f.blank(a, REC as u32)? {
             // A torn append this power-on (the flash failed under it): blank that slot only.
             let off = a - base;
             scratch::rewrite(f, base, &|o, piece| {
                 for (i, x) in piece.iter_mut().enumerate() {
-                    if (off..off + REC).contains(&(o + i as u32)) {
+                    if (off..off + REC as u32).contains(&(o + i as u32)) {
                         *x = 0xFF;
                     }
                 }
@@ -218,7 +213,7 @@ impl Ring {
         rec[..4].copy_from_slice(&seq.to_le_bytes());
         rec[8..10].copy_from_slice(&MAGIC);
         let c = self.crc(rec);
-        rec[CRC_AT..].copy_from_slice(&c.to_le_bytes());
+        rec[REC - 2..].copy_from_slice(&c.to_le_bytes());
         f.program(a, &rec[..]).await?;
         if self.newest.get().is_none() {
             self.oldest.set(seq);
@@ -255,6 +250,17 @@ impl Ring {
         self.boot.set(0);
     }
 }
+
+impl Ring<128, 31> {
+    /// The age of record `b` (INBOX-6.1).
+    pub fn ago(&self, b: &[u8; REC as usize], c: Clock) -> u32 {
+        c.ago(u32_at(b, 4), b[CLOCK] == 0, u32_at(b, 0) >= self.boot.get())
+    }
+}
+
+/// Both rings' records must fit before the scratch footer (64 × 63 = 4032 ≤ 4064 bytes).
+const _: () = assert!(REC as usize * PER as usize <= scratch::FOOTER_AT as usize);
+const _: () = assert!(ferrite_core::ftxlog::REC * ferrite_core::ftxlog::PER <= scratch::FOOTER_AT as usize);
 
 fn put<const N: usize>(b: &mut [u8], s: &Buf<N>) {
     let n = s.len().min(b.len());
@@ -849,7 +855,7 @@ mod tests {
     #[test]
     fn a_torn_append_is_blanked_and_its_slot_reused() {
         let f = Flash::new(SimFlash::new());
-        let r = Ring::new(EVENT_LOG.start, EVENT_LOG.end, EVENT_END);
+        let r = Ring::<128, 31>::new(EVENT_LOG.start, EVENT_LOG.end, EVENT_END);
         block(r.mount(&f)).unwrap();
         assert!(r.is_empty() && r.newest_time(&f).is_none());
         assert_eq!(block(r.append(&f, &mut rec(1))), Ok(0));
@@ -862,7 +868,7 @@ mod tests {
         assert!(!r.is_empty());
         assert_eq!((r.len(), r.read(&f, 0).unwrap()[BODY], r.by_seq(&f, 0).unwrap()[BODY]), (2, 3, 1));
         assert!(r.by_seq(&f, 2).is_none(), "not stored yet");
-        let again = Ring::new(EVENT_LOG.start, EVENT_LOG.end, EVENT_END);
+        let again = Ring::<128, 31>::new(EVENT_LOG.start, EVENT_LOG.end, EVENT_END);
         block(again.mount(&f)).unwrap();
         assert_eq!((again.len(), again.read(&f, 0).unwrap()[BODY], again.newest_time(&f)), (2, 3, Some(1_800_000_000)));
     }

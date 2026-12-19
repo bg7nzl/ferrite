@@ -720,7 +720,8 @@ match self.to {
                 rows[1].0 = b"Name";
                 match store.get(num) {
                     Some(c) => {
-                        rows[1].1.set(if c.name().is_empty() { b"(no name)" } else { c.name() });
+                        let n = crate::name_draw::display(&c);
+                        rows[1].1.set(if n.is_empty() { b"(no name)" } else { n });
                         rows[2].0 = b"Zone";
                         rows[2].1.set(store.zone_label(c.zone, b"None", b"?").as_bytes());
                         rows[3].0 = b"Frequency";

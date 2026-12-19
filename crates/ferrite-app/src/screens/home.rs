@@ -1153,18 +1153,42 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
     // Channel mode puts the name first, the frequency small under it (HOME-4); a VFO, a scan or a channel
     // without a name shows the frequency large.
     let name = app.card_name(s, live, cx.store);
+    let name_ch = app.card_chan(s, live, cx.store);
+    let name_empty = match &name_ch {
+        Some(c) => !crate::name_draw::has_name(c),
+        None => name.is_empty(),
+    };
+    let name_key = name_ch.map_or([0u8; 16], |c| c.name);
     if big {
+        // CHANUTF: the size and scroll shift are in the dirty key, so a scrolling name repaints as it moves.
+        let (big_size, big_base, big_shift) = if let Some(c) = name_ch.filter(|_| !name_empty) {
+            let w26 = crate::name_draw::width(&c, cx.store, ferrite_core::name::SIZE_26);
+            let (size, base) = if w26 <= 211 { (ferrite_core::name::SIZE_26, y + 54) } else { (ferrite_core::name::SIZE_22, y + 52) };
+            let total = crate::name_draw::width(&c, cx.store, size);
+            let key = Mix::new().n(p as u32).n(1).h(&c.name[..]).n(total as u32).get();
+            (size, base, app.name_scroll.offset(key, total, 211, app.now))
+        } else {
+            (ferrite_core::name::SIZE_22, y + 52, 0)
+        };
         // HOME-19: the channel's distance and direction right of the small frequency (only under a name)
-        let pl = if name.is_empty() { Buf::new() } else { place(app, s, live, cx.store) };
-        if let Some(clear) = app.dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).h(&pl).get(), name.is_empty()) {
+        let pl = if name_empty { Buf::new() } else { place(app, s, live, cx.store) };
+        if let Some(clear) = app
+            .dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).h(&pl).h(&name_key[..]).n(big_shift as u32).get(), name_empty)
+        {
             redraw_box!(clear, lcd, (15, y + 28, 211, 49, SURFACE), {
-                if name.is_empty() {
+                if name_empty {
                     w::freq(lcd, 15, 226, y + 67, fl, &DIG_46, &DIG_28, FREQ, SUB, SURFACE);
                 } else {
-                    // 26 px when the whole name fits (13 characters), else 22 px (16 always fit).
-                    let nb = name.as_bytes();
-                    let (font, base) = if text4_width(nb, &NAME_26) <= 211 { (&NAME_26, y + 54) } else { (&NAME_22, y + 52) };
-                    w::field(lcd, 15, 211, y + 29, y + 60, base, w::fit(nb, font, 211), &w::st(font, TEXT, SURFACE, Align::Left));
+                    if let Some(c) = name_ch {
+                        ferrite_ui::canvas::banded(lcd, 15, y + 29, 211, 31, SURFACE, |b| {
+                            crate::name_draw::draw(b, 15, y + 29, y + 60, big_base, 211, big_shift, &c, cx.store, big_size, TEXT, SURFACE);
+                        });
+                    } else {
+                        // ch_display 1/2: the number or the frequency as a normal inline string.
+                        let nb = name.as_bytes();
+                        let (font, base) = if text4_width(nb, &NAME_26) <= 211 { (&NAME_26, y + 54) } else { (&NAME_22, y + 52) };
+                        w::field(lcd, 15, 211, y + 29, y + 60, base, w::fit(nb, font, 211), &w::st(font, TEXT, SURFACE, Align::Left));
+                    }
                     let pw = place_field(lcd, 226, y + 61, y + 77, y + 75, pl.as_bytes(), SURFACE);
                     w::freq(lcd, 15, 226 - pw, y + 75, fl, &DIG_17, &DIG_17, SUB, SUB, SURFACE);
                 }
@@ -1219,19 +1243,22 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
         } else if !name.is_empty() {
             right.set(w::freq3(fl).as_bytes());
         }
-        let (x, c) = if name.is_empty() { (130, TEXT) } else { (170, SUB) };
+        let (x, c) = if name_empty { (130, TEXT) } else { (170, SUB) };
         let info = app.dirty(R_INFO + p, Mix::new().h(&right).get());
-        let freq = app.dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).get(), name.is_empty());
+        let freq = app.dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).h(&name_key[..]).get(), name_empty);
         if let Some(clear) = freq {
             // A new layout redraws the row in bands with the right-hand text, which shares it.
             redraw_box!(clear, lcd, (15, y + 25, 211, 24, SURFACE), {
-                if name.is_empty() {
+                if name_empty {
                     w::freq(lcd, 15, 130, y + 45, fl, &DIG_26, &DIG_17, TEXT, SUB, SURFACE);
+                } else if let Some(ch) = name_ch {
+                    // Side small card: 22 px only, truncated (no 15 px fallback, no scroll).
+                    ferrite_ui::canvas::banded(lcd, 15, y + 25, 150, 24, SURFACE, |b| {
+                        crate::name_draw::draw(b, 15, y + 25, y + 49, y + 44, 150, 0, &ch, cx.store, ferrite_core::name::SIZE_22, TEXT, SURFACE);
+                    });
                 } else {
-                    // The 22 px name when it fits beside the frequency, else 15 px bold.
                     let nb = name.as_bytes();
-                    let font = if text4_width(nb, &NAME_22) <= 150 { &NAME_22 } else { &UI_15B };
-                    w::field(lcd, 15, 150, y + 25, y + 49, y + 44, w::fit(nb, font, 150), &w::st(font, TEXT, SURFACE, Align::Left));
+                    w::field(lcd, 15, 150, y + 25, y + 49, y + 44, w::fit(nb, &NAME_22, 150), &w::st(&NAME_22, TEXT, SURFACE, Align::Left));
                 }
                 if clear {
                     w::field(lcd, x, 226 - x, y + 29, y + 47, y + 45, right.as_bytes(), &w::st(&UI_12, c, SURFACE, Align::Right));

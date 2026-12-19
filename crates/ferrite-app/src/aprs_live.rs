@@ -1287,7 +1287,7 @@ impl AprsLive {
             trace(f, &mut b);
             Answer::Text(b)
         } else if is(b"?VER") || is(b"?VER?") {
-            b.push(b"Ferrite ");
+            b.push(b"Cementite ");
             b.push(ferrite_core::VERSION.as_bytes());
             Answer::Text(b)
         } else if starts(b"?APRS") || is(b"?WX?") || is(b"?IGATE?") {
@@ -1690,13 +1690,13 @@ fn position_with(f: &Fix, cfg: &AprsCfg, comment: &[u8], info: &mut [u8], dest: 
     Some(n)
 }
 
-/// APRS-33: our status report, `>Ferrite v0.8.0` (no status text is set on the radio).
+/// APRS-33: our status report, `>Cementite v0.8.0` (no status text is set on the radio).
 fn status_info(info: &mut [u8]) -> Option<usize> {
     let v = ferrite_core::VERSION.as_bytes();
-    let n = 9 + v.len();
+    let n = 11 + v.len();
     let o = info.get_mut(..n)?;
-    o[..9].copy_from_slice(b">Ferrite ");
-    o[9..].copy_from_slice(v);
+    o[..11].copy_from_slice(b">Cementite ");
+    o[11..].copy_from_slice(v);
     Some(n)
 }
 
@@ -3205,7 +3205,7 @@ mod tests {
         let pos = b"=4525.51N/07541.41W[";
         assert_eq!(ask(&a, b"?APRSP", &[], 100), reply(pos));
         assert_eq!(ask(&a, b"?APRS?", &[], 200), reply(pos));
-        let ver = std::format!("Ferrite {}", ferrite_core::VERSION);
+        let ver = std::format!("Cementite {}", ferrite_core::VERSION);
         assert_eq!(ask(&a, b"?APRSS", &[], 300), reply(std::format!(">{ver}").as_bytes()));
         assert_eq!(ask(&a, b"?APRSD", &[], 400), reply(b":VE3KPW-9 :Directs= VE3KPW-9 VE3OCB-7"));
         assert_eq!(ask(&a, b"?APRSH VE3OCB-7", &[], 500), reply(b":VE3KPW-9 :VE3OCB-7 heard 1x, last 8 min ago"));

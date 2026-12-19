@@ -671,8 +671,17 @@ fn power_cuts_during_the_first_format() {
         n
     };
     assert!(total > 10);
-    let used = [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG, SCRATCH_RING];
-    let addr = |i: usize| if i < ferrite_store::sim::LOW { i as u32 } else { ferrite_store::sim::HIGH.start + (i - ferrite_store::sim::LOW) as u32 };
+    let used = [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, FTX_QSO, EVENT_LOG, SCRATCH_RING];
+    let ftx_at = ferrite_store::sim::SimFlash::place(FTX_QSO.start).unwrap();
+    let addr = |i: usize| {
+        if (ftx_at..ftx_at + FTX_QSO.len()).contains(&i) {
+            FTX_QSO.start + (i - ftx_at) as u32
+        } else if i < ferrite_store::sim::LOW {
+            i as u32
+        } else {
+            ferrite_store::sim::HIGH.start + (i - ferrite_store::sim::LOW) as u32
+        }
+    };
     let kept = |i: usize| !used.iter().any(|r| r.contains(&addr(i)));
     assert!(kept(SSB_PATCH.start as usize) && kept(CALIBRATION.start as usize) && kept(MAILBOX.start as usize));
     for cut in [1, 2, total / 3, total / 2, total - 2, total - 1] {

@@ -48,6 +48,10 @@ macro_rules! redraw_box {
 
 pub mod acars;
 pub mod activity;
+pub mod ftx;
+pub mod ftx_rec;
+pub mod ftx_map;
+pub(crate) mod ftx_map_data;
 pub mod advanced;
 pub mod alert;
 pub mod aprs;
@@ -186,6 +190,9 @@ pub enum Screen {
     Sstv(sstv::Sstv),
     /// ACARS messages (chapter 27b, on trial).
     Acars(acars::Acars),
+    /// FT8 monitor (pure receive).
+    Ftx(ftx::Ftx),
+    FtxRecords(ftx_rec::FtxRecords),
 }
 
 /// Runs `$e` with `$s` bound to the screen's state: the one place that lists every variant.
@@ -249,6 +256,8 @@ macro_rules! each {
             Screen::Sat($s) => $e,
             Screen::Sstv($s) => $e,
             Screen::Acars($s) => $e,
+            Screen::Ftx($s) => $e,
+            Screen::FtxRecords($s) => $e,
         }
     };
 }

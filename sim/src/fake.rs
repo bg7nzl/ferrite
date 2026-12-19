@@ -12,7 +12,7 @@ use ferrite_core::path::{Cause, Path, Rx, Sel, Steps};
 use ferrite_core::scan::{Range, Resume, Scan};
 use ferrite_core::txseq::{self, Kind, Req, TxSeq};
 use ferrite_core::watch::{self, BcastTurn, Watch};
-use ferrite_core::msg::{BroadcastCmd, Device, GpsState, LiveAll, ModeLive, RadioCmd, SlotLive, TxLive, XbLive, SCOPE_BARS, XB_COLS};
+use ferrite_core::msg::{BroadcastCmd, Device, GpsState, LiveAll, ModeLive, RadioCmd, SatTxMiss, SlotLive, TxLive, XbLive, SCOPE_BARS, XB_COLS};
 use ferrite_core::txplan::Region;
 use ferrite_core::msg::{CalState, LinkLive, SameDecoded, SelfTest};
 
@@ -74,6 +74,8 @@ enum Fake {
     Sat { up: Freq10 },
     /// ACARS (ACARS-11): the VHF chip on this frequency.
     Acars(Freq10),
+    /// FT8 receive: the dial (10 Hz). Below 24 MHz the report says the SI4732 is the receiver.
+    Ftx { freq: Freq10, tx: bool },
 }
 
 /// Carriers the scope and counter "hear": frequency and level (dBm).
@@ -470,12 +472,21 @@ impl FakeRadio {
             RadioCmd::Crossband(None) => self.set(Fake::Off),
             RadioCmd::SatRx(0) | RadioCmd::AcarsRx(0) => self.set(Fake::Off),
             RadioCmd::AcarsRx(f) => self.set(Fake::Acars(f)),
+            RadioCmd::FtxRx { freq: 0, .. } => self.set(Fake::Off),
+            RadioCmd::FtxRx { freq, .. } => self.set(Fake::Ftx { freq, tx: false }),
+            RadioCmd::FtxTx { audio_hz, .. } => {
+                if let Fake::Ftx { tx, .. } = &mut self.mode {
+                    *tx = audio_hz != 0;
+                }
+            }
             RadioCmd::SatRx(_) if !matches!(self.mode, Fake::Sat { .. }) => self.set(Fake::Sat { up: 0 }),
             RadioCmd::SatUp(f) => {
                 if let Fake::Sat { up } = &mut self.mode {
                     *up = f;
                 }
             }
+            // T2 implements the carrier; nothing to simulate yet.
+            RadioCmd::SatCarrier { .. } => {}
             RadioCmd::DtmfTiming { ms, delay_10ms } => self.dtmf = (ms, delay_10ms),
             RadioCmd::Beep { hz, ms } if !self.live.tx.keyed => {
                 self.beeps += 1;
@@ -544,7 +555,7 @@ impl FakeRadio {
     }
 
     fn set(&mut self, m: Fake) {
-        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. })) {
+        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. }) | (Fake::Ftx { .. }, Fake::Ftx { .. })) {
             self.live.mode = ModeLive::Off;
         }
         self.mode = m;
@@ -627,9 +638,10 @@ impl FakeRadio {
             Fake::XbStopped(stopped) => ModeLive::Xb(XbLive { stopped, ..Default::default() }),
             Fake::Sat { .. } => {
                 let rssi = -97 + ((t * 0.9).sin() * 9.0) as i16;
-                ModeLive::Sat { rssi, open: rssi > -100 }
+                ModeLive::Sat { rssi, open: rssi > -100, tx_done: 0, miss: 0, miss_why: SatTxMiss::None }
             }
             Fake::Acars(freq) => ModeLive::Acars { freq, rssi: -110, open: false },
+            Fake::Ftx { freq, tx } => ModeLive::Ftx { freq, rssi: -105, si4732: freq < 2_400_000, loading: 255, tx, tx_done: 0 },
         };
         // Transmit: speech, the mic level wandering 30-85%.
         if self.live.tx.keyed {

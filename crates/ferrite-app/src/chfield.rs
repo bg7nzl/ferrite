@@ -205,7 +205,7 @@ impl ChField {
             ChField::Flag(bit) => b.set(if c.flags & bit != 0 { b"On" } else { b"Off" }),
             ChField::Scan => b.set(SCAN_TEXT[c.scan() as usize].as_bytes()),
             ChField::Home => b.set(if home == Some(c.num) { b"Yes" } else { b"No" }),
-            ChField::Name => b.set(c.name()),
+            ChField::Name => b.set(crate::name_draw::display(c)),
             ChField::Zone | ChField::Rx | ChField::Tx => {}
         }
     }

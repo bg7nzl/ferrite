@@ -628,7 +628,7 @@ impl Term {
                 return;
             }
             out.put(b"\x1b[0m\x1b[2J\x1b[H");
-            out.put("Ferrite terminal closed. Press Enter to open it again.\r\n".as_bytes());
+            out.put("Cementite terminal closed. Press Enter to open it again.\r\n".as_bytes());
             *self = Term { cols: self.cols, rows: self.rows, ..Term::new() };
             return;
         }

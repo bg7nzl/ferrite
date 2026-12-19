@@ -23,7 +23,7 @@ impl Term {
             if out.room() < 160 {
                 return;
             }
-            out.put(b"\x1b[0m\r\nFerrite ");
+            out.put(b"\x1b[0m\r\nCementite ");
             out.put(version());
             out.put(" terminal: type a command and Enter (help lists them); Ctrl-C leaves.\r\n".as_bytes());
             self.clear = false;

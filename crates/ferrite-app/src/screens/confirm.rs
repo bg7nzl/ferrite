@@ -81,7 +81,7 @@ pub(crate) fn words(ask: Ask) -> (&'static str, Option<Txt>, Txt, &'static str) 
         Ask::ToneTx(_) => ("Set the TX tone too?", None, txt!("The RX tone is already set. BACK leaves TX as it is."), "Set"),
         Ask::AcceptCal => (
             "Use the calibration as it is?",
-            Some(txt!("Ferrite's record of it. It changed since Ferrite first read it: another firmware may have written it.")),
+            Some(txt!("Cementite's record of it. It changed since Cementite first read it: another firmware may have written it.")),
             txt!("The calibration, read only. Each value is checked first: it is used only if all of them pass."),
             "Use it",
         ),
@@ -238,7 +238,7 @@ impl View for Confirm {
                     what.push(l.as_bytes());
                     if let Some(c) = cx.store.get(n) {
                         what.push(" \u{b7} ".as_bytes());
-                        what.push(c.name());
+                        what.push(if c.name_is_ref() { &b"?"[..] } else { c.name() });
                         // The frequency only when it fits whole: a cut-off number is worse than none.
                         let mut full = what;
                         full.push(" \u{b7} ".as_bytes());

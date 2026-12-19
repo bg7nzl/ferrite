@@ -1,6 +1,7 @@
 //! ACARS's side of the UI task (chapter 27b, ACARS-11), beside the SSTV and decode tasks: the DSP task's decoder slot
 //! is ACARS's while the Radio task listens for it ([`ferrite_app::App::acars_decoding`], [`DspCmd::Acars`]); each
 //! frame it decodes comes back on [`ACARS_RX`] and goes into the list.
+#![cfg(feature = "acars")]
 
 use super::dsp::ACARS_RX;
 use crate::chan::DSP;

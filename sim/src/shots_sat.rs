@@ -35,7 +35,9 @@ pub fn run(scale: u32) {
                 radio.cmd(c);
             }
             radio.step(*t as f32 / 1000.0, app.active());
-            app.sat_clock(Some(base + *t / 1000), true, here);
+            // F-01/PM-4: the whole second and its start on this same clock (not the previous frame's `app.now`).
+            app.set_now(*t);
+            app.sat_clock_at(Some((base + *t / 1000, *t - *t % 1000)), true, here);
             dev.clock_min = Some(((base + *t / 1000) / 60 % 1440) as u16);
             app.tick(*t, &radio.live, &store);
             app.render(fb, &radio.live, &dev, &store);

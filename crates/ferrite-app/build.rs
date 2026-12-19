@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 fn main() {
     println!("cargo:rerun-if-changed=src/term/pages.vt");
     println!("cargo:rerun-if-changed=build.rs");
+    world();
     texts();
     if std::env::var_os("CARGO_FEATURE_VT100").is_none() {
         return;
@@ -35,6 +36,27 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out.join("vt_pack.rs"), rs).unwrap();
     std::fs::write(out.join("vt_pack.bin"), &pack).unwrap();
+}
+
+/// The FT8 map's world data (FT8MAP-5, FT8MAP-7, FT8MAP-8): `tools/mkworld.py` reads Natural Earth's land
+/// polygons and writes `OUT_DIR/ft8map_data.rs`; `src/screens/ftx_map_data.rs` includes it.
+fn world() {
+    let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let script = root.join("../../tools/mkworld.py");
+    let src = root.join("../../assets/world/ne_110m_land.geojson");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ft8map_data.rs");
+    println!("cargo:rerun-if-changed={}", script.display());
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    let status = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--src")
+        .arg(&src)
+        .arg("--out")
+        .arg(&out)
+        .status()
+        .unwrap_or_else(|e| panic!("FT8 map data: could not run python3 ({}): {e}", script.display()));
+    assert!(status.success(), "FT8 map data: {} failed ({status})", script.display());
 }
 
 /// The opcodes (`term/tpl.rs` matches on these names).

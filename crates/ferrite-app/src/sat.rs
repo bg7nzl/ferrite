@@ -42,8 +42,8 @@ pub const TOAST_MS: u32 = 8_000;
 /// What the App keeps for satellite mode (about 60 bytes; the passes are the source's).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SatUi {
-    /// UTC seconds and the App's clock (ms) when they were given; whether from GPS (else by hand or Console:
-    /// SAT-5's "time ±1 min").
+    /// UTC whole seconds and the App's monotonic clock (ms) at which that second began; whether from GPS (else by
+    /// hand or Console: SAT-5's "time ±1 min"). The second field is the anchor, not the update time (audit F-01).
     pub utc: Option<(u32, u32)>,
     pub by_gps: bool,
     /// The observer: latitude and longitude in 1e-7 degree, height in metres (SAT-5).
@@ -92,8 +92,25 @@ impl App {
 
     /// The clock and the position, every tick (SAT-5): UTC seconds (None without a time source), whether that
     /// came from GPS, and the GPS fix or the fixed position (latitude, longitude in 1e-7°, height in m).
+    ///
+    /// This binds a whole UTC second to the App's current clock: only for an explicit set with no sub-second
+    /// phase of its own (a manual/Console time, or a test). The GPS path uses [`App::sat_clock_at`] so that the
+    /// anchor is the start of the reported second, not the moment the whole second happened to be read.
     pub fn sat_clock(&mut self, utc: Option<u32>, by_gps: bool, here: Option<(i32, i32, i32)>) {
         self.sat.utc = utc.map(|u| (u, self.now));
+        self.sat.by_gps = by_gps;
+        self.sat.here = here;
+    }
+
+    /// The clock and the position with the sub-second phase kept (SAT-5, audit F-01): `utc` is the whole second
+    /// and the App's monotonic clock (ms) at which that second began. Repeated updates of the same second leave
+    /// the anchor where it was, so a house update cannot shift the phase; a new second is taken as given (a real
+    /// re-sync is an explicit correction).
+    pub fn sat_clock_at(&mut self, utc: Option<(u32, u32)>, by_gps: bool, here: Option<(i32, i32, i32)>) {
+        self.sat.utc = match (self.sat.utc, utc) {
+            (Some((was_sec, was_at)), Some((sec, _))) if sec == was_sec => Some((was_sec, was_at)),
+            (_, new) => new,
+        };
         self.sat.by_gps = by_gps;
         self.sat.here = here;
     }
@@ -359,7 +376,7 @@ impl App {
 
 /// The simulator's and bench builds' satellites: data.ferritefw.dev's fixture (CelesTrak elements of Oct 31,
 /// 2026, SatNOGS transponders; CC BY-SA 4.0), as Console would send them; SO-50's arming tone added (SAT-10).
-pub fn sample() -> [Sat; 4] {
+pub fn sample() -> [Sat; 5] {
     use ferrite_core::sat::{tle, Kind, Transponder as T};
     let el = |a: &[u8], b: &[u8]| tle::parse(a, b).unwrap_or_default();
     let name = |n: &[u8]| {
@@ -420,6 +437,19 @@ pub fn sample() -> [Sat; 4] {
             ntp: 1,
             ..Default::default()
         },
+        // RS-44 (RADIOSPUTNIK): the FT4 downlink this screen listens to. The transponder (not the CW
+        // beacon): uplink centred 145.965 MHz, downlink centred 435.640 MHz (145.965 + 435.640 = 581.605).
+        Sat {
+            id: 44_909,
+            name: name(b"RS-44"),
+            el: el(
+                b"1 44909U 19096E   26304.50000000  .00000050  00000+0  28000-4 0  9995",
+                b"2 44909  82.5200 120.0000 0012000  90.0000 270.0000 12.60000000 30000",
+            ),
+            tps: [tp(14_596_500, 43_564_000, 0, Kind::Voice), none, none, none, none],
+            ntp: 1,
+            ..Default::default()
+        },
     ]
 }
 
@@ -432,17 +462,17 @@ pub const SIM_DECL: i16 = -130;
 
 /// The sample in RAM, its choices with it (the App's tests; the simulator's `--sats` fixture), predicted on the
 /// host as on the radio (SAT-6). The simulator itself keeps its satellites in its store, as the radio does.
-pub struct SimSats(pub [Sat; 4], core::cell::Cell<[Option<Prefs>; 4]>);
+pub struct SimSats(pub [Sat; 5], core::cell::Cell<[Option<Prefs>; 5]>);
 
 impl SimSats {
-    pub fn new(list: [Sat; 4]) -> SimSats {
-        SimSats(list, core::cell::Cell::new([None; 4]))
+    pub fn new(list: [Sat; 5]) -> SimSats {
+        SimSats(list, core::cell::Cell::new([None; 5]))
     }
 }
 
 impl ferrite_core::sat::SatSource for SimSats {
     fn count(&self) -> u8 {
-        4
+        self.0.len() as u8
     }
     fn get(&self, i: u8) -> Option<Sat> {
         self.0.get(i as usize).copied()
