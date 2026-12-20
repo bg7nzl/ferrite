@@ -249,18 +249,18 @@ impl View for Browse {
                         let mut h = Buf::<20>::new();
                         let _ = uwrite!(h, "Slot {}", w::LETTERS[app.active as usize] as char);
                         app.go_home();
-                        return app.show_toast(h.as_bytes(), c.name(), false);
+                        return app.show_toast(h.as_bytes(), crate::name_draw::display(&c), false);
                     }
                     5 => {
                         store.data().request(Op::Skip(c.num, !c.skip()));
-                        app.show_toast(c.name(), if c.skip() { b"back in scans" } else { b"skipped in scans" }, false);
+                        app.show_toast(crate::name_draw::display(&c), if c.skip() { b"back in scans" } else { b"skipped in scans" }, false);
                         s.mode = Mode::List;
                     }
                     6 => {
                         // Decision 63: hidden from the lists, unless they show hidden ones.
                         let hide = c.flags & FLAG_HIDDEN == 0;
                         store.data().request(Op::Hide(c.num, hide));
-                        app.show_toast(c.name(), if hide { b"hidden from the lists" } else { b"shown in the lists" }, false);
+                        app.show_toast(crate::name_draw::display(&c), if hide { b"hidden from the lists" } else { b"shown in the lists" }, false);
                         s.mode = Mode::List;
                     }
                     _ => {
@@ -275,7 +275,7 @@ impl View for Browse {
                 if z != c.zone && !store.zone_room(z, c.num) {
                     app.show_toast(b"Zone full", b"256 channels at most", false); // CHAN-35
                 } else if z != c.zone && store.data().request(Op::Move(c.num, z)) {
-                    app.show_toast(c.name(), zone_name(store, z).as_bytes(), false);
+                    app.show_toast(crate::name_draw::display(&c), zone_name(store, z).as_bytes(), false);
                 }
                 s.mode = Mode::List;
                 s.cur.top = s.cur.sel;
@@ -288,7 +288,7 @@ impl View for Browse {
                 if n != c.num && !store.data().request(Op::Renumber(c.num, n)) {
                     return app.show_toast(l.as_bytes(), b"is taken", false);
                 }
-                app.show_toast(c.name(), l.as_bytes(), false);
+                app.show_toast(crate::name_draw::display(&c), l.as_bytes(), false);
                 s.mode = Mode::List;
                 s.cur.top = s.cur.sel;
             }
@@ -413,15 +413,16 @@ impl View for Browse {
                     let _ = uwrite!(sub, " \u{b7} {}", MODES[c.cfg.mode as usize % MODES.len()]);
                 }
                 let r = Row2 {
-                    title: c.name(),
+                    title: if c.name_is_ref() { b"?".as_slice() } else { c.name() },
                     right: right.as_bytes(),
                     arrow: db.map(|d| Some(d.1)),
                     sub: sub.as_bytes(),
                     sub_right: if c.skip() { b"skip" } else { b"" },
                     selected: i == self.cur.sel,
+                    channel: Some(c),
                     ..Row2::default()
                 };
-                app.row2(lcd, row, &r);
+                app.row2_name(lcd, row, &r, store);
             }
         });
         app.rows_end(lcd, rows, ROWS2, ROW2_H);
@@ -472,7 +473,7 @@ fn play(app: &mut App, c: Channel) {
         super::entry::tune_vfo(app, app.active, f as Freq10 * 1000);
     }
     app.back();
-    app.show_toast(c.name(), b"", false);
+    app.show_toast(crate::name_draw::display(&c), b"", false);
 }
 
 /// The active slot onto the channel, at its place in its zone.
@@ -567,7 +568,7 @@ fn actions(app: &mut App, lcd: &mut impl Panel, store: &impl ChannelStore, b: Br
     };
     let mut l = Buf::<32>::new();
     chan_label(c.num, &mut l);
-    app.list_head(lcd, c.name(), l.as_bytes());
+    app.list_head(lcd, crate::name_draw::display(&c), l.as_bytes());
     for (i, (name, _)) in ACTIONS.iter().enumerate() {
         let mut v = Buf::<20>::new();
         match i {

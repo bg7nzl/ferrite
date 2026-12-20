@@ -67,6 +67,8 @@ pub struct Nmea {
     used_bds: u64,
     /// GSA sentences seen since the last GGA: the masks are rebuilt each second.
     gsa_since_gga: u8,
+    /// GGA fixes in a row without an RMC: waits for RMC's speed first, falls back on the second GGA if none comes.
+    gga_fixes: u8,
     line: [u8; LINE],
     len: u8,
     in_sentence: bool,
@@ -184,6 +186,7 @@ impl Nmea {
             used_gps: 0,
             used_bds: 0,
             gsa_since_gga: 0,
+            gga_fixes: 0,
             line: [0; LINE],
             len: 0,
             in_sentence: false,
@@ -250,6 +253,17 @@ impl Nmea {
         self.len >= 5 && self.line[2..5] == *b"GGA"
     }
 
+    /// The last sentence was an RMC (any talker): the end of a second's report, carrying speed, course and date.
+    pub fn last_is_rmc(&self) -> bool {
+        self.len >= 5 && self.line[2..5] == *b"RMC"
+    }
+
+    /// The fix on this sentence completes a report for the power manager: RMC (with speed over ground), or a
+    /// second GGA fix in a row from a module that sends no RMC.
+    pub fn fix_complete(&self) -> bool {
+        self.has_fix() && (self.last_is_rmc() || self.last_is_gga() && self.gga_fixes >= 2)
+    }
+
     /// Forget the fix (the module was powered off, GPS-1): the next one starts from nothing.
     pub fn reset(&mut self) {
         *self = Nmea { sentences: self.sentences, checksum_errors: self.checksum_errors, overlong: self.overlong, ..Nmea::new() };
@@ -276,10 +290,14 @@ impl Nmea {
                     if let (Some(f), Some(g)) = (field(body, 4), field(body, 5)) {
                         coord(f, g, &mut self.lon_e7);
                     }
+                    self.gga_fixes = self.gga_fixes.saturating_add(1);
+                } else {
+                    self.gga_fixes = 0;
                 }
                 self.gsa_since_gga = 0;
             }
             b"RMC" => {
+                self.gga_fixes = 0;
                 if let Some(v) = num(body, 1, 0) {
                     self.utc_hms = v as u32;
                 }
@@ -504,11 +522,18 @@ mod tests {
     fn last_sentence() {
         let mut n = Nmea::new();
         feed(&mut n, &FIX_SECOND[..1]);
-        assert!(n.last_is_gga());
+        assert!(n.last_is_gga() && !n.last_is_rmc() && !n.fix_complete(), "GGA waits for RMC's speed");
         assert!(n.last().starts_with(b"GNGGA,143210.000,") && n.last()[n.last().len() - 3] == b'*');
+        feed(&mut n, &FIX_SECOND[1..10]);
+        assert!(n.last_is_rmc() && n.fix_complete(), "RMC completes the fix with speed");
         feed(&mut n, &FIX_SECOND[1..2]);
         assert!(!n.last_is_gga());
         assert!(n.last().starts_with(b"GNGLL,"));
+        n.reset();
+        feed(&mut n, &FIX_SECOND[..1]);
+        assert!(!n.fix_complete());
+        feed(&mut n, &FIX_SECOND[..1]);
+        assert!(n.fix_complete(), "a module without RMC still completes on the second GGA");
     }
 
     /// Sends `s` as it is (no checksum added).

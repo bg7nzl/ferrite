@@ -606,7 +606,7 @@ impl View for Transmit {
             t.push(w::freq3(sl.freq()).as_bytes());
             t.push(" \u{b7} ".as_bytes());
             match sl.ch.filter(|_| sl.on_channel()) {
-                Some(c) => t.push(c.name()),
+                Some(c) => t.push(crate::name_draw::display(&c)),
                 None => t.push(band_name(sl.freq()).as_bytes()),
             }
             t
@@ -767,7 +767,7 @@ impl View for TxRefused {
                         b"Turn the radio off and on. The check:".as_slice(),
                     ),
                     (_, CalState::CrcMismatch) => (
-                        Buf::from(b"Transmit is locked: the calibration changed since Ferrite first read it.".as_slice()),
+                        Buf::from(b"Transmit is locked: the calibration changed since Cementite first read it.".as_slice()),
                         b"OK on About uses it as it is, if it checks out:".as_slice(),
                     ),
                     _ => (Buf::from(b"Transmit is locked: a calibration or hardware check failed.".as_slice()), b"Which check failed:".as_slice()),
@@ -779,7 +779,7 @@ impl View for TxRefused {
                 more = b"OK sets it, on its own page:";
             }
             Refusal::RxOnlyBuild => {
-                a.set(b"This build of Ferrite has no transmit code.");
+                a.set(b"This build of Cementite has no transmit code.");
                 more = b"Flash a transmit build. The version:";
             }
             Refusal::ReceiveOnlyHere => {

@@ -81,7 +81,7 @@ fn command_line_only() {
     let s = r.send(b"ch 1x\x7f2\r");
     assert!(s.contains("ch 12 \""), "Backspace edits the line: {s:?}");
     let s = r.send(b"\x03");
-    assert!(s.contains("Ferrite terminal closed"), "{s:?}");
+    assert!(s.contains("Cementite terminal closed"), "{s:?}");
     assert!(!r.term.on());
 }
 

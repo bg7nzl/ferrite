@@ -18,7 +18,7 @@ use ferrite_sim::simcore::Event;
 #[test]
 fn first_run_setup() {
     let mut r = Radio::blank();
-    r.expect_screen("Setup").expect_text("1 of 8").expect_text("Welcome to Ferrite");
+    r.expect_screen("Setup").expect_text("1 of 8").expect_text("Welcome to Cementite");
     r.run("press OK; expect text \"2 of 8\"; expect text \"Your callsign\"");
     r.run("press OK; expect text \"3 of 8\"; expect text \"United States\"; expect text \"Other\"");
     r.run("press OK; expect text \"4 of 8\""); // Canada: first in the list
@@ -597,4 +597,33 @@ fn vfo_fm_survives_slot_switch_and_power_cycle() {
     assert_eq!(r.sim.app().slot(0).vfo, mhz(145) + 50_000);
     r.run("press RIGHT; wait 300ms; press LEFT; wait 500ms");
     assert_eq!(mode(&r), (true, 1), "a band change brings the band's NFM (NAV-2)");
+}
+
+/// PM-4/PM-5 (audit F-01): the simulator's clock stays on one continuous UTC anchor across a second: every frame's
+/// `utc_clock` matches the injected sequence to the millisecond, so the FT4 slot phase advances a frame at a time
+/// instead of re-binding the whole second to the previous `app.now` (which stuttered within a second).
+#[test]
+fn pre_f01_sim_clock_keeps_subsecond_phase_across_a_second() {
+    use ferrite_app::chan::ChannelStore;
+    let mut r = Radio::new();
+    let base = 1_700_000_000u64;
+    r.sim.set_clock(base);
+    let t0 = r.t;
+    let mut prev = None;
+    let mut crossed = false;
+    for _ in 0..30 {
+        r.wait(100);
+        let (sec, ms) = ferrite_app::ftx::utc_clock(r.sim.app(), r.sim.store().data());
+        let got = u64::from(sec) * 1000 + u64::from(ms);
+        let want = base * 1000 + u64::from(r.t - t0);
+        assert_eq!(got, want, "sim UTC at {} ms", r.t - t0);
+        let phase = ferrite_core::ftx_ft4::slot_phase(got);
+        assert_eq!(phase.elapsed_ms as u64, got % 7_500);
+        if let Some(p) = prev {
+            assert_eq!(got - p, 100, "a frame stutter at {} ms", r.t - t0);
+        }
+        crossed |= got / 1000 > prev.map_or(0, |p: u64| p / 1000);
+        prev = Some(got);
+    }
+    assert!(crossed, "the walk crossed a whole second");
 }

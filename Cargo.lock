@@ -364,6 +364,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "esftx"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef2f5635e5a5743472425529f8eb4797857310317a406dcf81038228bd2706f"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -410,6 +416,7 @@ dependencies = [
 name = "ferrite-app"
 version = "0.9.10"
 dependencies = [
+ "esftx",
  "ferrite-core",
  "ferrite-fuzzkit",
  "ferrite-ui",
@@ -427,6 +434,7 @@ version = "0.9.10"
 name = "ferrite-core"
 version = "0.9.10"
 dependencies = [
+ "esftx",
  "ferrite-fuzzkit",
  "miniz_oxide 0.8.9",
  "serde_json",
@@ -497,6 +505,7 @@ dependencies = [
 name = "ferrite-sim"
 version = "0.9.10"
 dependencies = [
+ "esftx",
  "ferrite-app",
  "ferrite-core",
  "ferrite-store",

@@ -178,8 +178,8 @@ fn ram_is_small() {
     // times, 20 bytes) and your own ACARS frequency picked (ACARS-3.2: 4 bytes; the list stays in flash), 24, to 2416;
     // the newest page's capcode's name for C's card (DEC-24.1: 13 bytes; the names stay in flash), 24 with padding,
     // to 2440; the active channel's place on home, found once, not per frame (HOME-19: 12 bytes), 16 with padding,
-    // to 2456
-    assert!(n <= 2456, "App is {n} bytes");
+    // to 2460 (FT8 pending byte, +4 with padding)
+    assert!(n <= 2460, "App is {n} bytes");
     let s = core::mem::size_of::<crate::settings::Settings>();
     std::println!("Settings: {s} bytes");
     assert!(s <= 512, "Settings is {s} bytes");
@@ -701,7 +701,7 @@ fn every_destination_draws() {
         }
     }
     let ids: std::collections::BTreeSet<_> = ALL.iter().map(|d| d.info().2).collect();
-    assert_eq!(ids.len(), 68, "one inventory ID per destination (B26 ACARS: decision 454; B25 SSTV: decision 403; B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C3b traffic: APRS-59; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
+    assert_eq!(ids.len(), 69, "one inventory ID per destination (B27 FT8; B26 ACARS: decision 454; B25 SSTV: decision 403; B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C3b traffic: APRS-59; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
 }
 
 mod group_a;
@@ -1117,6 +1117,12 @@ mod aprs_text;
 mod sat;
 /// ACARS's screen (chapter 27b, on trial).
 mod acars;
+/// FT8 pure receive (MENU 0 4 6).
+mod ftx;
+
+/// The satellite link's pure frequency and Doppler math.
+mod ftx_sat;
+mod ftx_map;
 /// PTT during an SSTV picture going out (SSTV-5.6, TX-24.2).
 mod sstv_ptt;
 /// Power on reopens the tool open at power off (BOOT-19).

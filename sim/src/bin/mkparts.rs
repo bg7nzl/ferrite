@@ -34,6 +34,12 @@ fn main() {
     std::fs::write(out.join(file), &air).unwrap();
     let _ = write!(json, ",\n  {{\"file\": \"{file}\", \"magic\": \"FAIR\", \"addr\": {}, \"max\": {}}}\n", slot.start, slot.len());
     println!("{file}: {} bytes ({} airlines), at 0x{:06X}, {} KB slot", air.len(), ferrite_core::airlines::check_table(&air).unwrap_or(0), slot.start, slot.len() >> 10);
+    // The FTX world map: no build header, the same bytes for every build.
+    let map = ferrite_sim::parts::ftx_map();
+    let (file, slot) = (ferrite_core::ftx_map::FILE, ferrite_core::layout::FTX_MAP);
+    std::fs::write(out.join(file), &map).unwrap();
+    let _ = write!(json, ",\n  {{\"file\": \"{file}\", \"magic\": \"FMAP\", \"addr\": {}, \"max\": {}}}\n", slot.start, slot.len());
+    println!("{file}: {} bytes, at 0x{:06X}, {} KB slot", map.len(), slot.start, slot.len() >> 10);
     json.push_str("]\n");
     std::fs::write(out.join("parts.json"), json).unwrap();
 }

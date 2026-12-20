@@ -282,7 +282,7 @@ impl View for ScanLists {
                                 let mut l = Buf::<32>::new();
                                 crate::slot::chan_label(c.num, &mut l);
                                 let _ = uwrite!(sub, "{} \u{b7} ", Txt(l.as_bytes()));
-                                sub.push(c.name());
+                                sub.push(if c.name_is_ref() { &b"?"[..] } else { c.name() });
                             }
                             None => sub.set(crate::slot::band_name(f).as_bytes()),
                         }

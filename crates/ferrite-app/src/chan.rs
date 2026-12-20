@@ -37,7 +37,7 @@ pub const MAX_ZONES: ZoneId = 512;
 pub const ZONE_CAP: u16 = 256;
 
 /// One channel: what home and edit-in-place show of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Channel {
     /// 0-999, shown as 1-1000 ("CH 012" is number 11).
     pub num: u16,
@@ -111,7 +111,22 @@ impl ChanWrite {
 }
 
 impl Channel {
+    /// Whether the 16-byte name field is a v3 name-pool pointer.
+    pub fn name_is_ref(&self) -> bool {
+        self.name[0] == ferrite_core::name::NAME_REF_TAG
+    }
+
+    /// The v3 pointer, if this channel has one (a malformed pointer is still a pointer and draws `?`).
+    pub fn name_ref(&self) -> Option<ferrite_core::name::NameRef> {
+        ferrite_core::name::NameRef::from_bytes(&self.name)
+    }
+
+    /// The inline v2 name (empty for a v3 pointer). Callers that draw names use [`ChannelStore`]'s name helpers
+    /// for a v3 pointer.
     pub fn name(&self) -> &[u8] {
+        if self.name_is_ref() {
+            return &[];
+        }
         let n = self.name.iter().position(|&c| c == 0).unwrap_or(16);
         &self.name[..n]
     }
@@ -301,6 +316,48 @@ pub trait ChannelStore {
 
     /// The active slot is on this channel: used once when it changes to it, not every time it is looked at.
     fn tuned(&self, _num: u16) {}
+
+    /// CHANUTF: whether a v3 name-pool pointer resolves (the pool mark is clear, the record header and CRC are
+    /// good). False for a store without a pool (RAM tests), which draws `?` for v3 names.
+    fn name_valid(&self, _r: &ferrite_core::name::NameRef) -> bool {
+        false
+    }
+
+    /// CHANUTF: glyph `i` of a v3 name's pool record.
+    fn name_glyph(&self, _r: &ferrite_core::name::NameRef, _i: u16, _out: &mut ferrite_core::name::GlyphRef) -> bool {
+        false
+    }
+
+    /// CHANUTF: one size of a packed glyph from the font pack (`size` is [`ferrite_core::name::SIZE_26`] etc.).
+    fn glyph(&self, _id: u16, _size: u8, _out: &mut ferrite_core::name::GlyphBuf) -> bool {
+        false
+    }
+
+    /// CHANUTF: one `NAME_POOL` chunk (index 0 erases the pool first). False when the store has no room.
+    fn name_pool_write(&self, _idx: u16, _rec: &[u8]) -> bool {
+        true
+    }
+
+    /// CHANUTF: one `FONT_PACK` chunk (index 0 erases `FONTS` first). False when the store has no room.
+    fn font_pack_write(&self, _idx: u16, _rec: &[u8]) -> bool {
+        true
+    }
+
+    /// CHANUTF: the 16-byte name-pool maintenance mark (or all zeroes to clear it).
+    fn name_mark_write(&self, _rec: &[u8]) -> bool {
+        true
+    }
+
+    /// CHANUTF: read one 200-byte chunk of the name pool (`kind` 0) or the glyph pack (`kind` 1); false when the
+    /// store can't (a RAM test store) or the index is past the region.
+    fn name_chunk_read(&self, _kind: u8, _idx: u16, _out: &mut [u8]) -> bool {
+        false
+    }
+
+    /// CHANUTF: the 16-byte name-pool maintenance mark (`READ` of `what::NAME_MARK`).
+    fn name_mark_read(&self, _out: &mut [u8; 16]) -> bool {
+        false
+    }
 
     /// The other records the screens list (event log, APRS, GPS, scan lists): see [`crate::data`].
     fn data(&self) -> &dyn Data {

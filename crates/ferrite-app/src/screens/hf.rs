@@ -462,7 +462,7 @@ pub fn recall(app: &mut App, c: &crate::chan::Channel) {
     let mut l = Buf::<32>::new();
     crate::slot::chan_label(c.num, &mut l);
     l.push(b" ");
-    l.push(c.name());
+    l.push(crate::name_draw::display(c));
     app.show_toast(b"HF mode", l.as_bytes(), false);
 }
 

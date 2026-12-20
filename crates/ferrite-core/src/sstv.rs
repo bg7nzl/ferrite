@@ -209,12 +209,12 @@ fn text_at(text: &[u8], x0: i32, y0: i32, scale: i32, x: i32, y: i32) -> bool {
     glyph(text[ci as usize])[(dy / scale) as usize] >> (4 - col) & 1 != 0
 }
 
-/// The test card (SSTV-6), 320 x 256: colour bars over the top, the callsign large in white on black, "FERRITE"
+/// The test card (SSTV-6), 320 x 256: colour bars over the top, the callsign large in white on black, "CEMENTITE"
 /// and a grey ramp under it. `call` is 0-padded ("NO CALL" when empty).
 /// The test card's tables: named statics, as the DSP task reads them for every sample (slowcheck).
 static BARS: [(u8, u8, u8); 8] = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)];
 static NO_CALL: [u8; 7] = *b"NO CALL";
-static FERRITE: [u8; 7] = *b"FERRITE";
+static NAME: [u8; 9] = *b"CEMENTITE";
 
 pub fn test_card(x: usize, y: usize, call: &[u8]) -> (u8, u8, u8) {
     let (xi, yi) = (x as i32, y as i32);
@@ -230,7 +230,7 @@ pub fn test_card(x: usize, y: usize, call: &[u8]) -> (u8, u8, u8) {
             if text_at(call, (WIDTH as i32 - w) / 2, 80, scale, xi, yi) {
                 return (255, 255, 255);
             }
-            let f = &FERRITE;
+            let f = &NAME;
             if text_at(f, (WIDTH as i32 - (f.len() as i32 * 18 - 3)) / 2, 160, 3, xi, yi) {
                 return (255, 140, 0);
             }

@@ -55,6 +55,24 @@ pub fn airlines() -> Vec<u8> {
     out
 }
 
+/// The FTX world map: `tools/mkworld.py --bin`, the `.ffw`'s `ftx-map.bin` at [`ferrite_core::layout::FTX_MAP`].
+/// Its own header (magic `FMAP`, CRC), the same for every build.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ftx_map() -> Vec<u8> {
+    static MAP: OnceLock<Vec<u8>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let out = std::env::temp_dir().join(format!("ferrite-ftx-map-{}.bin", std::process::id()));
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/mkworld.py");
+        let status = std::process::Command::new("python3").arg(&script).arg("--bin").arg(&out).status().expect("python3");
+        assert!(status.success(), "mkworld.py --bin");
+        let b = std::fs::read(&out).expect("ftx-map.bin");
+        let _ = std::fs::remove_file(&out);
+        assert!(ferrite_core::ftx_map::check_file(&b), "ftx-map.bin");
+        b
+    })
+    .clone()
+}
+
 /// The chip's parts: each part's file at its address.
 static CHIP: OnceLock<Vec<(u32, Vec<u8>)>> = OnceLock::new();
 

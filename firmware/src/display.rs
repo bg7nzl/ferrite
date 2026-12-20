@@ -18,9 +18,14 @@ impl Panel for Screen {
         self.0.window(x0 as u16, y0 as u16, (x1 - x0 + 1) as u16, (y1 - y0 + 1) as u16);
     }
     fn push(&mut self, color: u16, count: u32) {
+        // A whole map draw stays inside one UI poll, and the watchdog is fed only when that poll returns.
+        // A draw longer than the watchdog resets the radio mid-screen. Feeding here keeps a draw that is
+        // still writing pixels alive; a draw that stops writing still runs the watchdog out.
+        crate::hal::wdt::feed();
         self.0.repeat(color, count)
     }
     fn push_buf(&mut self, px: &[u16]) {
+        crate::hal::wdt::feed();
         self.0.pixels(px)
     }
     /// SCOPE-14: a key or knob step waiting in the input channel.

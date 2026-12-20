@@ -403,6 +403,51 @@ pub trait Gfx: Panel {
         w
     }
 
+    /// A 4-bit run-length glyph from the user font pack (`CHANNEL_UTF8.md`): w×h at (x, y), the rows decoded from
+    /// `bits` as [`crate::font4::rle_row`]. Clips to the screen/band (and the current drawing window).
+    fn glyph_mask(&mut self, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: u16, bg: u16) {
+        if w <= 0 || h <= 0 || w > 64 {
+            return;
+        }
+        if let Some(r) = self.rec() {
+            r.glyph(x, y, w, h, bits, fg, bg);
+            return;
+        }
+        let (x0, x1) = (x.max(0), (x + w).min(W));
+        let (r0, r1) = self.rows();
+        let (y0, y1) = (y.max(r0), (y + h).min(r1));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let bg = crate::theme::map_bg(bg);
+        let fg = crate::theme::ink_on(crate::theme::map(fg), bg);
+        let mut lut = [0u16; 16];
+        for (a, v) in lut.iter_mut().enumerate() {
+            *v = blend(bg, fg, a as u8);
+        }
+        let mut row = [0u8; 64];
+        let mut pos = 0usize;
+        self.window(x0, y0, x1 - 1, y1 - 1);
+        self.mask_hint(x0, y0, x1 - 1, y1 - 1, fg);
+        if self.text_only() {
+            return;
+        }
+        let mut line = [0u16; W as usize];
+        let n = (x1 - x0) as usize;
+        for gy in 0..h {
+            crate::font4::rle_row(bits, &mut pos, w as usize, &mut row[..w as usize]);
+            let yy = y + gy;
+            if !(y0..y1).contains(&yy) {
+                continue;
+            }
+            for col in x0..x1 {
+                let k = (col - x) as usize;
+                line[(col - x0) as usize] = lut[row[k] as usize];
+            }
+            self.push_buf(&line[..n]);
+        }
+    }
+
     /// Left draws from x, Right ends at x, Center centres the visible ink on x.
     fn text4_aligned(&mut self, x: i32, baseline: i32, align: Align, s: &[u8], f: &'static Font4, fg: u16, bg: u16) -> i32 {
         let w = text4_width(s, f);

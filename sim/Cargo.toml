@@ -33,7 +33,7 @@ bench = ["ferrite-core/bench", "ferrite-app/bench"]
 
 [dependencies]
 ferrite-core.workspace = true
-ferrite-app = { workspace = true, features = ["vt100", "line-cmds"] }
+ferrite-app = { workspace = true, features = ["vt100", "line-cmds", "acars"] }
 ferrite-ui = { workspace = true, features = ["std"] }
 ferrite-store = { workspace = true, features = ["std"] }
 
@@ -47,6 +47,7 @@ libc = "0.2"
 # The end-to-end tests note text the drawing cut off (ferrite-ui's `clipcheck`; not in the sims or the radio).
 [dev-dependencies]
 ferrite-ui = { workspace = true, features = ["std", "clipcheck"] }
+esftx.workspace = true
 
 [lints]
 workspace = true

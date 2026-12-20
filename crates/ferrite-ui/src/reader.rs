@@ -20,12 +20,12 @@ pub const BAR_W: i32 = W - 2 * BAR_X;
 pub const BAR_H: i32 = 8;
 const STATUS_Y: i32 = BAR_Y + 32;
 
-pub const TITLE: &[u8] = b"Ferrite Console";
+pub const TITLE: &[u8] = b"Cementite Console";
 pub const BIG: [&[u8]; 2] = [b"Backing up", b"your radio"];
 pub const SMALL: [&[u8]; 2] = [b"Keep the cable in.", b"Don't turn it off."];
 /// Before Console asks for the backup screen (the reader just started).
 pub const WAIT_BIG: [&[u8]; 2] = [b"Backup", b"reader"];
-pub const WAIT_SMALL: [&[u8]; 2] = [b"Waiting for", b"Ferrite Console."];
+pub const WAIT_SMALL: [&[u8]; 2] = [b"Waiting for", b"Cementite Console."];
 pub const DONE: &[u8] = b"Read and checked";
 
 /// What the bar shows: the read (`fdump`), then the radio's own CRC of the chip (`flashcrc`).

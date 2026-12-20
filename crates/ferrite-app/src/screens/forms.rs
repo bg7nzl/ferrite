@@ -5,7 +5,7 @@
 
 use super::shared::*;
 use super::Cx;
-use crate::chan::ChannelStore;
+use crate::chan::{Channel, ChannelStore};
 use crate::slot::{band_name, chan_label, mode_chip};
 use crate::App;
 use ferrite_ui::assets::*;
@@ -95,6 +95,62 @@ pub(crate) fn field_box(lcd: &mut impl Panel, x: i32, y: i32, w_: i32, h: i32, l
         let vw = lcd.text4_rows(vx, vb, v, &UI_12B, TEXT, bg, vb - 15, vb + 4);
         if cursor {
             lcd.fill(vx + vw + 1, vb - 12, 7, 15, TEXT);
+        }
+        lcd.frame_r(x, y, w_, h, 2, border);
+    });
+}
+
+/// CHANUTF: a field box whose value is a channel name (inline or v3 glyphs), shifted by `shift` pixels for a long
+/// name. Same box, label and cursor as [`field_box`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn field_box_channel(
+    lcd: &mut impl Panel,
+    x: i32,
+    y: i32,
+    w_: i32,
+    h: i32,
+    label: &[u8],
+    c: &Channel,
+    store: &impl ChannelStore,
+    focused: bool,
+    cursor: bool,
+    shift: i32,
+) {
+    let (bg, border) = if focused { (FOCUS, BLUE) } else { (BG, LINE) };
+    let lc = if focused { BLUE } else { SUB };
+    ferrite_ui::canvas::banded(lcd, x, y, w_, h, BG, |lcd| {
+        lcd.fill_r(x, y, w_, h, 2, bg);
+        let two = h >= 36 && !label.is_empty();
+        let (vx, vb) = if two {
+            lcd.text4_rows(x + 8, y + 15, label, &UI_12, lc, bg, y + 2, y + 18);
+            (x + 8, y + h - 10)
+        } else if label.is_empty() {
+            (x + 8, y + h / 2 + 5)
+        } else {
+            (x + 14 + lcd.text4_rows(x + 8, y + h / 2 + 5, label, &UI_12, lc, bg, y + 2, y + h - 2), y + h / 2 + 5)
+        };
+        let avail = (x + w_ - vx - if cursor { 14 } else { 4 }).max(0);
+        if avail > 0 {
+            ferrite_ui::canvas::banded(lcd, vx, vb - 15, avail, 19, bg, |b| {
+                crate::name_draw::draw(
+                    b,
+                    vx,
+                    vb - 15,
+                    vb + 4,
+                    vb,
+                    avail,
+                    shift,
+                    c,
+                    store,
+                    ferrite_core::name::SIZE_12,
+                    TEXT,
+                    bg,
+                );
+            });
+        }
+        if cursor {
+            let tw = crate::name_draw::width(c, store, ferrite_core::name::SIZE_12).min(avail);
+            lcd.fill(vx + tw + 1 - shift.max(0), vb - 12, 7, 15, TEXT);
         }
         lcd.frame_r(x, y, w_, h, 2, border);
     });

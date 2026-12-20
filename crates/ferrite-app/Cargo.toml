@@ -8,7 +8,10 @@ publish.workspace = true
 description = "Ferrite's UI state machine: keys and the radio's snapshot in, radio commands and screen redraws out; shared by the firmware's UI task and the simulator"
 
 [features]
-default = ["vt100", "line-cmds"]
+default = ["vt100", "line-cmds", "acars"]
+# ACARS (chapter 27b): the messages heard since power-on, kept in the radio's `RadioData` for the ACARS screen. The
+# firmware leaves it off (its DSP and UI task slots go too); the simulator and the tools keep it.
+acars = []
 # The terminal's full-screen VT100 pages (decision 342): templates in a pack (`src/term/pages.vt`, compiled by
 # build.rs) and their interpreter. Without it the cable terminal is a plain command line; the line commands
 # (TERM-12), dump and load stay either way (Console and the tools use them).
@@ -26,6 +29,7 @@ ufmt.workspace = true
 ferrite-core.workspace = true
 ferrite-ui.workspace = true
 uaprs.workspace = true # smart beaconing (APRS-24)
+esftx.workspace = true
 
 [dev-dependencies]
 ferrite-ui = { workspace = true, features = ["std", "clipcheck"] }

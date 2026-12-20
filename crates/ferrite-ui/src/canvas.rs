@@ -261,6 +261,8 @@ const OP_MASK: u8 = 4;
 /// A nested [`banded`] region (x, y, w, h, bg), its drawing up to the matching [`OP_END`].
 const OP_BAND: u8 = 5;
 const OP_END: u8 = 6;
+/// A 4-bit RLE glyph from the user font pack (`CHANNEL_UTF8.md`; `Gfx::glyph_mask`).
+const OP_GLYPH: u8 = 7;
 const PTR: usize = core::mem::size_of::<usize>();
 
 impl Record for Rec<'_> {
@@ -331,6 +333,20 @@ impl dyn Record + '_ {
         self.put_i(&[x, y, w, h]);
         self.put(&bg.to_le_bytes());
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn glyph(&mut self, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: u16, bg: u16) {
+        let (Ok(w8), Ok(h8), Ok(n)) = (u8::try_from(w), u8::try_from(h), u16::try_from(bits.len())) else {
+            return self.fail();
+        };
+        self.put(&[OP_GLYPH]);
+        self.put_i(&[x, y]);
+        self.put(&[w8, h8]);
+        self.put(&fg.to_le_bytes());
+        self.put(&bg.to_le_bytes());
+        self.put(&n.to_le_bytes());
+        self.put(bits);
+    }
 }
 
 /// Recording: the primitives come here through [`Panel::rec`]; anything that writes pixels itself can't be
@@ -362,6 +378,8 @@ enum Op<'a> {
     Rounded(bool, i32, i32, i32, i32, i32, u16),
     Text(i32, i32, &'a [u8], &'static Font4, u16, u16, i32, i32),
     Mask(i32, i32, &'static Mask4, u16, Option<(&'static Mask4, u16)>, u16),
+    /// A user glyph's RLE bitmap (`Gfx::glyph_mask`).
+    Glyph(i32, i32, u8, u8, &'a [u8], u16, u16),
     /// A nested region and its recording.
     Band(i32, i32, i32, i32, u16, &'a [u8]),
 }
@@ -414,6 +432,13 @@ impl<'a> Rd<'a> {
                 let m2 = (p2 != 0).then(|| (unsafe { &*(p2 as *const Mask4) }, c2));
                 Op::Mask(x, y, m1, c1, m2, self.u16())
             }
+            OP_GLYPH => {
+                let (x, y) = (self.i(), self.i());
+                let (w, h) = (self.u8(), self.u8());
+                let (fg, bg) = (self.u16(), self.u16());
+                let n = self.u16() as usize;
+                Op::Glyph(x, y, w, h, self.bytes(n), fg, bg)
+            }
             OP_BAND => {
                 let (x, y, w, h, bg) = (self.i(), self.i(), self.i(), self.i(), self.u16());
                 let start = self.0;
@@ -443,6 +468,7 @@ fn replay(rec: &[u8], p: &mut dyn Panel, bands: bool, at: &mut RleCache) {
                 out(y0.max(top), y1.min(top + f.line_h as i32))
             }
             Op::Mask(_, y, m1, ..) => out(y, y + m1.h as i32),
+            Op::Glyph(_, y, _, h, ..) => out(y, y + h as i32),
         };
         if skip {
             continue;
@@ -471,6 +497,7 @@ fn replay(rec: &[u8], p: &mut dyn Panel, bands: bool, at: &mut RleCache) {
                 }
             },
             Op::Mask(x, y, m1, c1, m2, bg) => p.mask4(x, y, m1, c1, m2, bg),
+            Op::Glyph(x, y, w, h, bits, fg, bg) => p.glyph_mask(x, y, w as i32, h as i32, bits, fg, bg),
             Op::Band(x, y, w, h, bg, inner) if bands => band_rec(p, x, y, w, h, bg, inner),
             Op::Band(x, y, w, h, bg, inner) => {
                 p.fill(x, y, w, h, bg);
@@ -739,6 +766,7 @@ fn cover(lcd: &mut dyn Panel, rec: &[u8], x: i32, y: i32, w: i32, h: i32, bg: u1
                     mark(tx, a, crate::gfx::text4_width(s, f), b - a);
                 }
                 Op::Mask(mx, my, m1, ..) => mark(mx, my, m1.w as i32, m1.h as i32),
+                Op::Glyph(mx, my, mw, mh, ..) => mark(mx, my, mw as i32, mh as i32),
             }
         }
         for (k, b) in bits[..ch as usize].iter().enumerate() {

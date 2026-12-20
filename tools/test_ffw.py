@@ -123,7 +123,8 @@ class Check(unittest.TestCase):
         for addr, most, what in [(0x00F000, 0x1000, "calibration"), (0x00E000, 0x1000, "migration mark"),
                                  (0x00E000, 0x2000, "calibration"), (0x000000, 0x1000, "layout header"),
                                  (0x300000, 0x1000, "update area"), (0x2FF000, 0x2000, "update area"),
-                                 (0x010000, 0x1000, "outside"), (0x2C0000, 0x1000, "outside"),
+                                 (0x010000, 0x1000, "outside"), (0x280000, 0x1000, "outside"),
+                                 (0x2C0000, 0x1000, "outside"),
                                  (0x091800, 0x1000, "sector")]:
             def edit(m, addr=addr, most=most):
                 m["files"][1]["addr"] = addr
@@ -131,6 +132,18 @@ class Check(unittest.TestCase):
             b, pub = make(edit=edit)
             p = problems(b, pub)
             self.assertTrue(any(what in x for x in p), f"0x{addr:06X}: {p}")
+
+    def test_parts_in_the_old_language_packs_region_are_refused(self):
+        """0x210000-0x240000 is the FTX log's now: no update file's part may go there."""
+        for addr in (0x210000, 0x23F000):
+            why = ffw.spi_target_problem("x", addr, 100, 0x1000)
+            self.assertIsNotNone(why, f"0x{addr:06X}")
+            self.assertIn("outside", why)
+            def edit(m, addr=addr):
+                m["files"][1]["addr"] = addr
+                m["files"][1]["max"] = 0x1000
+            b, pub = make(edit=edit)
+            self.assertTrue(any("outside" in p for p in problems(b, pub)), f"0x{addr:06X}")
 
     def test_a_part_past_its_maximum_is_refused(self):
         def edit(m):
@@ -158,6 +171,21 @@ class Check(unittest.TestCase):
         b, pub = make(parts=[("airlines.bin", table, 0x0C8000, 0x1000)])
         self.assertTrue(any("outside" in p for p in problems(b, pub)), "past the airline table's region")
 
+    def test_the_world_map_needs_its_own_header_not_a_builds(self):
+        """The FTX world map at 0x201000 is checked by its FMAP header, version, size and CRC."""
+        body = b"\x11" * 32400 + b"\x22" * 7050 + b"\x33" * 361
+        table = struct.pack("<4sHHII", b"FMAP", 1, 0, zlib.crc32(body), 0) + body
+        good = [("ftx-map.bin", table, 0x201000, 0xA000)]
+        b, pub = make(parts=good, build="zzz9999")
+        self.assertEqual(problems(b, pub), [])
+        self.assertTrue(ffw.ftx_map_ok(table))
+        for bad, why in [(table[:-1], "cut"), (table + b"\0", "padded"), (table[:16] + body[:-1] + b"x", "a changed table"),
+                         (part(b"FMAP", table), "a build header"), (table[:4] + struct.pack("<H", 2) + table[6:], "another version")]:
+            b, pub = make(parts=[("ftx-map.bin", bad, 0x201000, 0xA000)])
+            self.assertTrue(any("not an FTX world map" in p for p in problems(b, pub)), why)
+        b, pub = make(parts=[("ftx-map.bin", table, 0x20B000, 0xA000)])
+        self.assertTrue(any("outside" in p for p in problems(b, pub)), "past the map's region")
+
     def test_unlisted_files_and_other_formats_are_refused(self):
         b, pub = make(extra={"spi/evil.bin": b"x"})
         self.assertTrue(any("doesn't list" in p for p in problems(b, pub)))
@@ -184,7 +212,7 @@ class FakeRadio:
             return ffw.BUSY, b""
         if ty == ffw.DATA_WRITE and p[0] == 0:
             a = struct.unpack("<I", p[1:5])[0]
-            assert not ffw.spi_target_problem("x", a, 4096, 4096) or 0x090000 <= a < 0x2C0000
+            assert not ffw.spi_target_problem("x", a, 4096, 4096) or 0x090000 <= a < 0x280000
             self.chip[a:a + 4096] = b"\xff" * 4096
             self.ops.append(("erase", a))
         elif ty == ffw.DATA_WRITE and p[0] == 1:

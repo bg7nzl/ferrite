@@ -1,122 +1,31 @@
-//! BOOT-18 (decision 321): the boot animation's pixels, drawn by the radio from the logo's two masks and the
-//! wordmark's font, no stored frames. The timing and colours are worked out once a frame in [`crate::boot`]; this is
-//! the per-pixel part, in the fast flash (memory.x `.fast_ui`).
-//!
-//! The 14 windings are one mask: each pixel's winding is found from its angle round the logo's centre. They sit
-//! 7-10° apart with clear gaps, so the angle is taken once per run of winding pixels along a row (a few per row,
-//! an integer division each), not per pixel.
+//! BOOT-18 (decision 321): the boot animation's pixels. The crystal's frames come from the logo part
+//! ([`crate::logo`]); this paints one frame, and the wordmark, in the fast flash (memory.x `.fast_ui`).
+//! The timing is worked out once a frame in [`crate::boot`].
 use crate::font4::Font4;
-use crate::logo::{Rows, RING, WIND};
 use crate::gfx::{blend, text_row, RleAt};
+use crate::logo::Rows;
 use crate::panel::{Panel, W};
 
-/// The logo's masks are this square (112 px); its centre is the middle.
+/// The crystal is this square (112 px).
 pub const SIZE: i32 = 112;
-/// The windings, bottom left round the top to bottom right.
-pub const WINDINGS: usize = 14;
 
-/// The borders between the windings, as [`from_down`] values: winding k lies between `BOUNDS[k - 1]` and
-/// `BOUNDS[k]`. The midpoints between the windings' angles in the logo's source (brand/ferrite-logo.svg); the
-/// test checks each pixel against the nearest winding by its true angle.
-static BOUNDS: [u16; WINDINGS - 1] = [152, 206, 284, 344, 392, 442, 512, 582, 632, 680, 740, 818, 872];
-
-/// The halo's strength round the logo (0-255) by r²/16 from the centre, r in px: rising from 12 to 22 px (inside
-/// the ring), full to 40 (the ring and the windings' inner half), then falling to nothing at the masks' edge (56):
-/// the halo never shows the square's edge.
-static GLOW: [u8; 197] = glow_table();
-
-const fn glow_table() -> [u8; 197] {
-    let mut t = [0u8; 197];
-    let mut k = 0;
-    while k < t.len() {
-        let r16 = ((k as u32) * 16 * 256).isqrt(); // r in 1/16 px
-        t[k] = if r16 < 12 * 16 {
-            0
-        } else if r16 < 22 * 16 {
-            ((r16 - 12 * 16) * 255 / (10 * 16)) as u8
-        } else if r16 <= 40 * 16 {
-            255
-        } else if r16 < 56 * 16 {
-            let d = 56 * 16 - r16; // 0 at the edge, 256 at 40 px
-            (d * d * 255 / (256 * 256)) as u8
-        } else {
-            0
-        };
-        k += 1;
-    }
-    t
-}
-
-/// The fixed-point angle round the centre (0-1023, one turn), clockwise on the screen from straight down: the
-/// "diamond angle", monotonic in the true angle, one division. `dx`, `dy` in half pixels (odd: never 0, 0).
-fn from_down(dx: i32, dy: i32) -> i32 {
-    let p = if dy >= 0 && dx > 0 {
-        256 * dy / (dx + dy)
-    } else if dy > 0 {
-        256 + 256 * -dx / (dy - dx)
-    } else if dx < 0 {
-        512 + 256 * -dy / (-dx - dy)
-    } else {
-        768 + 256 * dx / (dx - dy)
-    };
-    (p + 1024 - 256) & 1023
-}
-
-/// The winding a pixel `dx`, `dy` half pixels from the centre belongs to.
-pub fn winding(dx: i32, dy: i32) -> usize {
-    let q = from_down(dx, dy);
-    BOUNDS.iter().take_while(|&&b| (b as i32) < q).count()
-}
-
-/// One frame's logo: the ground, the ring's colour (its alpha already in it), each winding's colour and alpha
-/// (0-15), the halo's colours by level and its strength (0-15; 0 none).
-pub struct Logo {
-    pub bg: u16,
-    pub ring: u16,
-    pub wind: [(u16, u8); WINDINGS],
-    pub halo: [u16; 16],
-    pub peak: u8,
-}
-
-/// Draws the logo at (x, y) as `l` has it: every pixel of the 112 px square once, a row at a time. With the
-/// still's colours (no halo, full alphas) the pixels are [`crate::gfx::Gfx::mask4`]'s.
+/// Draws frame `frame` at (x, y). `ink` is the ground, the bright ink and the dim ink (indices 0, 1, 2).
+/// Every pixel of the square is written, so the previous frame's ink does not stay. Index 0 is the ground
+/// the screen was already filled with.
 #[inline(never)]
-pub fn logo(lcd: &mut dyn Panel, x: i32, y: i32, l: &Logo) {
+pub fn crystal(lcd: &mut dyn Panel, x: i32, y: i32, frame: u16, ink: &[u16; 3]) {
     lcd.window(x, y, x + SIZE - 1, y + SIZE - 1);
-    lcd.mask_hint(x, y, x + SIZE - 1, y + SIZE - 1, l.ring);
+    lcd.mask_hint(x, y, x + SIZE - 1, y + SIZE - 1, ink[1]);
     if lcd.text_only() {
         return;
     }
-    // the masks streamed from the logo part (UPD-23): about 2.5 KB read a drawing
-    let (mut r1, mut r2) = (Rows::new(RING), Rows::new(WIND));
-    let (mut a1, mut a2) = ([0u8; SIZE as usize], [0u8; SIZE as usize]);
+    let mut rows = Rows::open(frame);
+    let mut idx = [0u8; SIZE as usize];
     let mut line = [0u16; SIZE as usize];
-    for row in 0..SIZE {
-        r1.next_row(&mut a1);
-        r2.next_row(&mut a2);
-        let dy = 2 * row + 1 - SIZE;
-        let mut run = None; // the winding of the run of winding pixels under way
-        for (col, px) in line.iter_mut().enumerate() {
-            let dx = 2 * col as i32 + 1 - SIZE;
-            let mut c = l.bg;
-            if l.peak != 0 {
-                if let Some(&g) = GLOW.get(((dx * dx + dy * dy) >> 6) as usize) {
-                    c = l.halo[((g as u32 * l.peak as u32 + 128) >> 8) as usize];
-                }
-            }
-            if a1[col] != 0 {
-                c = blend(c, l.ring, a1[col]);
-            }
-            let a = a2[col];
-            if a == 0 {
-                run = None;
-            } else {
-                let k = *run.get_or_insert_with(|| winding(dx, dy));
-                let (wc, wa) = l.wind[k];
-                // a x wa / 15, exact at wa = 15
-                c = blend(c, wc, ((a as u32 * wa as u32 * 17 + 128) >> 8) as u8);
-            }
-            *px = c;
+    for _ in 0..SIZE {
+        rows.next_row(&mut idx);
+        for (px, &i) in line.iter_mut().zip(idx.iter()) {
+            *px = ink[(i as usize).min(2)];
         }
         lcd.push_buf(&line);
     }
@@ -177,54 +86,5 @@ pub fn name(lcd: &mut dyn Panel, s: &[u8], f: &'static Font4, x: i32, baseline: 
             *px = if a == 0 { c } else { blend(c, n.fg, ((a * n.alpha as u32 * 17 + 128) >> 8) as u8) };
         }
         lcd.push_buf(&line[..w]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::assets::LOGO112_WIND_RAW;
-    extern crate std;
-    use std::vec::Vec;
-
-    /// BOOT-18.1: every pixel of the windings' mask is given the winding nearest it by its true angle, and by its
-    /// run (the per-row shortcut the drawing takes) the same; each winding has its share of the pixels.
-    #[test]
-    fn each_winding_pixel_finds_its_winding() {
-        // The windings' inner ends in the logo's source (120 px box, centre 60, 60).
-        let inner: [(f64, f64); WINDINGS] = [
-            (43.0, 77.0), (38.1, 69.8), (36.0, 61.4), (37.1, 52.9), (41.1, 45.2), (47.6, 39.5), (55.7, 36.4),
-            (64.3, 36.4), (72.4, 39.5), (78.9, 45.2), (82.9, 52.9), (84.0, 61.4), (81.9, 69.8), (77.0, 77.0),
-        ];
-        let turn = |dx: f64, dy: f64| (dy.atan2(dx).to_degrees() - 90.0).rem_euclid(360.0);
-        let ang: Vec<f64> = inner.iter().map(|&(x, y)| turn(x - 60.0, y - 60.0)).collect();
-        let mut count = [0usize; WINDINGS];
-        for row in 0..SIZE {
-            let mut run = None;
-            for col in 0..SIZE {
-                let i = (row * SIZE + col) as usize;
-                let a = if i.is_multiple_of(2) { LOGO112_WIND_RAW[i / 2] >> 4 } else { LOGO112_WIND_RAW[i / 2] & 15 };
-                let (dx, dy) = (2 * col + 1 - SIZE, 2 * row + 1 - SIZE);
-                if a == 0 {
-                    run = None;
-                    continue;
-                }
-                let t = turn(dx as f64, dy as f64);
-                let near = (0..WINDINGS).min_by(|&p, &q| (ang[p] - t).abs().total_cmp(&(ang[q] - t).abs())).unwrap();
-                assert_eq!(winding(dx, dy), near, "({col}, {row})");
-                assert_eq!(*run.get_or_insert(near), near, "({col}, {row}): a run over two windings");
-                count[near] += 1;
-            }
-        }
-        assert!(count.iter().all(|&n| n > 100), "{count:?}");
-    }
-
-    /// The halo is 0 at the masks' edge and beyond, full on the ring.
-    #[test]
-    fn the_halo_stays_inside_the_square() {
-        assert_eq!(GLOW[(56 * 56) / 16], 0);
-        assert_eq!(GLOW[(30 * 30) / 16], 255);
-        assert_eq!(GLOW[(5 * 5) / 16], 0);
-        assert!(GLOW[(48 * 48) / 16] > 0 && GLOW[(48 * 48) / 16] < 255);
     }
 }

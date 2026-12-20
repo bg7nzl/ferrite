@@ -329,6 +329,18 @@ fn found_tx_refused_dialog_after_fm_retune() {
     found(&[Event(E::PowerSwitch), Hold(Key::Digit(1)), Knob(3), Event(E::PowerSwitch), Event(E::FmStation), Down(0), Event(E::FmStation)]);
 }
 
+/// The APRS message page (C6) after LEFT (the knob back): the message under the cursor changes, and the header,
+/// age, state and text all have to be drawn again (task 8a's jump list made seed 2001 reach it).
+#[test]
+fn regression_aprs_message_left_repaints() {
+    use ferrite_sim::simcore::Event as E;
+    found(&[
+        Event(E::PowerSwitch), Wait(4000), Event(E::PowerSwitch), Hold(Key::Digit(6)),
+        Event(E::Layout), Tap(Key::Digit(6)), Event(E::FmStation), Wait(300),
+        Knob(-1), Jump(39), Wait(300), Tap(Key::Left),
+    ]);
+}
+
 #[test]
 fn found_home_card_mark_after_crossband() {
     use ferrite_sim::simcore::Event as E;

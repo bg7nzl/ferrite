@@ -49,7 +49,7 @@ impl Radio {
                 self.chans_off(i);
                 let sl = &mut self.live.slots[i];
                 (sl.freq, sl.scanning, sl.held) = (freq, false, false);
-                if slot == self.active && self.hf.is_none() {
+                if slot == self.active && self.hf.is_none() && self.ftx.is_none() {
                     self.select_rx(freq, Cause::ActiveSlot).await; // the active slot may move the relay
                 }
                 self.retune(slot);
@@ -58,7 +58,7 @@ impl Radio {
             RadioCmd::SlotParam { slot, param, value } => self.param(slot, param, value),
             RadioCmd::Active(a) => {
                 self.active = a % SLOTS as u8;
-                if self.hf.is_none() {
+                if self.hf.is_none() && self.ftx.is_none() {
                     let f = self.slots[self.active as usize].freq;
                     self.select_rx(f, Cause::ActiveSlot).await;
                 }
@@ -195,6 +195,10 @@ impl Radio {
                 log(b"shutdown: start at ms ", now_ms() as u32);
                 #[cfg(feature = "tx")]
                 if self.path.keyed().is_some() || self.tx.seq.keyed() {
+                    if matches!(self.ftx_tx, Some(ftx::FtxTxRun::Carrier { .. })) {
+                        self.tx.carrier.note_off(now_ms() as u32);
+                    }
+                    self.tx.carrier.stop();
                     let mut s = Steps::default();
                     self.tx.seq.safe(&mut self.path, now_ms() as u32, &mut s);
                     self.run(&s).await;
@@ -288,13 +292,41 @@ impl Radio {
             }
             RadioCmd::SatRx(f) => self.sat_rx(f).await,
             RadioCmd::AcarsRx(f) => self.acars_rx(f).await,
+            RadioCmd::FtxRx { freq, lsb } => self.ftx_rx(freq, lsb).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::FtxTones { chunk, packed } => self.ftx_tones(chunk, packed),
+            #[cfg(feature = "tx")]
+            RadioCmd::FtxProto(b) => self.tx.ftx_proto = ferrite_core::msg::FtxProto::from_byte(b),
+            #[cfg(feature = "tx")]
+            RadioCmd::FtxDoppler { start_chz, rate_chz_s, accel_chz_s2 } => self.tx.ftx_doppler = (start_chz, rate_chz_s, accel_chz_s2),
+            #[cfg(feature = "tx")]
+            RadioCmd::FtxEmit(b) => self.tx.ftx_emit = ferrite_core::msg::FtxEmit::from_byte(b),
+            #[cfg(feature = "tx")]
+            RadioCmd::FtxTx { elapsed_ms, audio_hz, power } => self.ftx_tx_cmd(elapsed_ms, audio_hz, power).await,
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::FtxTones { .. } | RadioCmd::FtxProto(_) | RadioCmd::FtxDoppler { .. } | RadioCmd::FtxEmit(_) | RadioCmd::FtxTx { .. } => {}
             RadioCmd::SatUp(f) => self.sat_up(f).await,
             RadioCmd::SatTone { tone, hd, power } => self.sat_tone(tone, hd, power),
+            RadioCmd::SatZif(on) => self.sat_zif(on).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::SatFtxTx { elapsed_ms, audio_hz, power } => self.sat_ftx_tx(elapsed_ms, audio_hz, power).await,
+            // Nothing transmits in this build.
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::SatFtxTx { .. } => {}
+            #[cfg(feature = "tx")]
+            RadioCmd::SatCarrier { audio_hz, power, on_ms, tone } => self.sat_carrier(audio_hz, power, on_ms, tone).await,
+            // Nothing transmits in this build.
+            #[cfg(not(feature = "tx"))]
+            RadioCmd::SatCarrier { .. } => {}
             #[cfg(feature = "tx")]
             RadioCmd::Transmit { slot: sat::SAT_SLOT, on } if self.sat.is_some() => {
                 if on {
                     self.sat_key().await;
                 } else {
+                    if matches!(self.ftx_tx, Some(ftx::FtxTxRun::Carrier { .. })) {
+                        self.tx.carrier.note_off(now_ms() as u32);
+                        self.tx.carrier.stop();
+                    }
                     self.sat_unkey().await;
                 }
             }

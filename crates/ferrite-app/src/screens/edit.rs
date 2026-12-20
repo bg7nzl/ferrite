@@ -142,7 +142,7 @@ pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_co
         } else {
             if let Some(c) = sl.ch.filter(|_| sl.on_channel()) {
                 t.push(" \u{b7} ".as_bytes());
-                t.push(c.name());
+                t.push(crate::name_draw::display(&c));
             }
             let (st, _) = app.state(s, live);
             t.push(" \u{b7} ".as_bytes());

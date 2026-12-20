@@ -903,6 +903,79 @@ fn any_wrong_read_back_refuses() {
     assert_eq!(chip::key_mic(&mut b, false, &want), Err(ReadBack::Bias));
 }
 
+#[test]
+fn pure_carrier_vernier_setup_and_readback() {
+    use chip::ReadBack;
+    let tune = bk4829::vernier_solve(50_314_506_250, 0x5880);
+    let mut b = bk();
+    chip::tx_vernier_setup(&mut b, tune);
+    assert_eq!(chip::key_carrier(&mut b, false, tune, false), Ok(()));
+    let bus = b.release();
+    assert_eq!(bus.last(reg::TONE), Some(0));
+    assert_eq!(bus.last(reg::TONE1_FREQ), Some(0));
+    assert_eq!(bus.last(reg::SUBTONE), Some(0));
+    assert_eq!(bus.last(0x50), Some(chip::REG50_TX_MUTE));
+    assert_eq!(bus.last(reg::POWER), Some(chip::REG30_TX_TONE));
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b));
+    assert_eq!(bus.last(reg::PA), Some(0x57));
+
+    let mut high = bk();
+    chip::tx_vernier_setup(&mut high, tune);
+    assert_eq!(chip::key_carrier(&mut high, true, tune, false), Ok(()));
+    assert_eq!(high.release().last(reg::PA), Some(0x7F), "High uses REG_36's High bias");
+
+    let mut bad = bk();
+    chip::tx_vernier_setup(&mut bad, tune);
+    let wrong = bk4829::VernierTune { reg3b: tune.reg3b.wrapping_add(1), ..tune };
+    assert_eq!(chip::key_carrier(&mut bad, false, wrong, false), Err(ReadBack::Xtal));
+}
+
+/// The sub-tone FSK set-up: the pure-carrier one's writes, with the all-ones CDCSS codeword and `REG_40`'s
+/// mantissa primed instead of the sub-tone off. A tone change is `REG_40` alone; the end puts back what the
+/// set-up found, the sub-tone first.
+#[test]
+fn sub_tone_setup_tone_change_and_end() {
+    let tune = bk4829::vernier_solve(50_314_506_250, 0x5880);
+    let mut b = bk();
+    // What a key-up left: stock's REG_40, no sub-tone, the tone generators off.
+    b.write(reg::DEVIATION, 0x050A);
+    b.write(reg::SUBTONE, 0);
+    b.write(reg::CTC, 0);
+    b.write(reg::TONE, 0);
+    let bus = b.release();
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    let saved = chip::tx_cdcss_setup(&mut b, tune, 67);
+    assert!(chip::tx_cdcss_check(&mut b, 67));
+    assert!(!chip::tx_cdcss_check(&mut b, 68), "another mantissa is not what was written");
+    let bus = b.release();
+    assert_eq!(bus.last(reg::TONE), Some(0), "the audio tone generators stay off");
+    assert_eq!(bus.last(reg::TONE1_FREQ), Some(0));
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b), "the carrier, as the pure-carrier set-up writes it");
+    assert_eq!(bus.last(0x50), Some(chip::REG50_TX_MUTE));
+    assert_eq!(bus.last(reg::RF_FILTER), Some(0x3028), "a wide channel: narrow FM halves the sub-tone step");
+    assert_eq!(bus.last(reg::DEVIATION), Some(0x3200 | 67));
+    assert_eq!(bus.last(reg::CTC), Some(0x0AD7), "the 134.4 Hz bit clock");
+    let code: Vec<_> = bus.writes[n..].iter().filter(|w| w.0 == reg::CDCSS).map(|w| w.1).collect();
+    assert_eq!(code, [0x0FFF, 0x87FF], "the codeword's two halves, all ones");
+    assert_eq!(bus.writes[n..].last().copied(), Some((reg::SUBTONE, 0xA040)), "the sub-tone goes on last");
+    assert_eq!(chip::sub_tone_reg40(255), 0x32FF);
+
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    chip::tx_cdcss_set_m(&mut b, 188);
+    chip::tx_cdcss_set_m(&mut b, 67);
+    let bus = b.release();
+    assert_eq!(bus.writes[n..], [(reg::DEVIATION, 0x3200 | 188), (reg::DEVIATION, 0x3200 | 67)], "one write a tone");
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b), "the carrier never moves");
+
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    chip::tx_cdcss_end(&mut b, &saved);
+    let bus = b.release();
+    assert_eq!(bus.writes[n..], [(reg::SUBTONE, 0), (reg::CTC, 0), (reg::DEVIATION, 0x050A), (reg::TONE, 0)]);
+}
+
 /// TONE-13, TONE-19.1, TONE-19.3, DTMF-7, DTMF-8, DTMF-11: while keyed a tone burst or a DTMF symbol (A-D too) switches
 /// REG_30 to tone transmit (stock's mode 4, the microphone off) with the sidetone as asked and the tones' REG_40;
 /// letting go returns to the microphone with its read-back and stock's REG_40.

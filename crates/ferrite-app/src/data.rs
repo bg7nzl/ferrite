@@ -481,6 +481,12 @@ pub enum Op {
     SatInfo(Option<ferrite_core::sat::wire::Info>),
     /// A satellite's choices kept by its catalogue number (the store's own, written 2 s after the last change).
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
+    /// FT8 QSO record upserted in persistent SPI flash (`FTX_QSO`).
+    PutFtxQso(ferrite_core::ftx_qso::FtxQso),
+    /// The FT8 QSO log erased. The records written after it, in order, are the log.
+    ClearFtxQsos,
+    /// One FT8 QSO appended, as given, without merging an older record.
+    AppendFtxQso(ferrite_core::ftx_qso::FtxQso),
 }
 
 impl Op {
@@ -539,6 +545,81 @@ pub trait Data {
 
     /// ACARS (chapter 27b): the messages heard, in RAM (None: not kept here).
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
+        None
+    }
+
+    /// FT8 pure receive: decoded lines since power-on, in RAM (None: not kept here).
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        None
+    }
+    /// FT8MAP-2: the map's recent fields (None: not kept here).
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        None
+    }
+    /// FT8MAP-13: what the FT8 map last drew (None: not kept here).
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        None
+    }
+    /// Persistent FT8 QSO records, newest first.
+    fn ftx_qsos(&self) -> u16 {
+        0
+    }
+    fn ftx_qso(&self, _i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        None
+    }
+    /// FT8MAP-17: a counter that moves only when the QSO log is cleared/reset, so the map can redraw a log
+    /// cleared and refilled between two frames (the count alone cannot tell).
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        0
+    }
+    /// FTX log records held in flash (`FTX_LOG`), newest first.
+    fn ftx_logs(&self) -> u16 {
+        0
+    }
+    /// FTX log record `i` (newest first), read from flash on demand.
+    fn ftx_log(&self, _i: u16) -> Option<ferrite_core::ftxlog::FtxLog> {
+        None
+    }
+    /// How many FTX log records the ring holds.
+    fn ftx_log_capacity(&self) -> u16 {
+        0
+    }
+    /// Submits one 43-byte FTX log job payload (`ferrite_core::ftxlog::JOB`): true when accepted for writing
+    /// (queued, or written at once); false when the queue is full. Never counts a lost record itself.
+    fn ftx_log_submit(&self, _job: [u8; ferrite_core::ftxlog::JOB]) -> bool {
+        false
+    }
+    /// Counts one FTX log record as lost (the queue refused it, or the record never reached the store).
+    fn ftx_log_lost_inc(&self) {}
+    /// FTX log records lost since power-on.
+    fn ftx_log_lost(&self) -> u32 {
+        0
+    }
+    /// Six-tuple `(call_worked, grid_worked)` across confirmed (`!doubtful`) FT8 QSO records.
+    fn ftx_worked(
+        &self,
+        my_call: &[u8],
+        my_grid4: Option<[u8; 4]>,
+        band: u8,
+        peer_call: &[u8],
+        peer_grid4: Option<[u8; 4]>,
+    ) -> (bool, bool) {
+        let (mut cw, mut gw) = (false, false);
+        for i in 0..self.ftx_qsos() {
+            if let Some(rec) = self.ftx_qso(i) {
+                let (c, g) = ferrite_core::ftx_qso::record_worked_flags(&rec, my_call, my_grid4, band, peer_call, peer_grid4);
+                cw |= c;
+                gw |= g;
+                if cw && (gw || peer_grid4.is_none()) {
+                    break;
+                }
+            }
+        }
+        (cw, gw)
+    }
+
+    /// The GPS clock the screens read (None: this store has no GPS task). [`crate::gpsdata::GpsData::utc_now`].
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
         None
     }
 

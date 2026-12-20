@@ -17,6 +17,7 @@ pub mod airlines;
 pub mod audio;
 pub mod audioout;
 pub mod battery;
+pub mod carrier;
 pub mod flashstats;
 pub mod chipid;
 pub mod chipown;
@@ -32,6 +33,13 @@ pub mod dtmfrx;
 #[cfg(feature = "bench")]
 pub mod fskbench;
 pub mod freq;
+pub mod ftx_ft4;
+pub mod ftx_gfsk;
+pub mod ftx_map;
+pub mod ftx_qso;
+pub mod ftx_state;
+pub mod ftx_tx;
+pub mod ftxlog;
 pub mod gps;
 pub mod gpspower;
 pub mod keys;
@@ -69,6 +77,10 @@ pub mod softsq;
 pub mod sstv;
 /// The SSTV codec, for the App and the firmware.
 pub use usstv;
+/// FT4/FT8 codec and the one streaming receiver that occupies the decoder slot.
+pub use esftx;
+pub mod wfcoarse;
+pub mod wfdisp;
 pub mod aprssq;
 pub mod sqcal;
 pub mod sweephold;

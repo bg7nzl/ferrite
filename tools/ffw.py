@@ -20,7 +20,8 @@ link's raw write (LINK-60). A part aimed at calibration (0x00F000-0x00FFFF), the
 layout header or the migration mark, or outside the layout 3 region parts may use, is refused whatever the manifest
 says (UPD-24). Every part names the manifest's build in its header, except the airline table (`airlines.bin` at
 0x0C0000, ACARS-6, decision 495): the same for every build, it is checked by its own header (magic `FAIR`, count,
-CRC-32 of the rows) so Console can write a newer list to any build.
+CRC-32 of the rows) so Console can write a newer list to any build. The FTX world map (`ftx-map.bin` at 0x201000)
+is the same for every build too, checked by its own header (magic `FMAP`, version, CRC-32 of the tables).
 """
 import argparse
 import base64
@@ -47,12 +48,14 @@ LAYOUT_HEADER = (0x000000, 0x001000)
 MIGRATE_MARK = (0x00E000, 0x00F000)
 FORBIDDEN = [("calibration", CALIBRATION), ("the update area", UPDATE_AREA), ("the layout header", LAYOUT_HEADER),
              ("the migration mark", MIGRATE_MARK)]
-# The layout 3 regions SPI parts may go in (layout.rs): the text pack, the dictionary, the airline table, language
-# packs, boot screens, fonts.
+# The layout 3 regions SPI parts may go in (layout.rs): the text pack, the dictionary, the airline table, the FTX
+# world map, boot screens.
+# `FONTS` is the user glyph pack (CHANUTF), not an update file's part.
 AIRLINES = (0x0C0000, 0x0C8000)  # layout.rs AIRLINES: the airline table (ACARS-6), its own header, no build's
+FTX_MAP = (0x201000, 0x20B000)  # layout.rs FTX_MAP: the world map, its own header, no build's
 PART_REGIONS = [("text pack", (0x090000, 0x0A0000)), ("dictionary", (0x0B0000, 0x0C0000)), ("airline table", AIRLINES),
-                ("language packs", (0x210000, 0x240000)),
-                ("boot screens", (0x240000, 0x280000)), ("fonts", (0x280000, 0x2C0000))]
+                ("FTX world map", FTX_MAP),
+                ("boot screens", (0x240000, 0x280000))]
 PART_HEADER = 32
 PART_FORMAT = 1
 
@@ -249,6 +252,16 @@ def airline_rows(b):
     return n
 
 
+def ftx_map_ok(b):
+    """The FTX world map (ferrite_core::ftx_map::check_file): magic FMAP, version 1, the three tables, CRC-32."""
+    import zlib
+    body = 32400 + 7050 + 361
+    if len(b) != 16 + body:
+        return False
+    magic, ver, _, crc, _ = struct.unpack("<4sHHII", b[:16])
+    return magic == b"FMAP" and ver == 1 and zlib.crc32(b[16:]) == crc
+
+
 def make_manifest(btf, parts, kind, build, version, model=MODEL, layout=LAYOUT):
     """The manifest for an image and its parts ([(name, bytes, addr, most)])."""
     files = [{"file": "firmware.btf", "target": "mcu", "size": len(btf), "sha256": sha256(btf), "max": BTF_MAX}]
@@ -351,6 +364,10 @@ def check(path_or_bytes, dev_unsigned=False, pubkey_text=None):
             if AIRLINES[0] <= f.get("addr") < AIRLINES[1]:
                 if airline_rows(b) is None:
                     problems.append(f"{name}: not an airline table (its header, size or CRC)")
+                continue
+            if FTX_MAP[0] <= f.get("addr") < FTX_MAP[1]:
+                if not ftx_map_ok(b):
+                    problems.append(f"{name}: not an FTX world map (its header, size or CRC)")
                 continue
             h = part_header(b)
             if h is None or h[1] != PART_FORMAT or h[2] != m.get("build") or h[3] + PART_HEADER != len(b):
