@@ -1,5 +1,5 @@
 //! Group D's rules: setup, the Extend TX warning, the PIN, the key test, the link prompts, FM broadcast, HF
-//! mode, the alert and the advanced menu's groups.
+//! mode and the advanced menu's groups.
 
 use super::*;
 use crate::persist::{Persist, Sink};
@@ -237,21 +237,21 @@ fn low_power_mode_never_skips_the_power_on_pin() {
     assert!(t.app.low_power());
 }
 
-/// PIN-1.1: a screen that opens by itself over the power-on PIN (an alert, WX-4) doesn't lead past it: hold BACK
-/// or BACK from it comes back to the PIN.
+/// PIN-1.1: a screen that opens over the power-on PIN doesn't lead past it: hold BACK or BACK from it comes
+/// back to the PIN.
 #[test]
-fn an_alert_over_the_power_on_pin_leads_back_to_it() {
+fn a_screen_over_the_power_on_pin_leads_back_to_it() {
     let mut t = T::new();
     {
         let s = t.app.settings_mut();
         (s.pin, s.pin_len, s.pin_mode) = (1234, 4, 1);
     }
     t.app.ask_pin();
-    t.app.open_alert();
-    assert!(!matches!(t.app.screen(), Screen::Pin(_)), "the alert is up");
+    t.app.open(Dest::EventLog);
+    assert!(!matches!(t.app.screen(), Screen::Pin(_)), "the log is up");
     t.hold(Key::Exit);
     assert!(matches!(t.app.screen(), Screen::Pin(_)), "hold BACK: the PIN, not home");
-    t.app.open_alert();
+    t.app.open(Dest::EventLog);
     t.tap(Key::Exit);
     assert!(matches!(t.app.screen(), Screen::Pin(_)), "BACK: the PIN");
 }
@@ -369,12 +369,12 @@ fn fm_broadcast() {
     assert!(t.cmds().contains(&RadioCmd::Broadcast(BroadcastCmd::Off)), "tuned out: it stops");
 }
 
-/// HF-1 to HF-8, HF-13, HF-24, HF-28, SBAR-18: MENU 0 3 3 enters HF mode; the status bar says HF without
+/// HF-1 to HF-8, HF-13, HF-24, HF-28: MENU 0 3 3 enters HF mode; the status bar says HF without
 /// TW/DW; everything pauses until BACK; PTT refuses on the SI4732; a frequency held 10 s joins the recent list.
 #[test]
 fn hf_mode() {
     let mut t = T::new();
-    t.app.set.region = 1; // US: SAME on
+    t.app.set.region = 1; // US
     menu0(&mut t, &[3, 3]);
     assert!(t.cmds().iter().any(|c| matches!(c, RadioCmd::Hf { on: true, .. })));
     let mut fb = FrameBuffer::new();
@@ -384,7 +384,6 @@ fn hf_mode() {
     let sb = t.app.status_bar(&t.live, &dev);
     assert_eq!(sb.name.as_bytes(), b"HF");
     assert_eq!(sb.watch, 0, "no TW/DW in HF mode (HF-5)");
-    assert!(sb.alerts_paused, "SBAR-18");
     t.tap(Key::Slot);
     assert_eq!(toast_head(&t), "Not in HF mode");
     let s = store();
@@ -455,34 +454,7 @@ fn hf_seek() {
     assert_eq!(toast_head(&t), "Seek");
 }
 
-/// WX-4 to WX-7: an alert opens over any screen; OK silences, then opens the event log; BACK goes home.
-#[test]
-fn alert_screen() {
-    let mut t = T::new();
-    t.tap(Key::Menu);
-    let mut a = crate::screens::alert::AlertInfo::NONE;
-    a.event.set(b"Severe thunderstorm warning");
-    a.areas.set(b"Ottawa");
-    (a.issued, a.until, a.slot, a.freq) = (14 * 60 + 28, 15 * 60 + 15, 2, 16_255_000);
-    t.app.raise_alert(&a);
-    assert!(matches!(t.app.screen(), Screen::Alert(_)));
-    let mut fb = FrameBuffer::new();
-    t.render(&mut fb);
-    assert!(count_px(&fb, 24, 27, |c| c == ferrite_ui::gfx::RED) > 100, "red border");
-    t.tap(Key::Menu);
-    assert!(matches!(t.app.screen(), Screen::Alert(crate::screens::alert::Alert { silenced: true })));
-    t.tap(Key::Menu);
-    assert_eq!(t.app.screen().name(), "Event log");
-    t.app.notify(b"SAME", b"Tornado warning", true);
-    t.tap(Key::Exit);
-    assert_eq!(t.app.screen().name(), "Event log", "BACK: one level, to the screen it came over");
-    t.app.notify(b"SAME", b"Tornado warning", true);
-    t.hold(Key::Exit);
-    assert_eq!(t.app.screen(), Screen::Home, "hold BACK: home");
-}
-
-/// MENU-12 to MENU-18 on a group: the knob changes a wired value live, # resets it, greyed items say why;
-/// weather alerts exist only in the US and Canada (WX-3).
+/// MENU-12 to MENU-18 on a group: the knob changes a wired value live, # resets it.
 #[test]
 fn groups_change_values() {
     let mut t = T::new();
@@ -492,12 +464,6 @@ fn groups_change_values() {
     assert_eq!(t.app.settings().theme, 1);
     t.tap(Key::Hash);
     assert_eq!(t.app.settings().theme, 0);
-    menu0(&mut t, &[4, 5]);
-    assert_eq!(t.app.screen(), Screen::Group(Group { g: 4, sub: 0, row: 4 }), "greyed: not opened");
-    assert_eq!(toast_head(&t), "Weather alerts");
-    t.app.set.region = 2; // Canada
-    t.tap(Key::Digit(5));
-    assert_eq!(t.app.screen(), Screen::Group(Group { g: 4, sub: 5, row: 0 }));
     // every group and list draws
     let mut fb = FrameBuffer::new();
     for (g, n) in crate::screens::groups::GROUP_ITEMS.iter().enumerate() {
@@ -523,58 +489,6 @@ fn link_prompts() {
     assert!(!t.app.locked());
     t.tap(Key::Exit);
     assert_eq!(t.app.take_link_answer(), Some(LinkAnswer::Cancelled));
-}
-
-/// WX-4, WX-5: a decoded SAME header raises the alert with its structured fields; tests only toast; outside the
-/// US and Canada, or with SAME off, nothing happens (WX-3).
-#[test]
-fn same_header_raises_the_alert() {
-    use ferrite_core::same::parse;
-    use ferrite_core::txplan::Region;
-    let h = parse(b"ZCZC-WXR-SVR-024031-024033+0045-2761828-KLWX/NWS-").unwrap();
-    let mut t = T::new();
-    t.app.settings_mut().set_region(Some(Region::Uk));
-    assert!(!t.app.same_alert(&h, 2, 16_255_000), "no SAME in the UK");
-    t.app.settings_mut().set_region(Some(Region::Us));
-    let utc = crate::settings::TIME_ZONES.iter().position(|&q| q == 0).unwrap() as u8;
-    t.app.settings_mut().tz = utc;
-    t.tap(Key::Menu); // under it: quick settings
-    assert!(t.app.same_alert(&h, 2, 16_255_000));
-    assert!(matches!(t.app.screen(), Screen::Alert(_)));
-    let a = *t.app.alert_info;
-    assert_eq!(a.event.as_bytes(), b"Severe thunderstorm warning");
-    assert_eq!(a.areas.as_bytes(), b"024031 +1");
-    assert_eq!(a.from.as_bytes(), b"KLWX/NWS");
-    assert_eq!((a.issued, a.until), (18 * 60 + 28, 19 * 60 + 13));
-    assert_eq!((a.slot, a.freq), (2, 16_255_000));
-    t.tap(Key::Exit);
-    assert!(matches!(t.app.screen(), Screen::Quick(_)), "BACK: to the screen it came over");
-    // A weekly test: logged and toasted, no full screen.
-    t.hold(Key::Exit);
-    assert!(!t.app.same_alert(&parse(b"ZCZC-WXR-RWT-024031+0015-2761200-KLWX/NWS-").unwrap(), 0, 16_240_000));
-    assert_eq!(t.app.screen(), Screen::Home);
-    assert!(t.app.toast_up());
-    // SAME off (MENU 0 4 5 1): nothing.
-    t.app.settings_mut().same = false;
-    assert!(!t.app.same_alert(&h, 2, 16_255_000));
-}
-
-/// Location codes: with some set, a warning raises the alert only when one of its areas is in the list;
-/// with none set, every warning does (WX-10).
-#[test]
-fn same_location_codes() {
-    use ferrite_core::same::parse;
-    use ferrite_core::txplan::Region;
-    let h = parse(b"ZCZC-WXR-SVR-024031-024033+0045-2761828-KLWX/NWS-").unwrap();
-    let mut t = T::new();
-    t.app.settings_mut().set_region(Some(Region::Us));
-    t.app.settings_mut().same_codes[0] = 51_059;
-    assert!(!t.app.same_alert(&h, 2, 16_255_000), "not for 051059");
-    t.app.settings_mut().same_codes[1] = 24_033;
-    assert!(t.app.same_alert(&h, 2, 16_255_000), "024033 is one of its areas");
-    t.hold(Key::Exit);
-    t.app.settings_mut().same_codes = [0; crate::settings::SAME_CODES];
-    assert!(t.app.same_alert(&h, 2, 16_255_000), "no codes: every warning");
 }
 
 /// Crossband has its menu number: MENU 0 3 4 (Tools) opens the crossband repeater.

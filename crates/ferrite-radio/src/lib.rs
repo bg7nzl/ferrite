@@ -5,8 +5,8 @@
 //! pins and its BK4829 bus:
 //! - [`run`]: a path plan ([`ferrite_core::path::Steps`]) carried out on the pins, the PA drive and the chips,
 //!   in order, waits included (TX-23, TX-26, SAFE-20 – SAFE-23, decision 95), through [`Hw`];
-//! - [`chip`]: each BK4829 set-up the Radio task writes (tuning, AM, tones, the beep, the counter, the SAME
-//!   modem, keying with its read-back), through the bk4829 driver's [`bk4829::Bus`];
+//! - [`chip`]: each BK4829 set-up the Radio task writes (tuning, AM, tones, the beep, the counter,
+//!   keying with its read-back), through the bk4829 driver's [`bk4829::Bus`];
 //! - [`gps`] and [`bt`]: the GPS module's power and PB10, and the Bluetooth module's PB9, as decisions; [`cable`]:
 //!   the programming cable held while keyed (TX-43);
 //! - [`flash`]: the SPI flash driver's guard on programs and erases; [`ptt`]: the PTT-at-power-on guard.

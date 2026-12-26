@@ -12,9 +12,9 @@ use ferrite_core::path::{Cause, Path, Rx, Sel, Steps};
 use ferrite_core::scan::{Range, Resume, Scan};
 use ferrite_core::txseq::{self, Kind, Req, TxSeq};
 use ferrite_core::watch::{self, BcastTurn, Watch};
-use ferrite_core::msg::{BroadcastCmd, Device, GpsState, LiveAll, ModeLive, RadioCmd, SlotLive, TxLive, XbLive, SCOPE_BARS, XB_COLS};
+use ferrite_core::msg::{BroadcastCmd, Device, GpsState, LiveAll, ModeLive, RadioCmd, SatTxMiss, SlotLive, TxLive, XbLive, SCOPE_BARS, XB_COLS};
 use ferrite_core::txplan::Region;
-use ferrite_core::msg::{CalState, LinkLive, SameDecoded, SelfTest};
+use ferrite_core::msg::{CalState, LinkLive, SelfTest};
 
 const fn cfg(tone: u16, offset: i32) -> ferrite_app::slot::SlotCfg {
     let mut c = DEFAULT_CFG;
@@ -46,8 +46,7 @@ pub fn sample_app(app: &mut ferrite_app::App, store: &impl ChannelStore) {
 /// the program's life as the firmware keeps its own.
 pub fn app() -> ferrite_app::App {
     let set = Box::leak(Box::new(ferrite_app::sample::settings()));
-    let alert = Box::leak(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-    ferrite_app::App::new(set, alert)
+    ferrite_app::App::new(set)
 }
 
 /// Channels in zones, an event log, APRS, GPS, waypoints and the scan lists: [`Sample`].
@@ -74,6 +73,8 @@ enum Fake {
     Sat { up: Freq10 },
     /// ACARS (ACARS-11): the VHF chip on this frequency.
     Acars(Freq10),
+    /// FT8 receive: the dial (10 Hz). Below 24 MHz the report says the SI4732 is the receiver.
+    Ftx { freq: Freq10, tx: bool },
 }
 
 /// Carriers the scope and counter "hear": frequency and level (dBm).
@@ -170,11 +171,6 @@ pub struct FakeRadio {
     bcast: Option<u8>,
     bturn: BcastTurn,
     now: f32,
-    /// A slot on a NOAA / Weatheradio channel since this time (s): the fake decoder hears a SAME warning there.
-    wx_since: Option<f32>,
-    same: Option<SameDecoded>,
-    /// When the fake pager system last sent (seconds of fake time).
-    paged_at: f32,
     /// An APRS packet going out on this slot until this time (s): the TX LED and keyed state for a moment.
     burst: Option<(u8, f32)>,
     /// DTMF-3's timing ([`RadioCmd::DtmfTiming`]: ms, delay in 10 ms) and a dialled sequence being sent until this
@@ -182,9 +178,6 @@ pub struct FakeRadio {
     dtmf: (u8, u8),
     dialling: Option<f32>,
 }
-
-/// The fake decoder's warning, heard 8 s after a slot settles on a weather channel (162.400-162.550 MHz).
-pub const SAME_HEADER: &[u8] = b"ZCZC-WXR-SVR-024031-024033+0045-2761828-KLWX/NWS-";
 
 impl FakeRadio {
     pub fn new() -> Self {
@@ -202,7 +195,6 @@ impl FakeRadio {
         path.rx(Rx::Bk(Sel::rx(live.slots[0].freq)), Cause::ActiveSlot, 0, &mut Steps::default()).ok();
         FakeRadio {
             live,
-            paged_at: 0.0,
             quiet: false,
             hint: None,
             beeps: 0,
@@ -243,8 +235,6 @@ impl FakeRadio {
             bcast: None,
             bturn: BcastTurn::new(),
             now: 0.0,
-            wx_since: None,
-            same: None,
             burst: None,
             dtmf: (100, 30),
             dialling: None,
@@ -470,12 +460,21 @@ impl FakeRadio {
             RadioCmd::Crossband(None) => self.set(Fake::Off),
             RadioCmd::SatRx(0) | RadioCmd::AcarsRx(0) => self.set(Fake::Off),
             RadioCmd::AcarsRx(f) => self.set(Fake::Acars(f)),
+            RadioCmd::FtxRx { freq: 0, .. } => self.set(Fake::Off),
+            RadioCmd::FtxRx { freq, .. } => self.set(Fake::Ftx { freq, tx: false }),
+            RadioCmd::FtxTx { audio_hz, .. } => {
+                if let Fake::Ftx { tx, .. } = &mut self.mode {
+                    *tx = audio_hz != 0;
+                }
+            }
             RadioCmd::SatRx(_) if !matches!(self.mode, Fake::Sat { .. }) => self.set(Fake::Sat { up: 0 }),
             RadioCmd::SatUp(f) => {
                 if let Fake::Sat { up } = &mut self.mode {
                     *up = f;
                 }
             }
+            // T2 implements the carrier; nothing to simulate yet.
+            RadioCmd::SatCarrier { .. } => {}
             RadioCmd::DtmfTiming { ms, delay_10ms } => self.dtmf = (ms, delay_10ms),
             RadioCmd::Beep { hz, ms } if !self.live.tx.keyed => {
                 self.beeps += 1;
@@ -493,48 +492,6 @@ impl FakeRadio {
         }
     }
 
-    /// A SAME header the fake decoder heard since the last call, for the app's `same_alert` (the firmware's
-    /// UI task gets the same from the DSP task over a channel).
-    pub fn take_same(&mut self) -> Option<SameDecoded> {
-        self.same.take()
-    }
-
-    /// The fake pager system (DEC-4): while the pager decoder is wanted, a page every 20 s, in turn from a
-    /// short list (text, numeric, tone only), as the DSP task's decoder would hand them to the UI task.
-    pub fn take_page(&mut self, wanted: bool) -> Option<ferrite_core::decoders::Page> {
-        use ferrite_core::decoders::{Page, PAGE_TEXT};
-        const PAGES: [(u32, u16, u8, &[u8]); 3] =
-            [(1_234_567, 1200, 3, b"NET TONIGHT 1930 ON 146.520 ALL WELCOME"), (1_234_570, 512, 0, b"5551234"), (1_234_571, 2400, 2, b"")];
-        if !wanted {
-            self.paged_at = self.now;
-            return None;
-        }
-        if self.now - self.paged_at < 20.0 {
-            return None;
-        }
-        self.paged_at = self.now;
-        let (capcode, baud, function, text) = PAGES[(self.now / 20.0) as usize % PAGES.len()];
-        let mut p = Page { capcode, baud, function, numeric: function == 0, len: text.len() as u8, text: [0; PAGE_TEXT] };
-        p.text[..text.len()].copy_from_slice(text);
-        Some(p)
-    }
-
-    /// While a slot sits on a weather channel, a warning comes 8 s in (once per visit).
-    fn same_step(&mut self, t: f32) {
-        let wx = self.live.slots.iter().position(|s| (mhz(162) + 40_000..=mhz(162) + 55_000).contains(&s.freq));
-        match (wx, self.wx_since) {
-            (Some(_), None) => self.wx_since = Some(t),
-            (Some(i), Some(t0)) if t - t0 >= 8.0 && t0 >= 0.0 => {
-                if let Some(header) = ferrite_core::same::parse(SAME_HEADER) {
-                    self.same = Some(SameDecoded { header, slot: i as u8, freq: self.live.slots[i].freq });
-                }
-                self.wx_since = Some(-1.0); // heard; not again until the slot leaves
-            }
-            (None, _) => self.wx_since = None,
-            _ => {}
-        }
-    }
-
     /// The broadcast (re)tuned now: the mode, unless home's strip sweeps beside it (MODE-5).
     fn fm_on(&mut self) {
         self.fm_t0 = Some(self.now);
@@ -544,7 +501,7 @@ impl FakeRadio {
     }
 
     fn set(&mut self, m: Fake) {
-        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. })) {
+        if !matches!((self.mode, m), (Fake::Hf { .. }, Fake::Hf { .. }) | (Fake::Ftx { .. }, Fake::Ftx { .. })) {
             self.live.mode = ModeLive::Off;
         }
         self.mode = m;
@@ -627,9 +584,10 @@ impl FakeRadio {
             Fake::XbStopped(stopped) => ModeLive::Xb(XbLive { stopped, ..Default::default() }),
             Fake::Sat { .. } => {
                 let rssi = -97 + ((t * 0.9).sin() * 9.0) as i16;
-                ModeLive::Sat { rssi, open: rssi > -100 }
+                ModeLive::Sat { rssi, open: rssi > -100, tx_done: 0, miss: 0, miss_why: SatTxMiss::None }
             }
             Fake::Acars(freq) => ModeLive::Acars { freq, rssi: -110, open: false },
+            Fake::Ftx { freq, tx } => ModeLive::Ftx { freq, rssi: -105, si4732: freq < 2_400_000, loading: 255, tx, tx_done: 0 },
         };
         // Transmit: speech, the mic level wandering 30-85%.
         if self.live.tx.keyed {
@@ -670,7 +628,6 @@ impl FakeRadio {
 
     pub fn step(&mut self, t: f32, active: u8) {
         self.last_step = t;
-        self.same_step(t);
         self.now = t;
         let now = self.ms();
         if active % 3 != self.active {
@@ -830,7 +787,7 @@ pub fn device_at(secs: u64) -> Device {
         cpu_pct: Some(6),
         cpu_speeds: [None; 3],
         audio: [0; 6],
-        decode: [0; 18],
+        decode: [0; 19],
         restart: [0; 2],
         spkmic: false,
         tx_built: true, // the fake radio transmits (into nothing)

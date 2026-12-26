@@ -216,8 +216,7 @@ mod tests {
 
     fn app() -> App {
         let set: &'static mut crate::settings::Settings = std::boxed::Box::leak(std::boxed::Box::new(crate::settings::Settings::DEFAULT));
-        let alert = std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        App::new(set, alert)
+        App::new(set)
     }
 
     /// The commands a feed sends.

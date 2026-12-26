@@ -722,21 +722,6 @@ fn star_enters_split_tx_and_hf() {
     assert_eq!(t.app.set.hf.freq, 707_400);
 }
 
-/// WX-4, WX-6, WX-7: an alert opens over any screen; OK silences, then opens the log; BACK home.
-#[test]
-fn alert_screen() {
-    let mut t = T::new();
-    t.tap(Key::Menu);
-    t.app.notify(b"Tornado warning", b"Ottawa", true);
-    assert!(matches!(t.app.screen(), Screen::Alert(_)));
-    assert!(matches!(t.app.screen(), Screen::Alert(a) if !a.silenced));
-    t.tap(Key::Menu);
-    assert!(matches!(t.app.screen(), Screen::Alert(a) if a.silenced));
-    assert!(matches!(t.app.screen(), Screen::Alert(_)));
-    t.tap(Key::Menu);
-    assert_eq!(t.app.screen().name(), "Event log");
-}
-
 fn xb_ready(t: &mut T) {
     t.app.set_region(Some(Region::Us), false);
     t.app.set_callsign(b"VA3ABC");
@@ -813,8 +798,7 @@ fn home_layouts() {
 fn radio_screens_draw() {
     let mut t = ready();
     let mut fb = FrameBuffer::new();
-    t.app.notify(b"Severe thunderstorm warning", b"Ottawa, Gatineau", true);
-    for d in [Dest::Transmit, Dest::TxRefused, Dest::Emergency, Dest::Scan, Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Alert, Dest::Crossband, Dest::Squelch, Dest::ShortcutMap] {
+    for d in [Dest::Transmit, Dest::TxRefused, Dest::Emergency, Dest::Scan, Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Crossband, Dest::Squelch, Dest::ShortcutMap] {
         t.hold(Key::Exit);
         t.render(&mut fb);
         t.app.open(d);
@@ -1104,13 +1088,27 @@ fn hold_8_types_the_offset_amount() {
 /// VFO-26, VFO-26.1: Europe's 70 cm offset is 7.6 MHz down; 2 m stays 600 kHz; the US keeps 5 MHz.
 #[test]
 fn region_offsets() {
-    use crate::slot::{band_shift, usual_shift, BAND_UHF, BAND_VHF};
+    use crate::slot::{band_shift, shift_at, usual_shift, BAND_6M, BAND_UHF, BAND_VHF};
     assert_eq!(band_shift(BAND_UHF, Some(Region::Europe)), 760_000);
     assert_eq!(usual_shift(43_900_000, Some(Region::Europe)), -760_000);
     assert_eq!(band_shift(BAND_VHF, Some(Region::Europe)), 60_000);
     assert_eq!(usual_shift(14_570_000, Some(Region::Europe)), -60_000);
     assert_eq!(usual_shift(44_400_000, Some(Region::Us)), 500_000);
     assert_eq!(band_shift(BAND_UHF, None), 500_000);
+    // VFO-26.1: 10 m is 100 kHz down; 6 m is 1 MHz down where 6 m is 50-54 MHz, 600 kHz in the UK, Europe and
+    // Other; UHF is unchanged.
+    assert_eq!(shift_at(mhz(29) + 62_000, None), 10_000);
+    assert_eq!(usual_shift(mhz(29) + 62_000, None), -10_000);
+    assert_eq!(shift_at(mhz(29) + 62_000, Some(Region::Europe)), 10_000);
+    assert_eq!(band_shift(BAND_6M, None), 100_000);
+    assert_eq!(band_shift(BAND_6M, Some(Region::Us)), 100_000);
+    assert_eq!(band_shift(BAND_6M, Some(Region::Europe)), 60_000);
+    assert_eq!(band_shift(BAND_6M, Some(Region::Uk)), 60_000);
+    assert_eq!(band_shift(BAND_6M, Some(Region::Other)), 60_000);
+    assert_eq!(usual_shift(mhz(53) + 15_000, Some(Region::Us)), -100_000);
+    assert_eq!(usual_shift(mhz(53) + 15_000, Some(Region::Europe)), -60_000);
+    assert_eq!(shift_at(mhz(446), Some(Region::Europe)), 760_000);
+    assert_eq!(band_shift(BAND_UHF, Some(Region::Us)), 500_000);
     // A VFO turned onto + on 70 cm in Europe takes 7.6 MHz.
     let mut t = ready();
     t.app.set_region(Some(Region::Europe), false);
@@ -1485,27 +1483,6 @@ fn channel_only_refuses_value_shortcuts() {
     assert!(matches!(t.app.screen(), Screen::Scope(_)));
 }
 
-/// XB-19: an alert while the repeater runs is a banner, the repeater keeps running, and the alert screen opens
-/// once it stops.
-#[test]
-fn alert_during_crossband_is_a_banner() {
-    let mut t = ready();
-    xb_ready(&mut t);
-    t.tap(Key::Hash);
-    assert_eq!(t.app.radio.mode, Mode::Xb);
-    t.app.notify(b"SAME", b"Tornado warning", true);
-    assert!(matches!(t.app.screen(), Screen::Crossband(_)), "no full-screen takeover");
-    assert_eq!(t.app.radio.mode, Mode::Xb, "the repeater keeps running");
-    assert!(t.app.toast.is_some_and(|x| x.head.as_bytes() == b"ALERT" && x.body.as_bytes() == b"Tornado warning"));
-    t.wait(5000);
-    assert!(matches!(t.app.screen(), Screen::Crossband(_)), "still waiting while it runs");
-    t.app.radio.tx_built = true;
-    t.tap(Key::Exit);
-    assert_ne!(t.app.radio.mode, Mode::Xb);
-    t.wait(100);
-    assert!(matches!(t.app.screen(), Screen::Alert(_)), "opens once the repeater stops: {:?}", t.app.screen());
-}
-
 /// DTMF-1, DTMF-3: the dialer's Send keys like PTT, hands the digits to the Radio task, and unkeys once the Radio
 /// task says they are out; the Transmit group's settings reach the Radio task when they change.
 #[test]
@@ -1563,34 +1540,6 @@ fn transmit_tones_reach_the_radio() {
     assert_eq!(t.app.slot_tones(1), (1, 2), "a VFO follows the radio's");
 }
 
-/// DEC-4: 0 4 2 4 types the capcode (digits only, 21 bits at most); empty keeps every capcode.
-#[test]
-fn capcode_typed_at_0_4_2_4() {
-    let mut t = T::new();
-    menu0(&mut t, &[4, 2, 4]);
-    assert!(matches!(t.app.screen(), Screen::Text(_)));
-    for d in [1, 2, 3, 4, 5, 6, 7] {
-        t.tap(Key::Digit(d));
-    }
-    t.tap(Key::Menu);
-    assert_eq!(t.app.set.pocsag_cap, 1_234_567);
-    t.app.screen = Screen::Home;
-    menu0(&mut t, &[4, 2, 4]);
-    for _ in 0..7 {
-        t.tap(Key::Exit); // delete the digits
-    }
-    t.tap(Key::Menu);
-    assert_eq!(t.app.set.pocsag_cap, 0, "empty: every capcode");
-    t.app.screen = Screen::Home;
-    menu0(&mut t, &[4, 2, 4]);
-    for d in [9, 9, 9, 9, 9, 9, 9] {
-        t.tap(Key::Digit(d));
-    }
-    t.tap(Key::Menu);
-    assert!(matches!(t.app.screen(), Screen::Text(_)), "over 2097151 stays to be fixed");
-    assert_eq!(t.app.set.pocsag_cap, 0);
-}
-
 /// GPS-23: OK on 0 6 6 sets the clock by hand, typed in local time; the clock's owner takes it as UTC.
 #[test]
 fn clock_set_by_hand() {
@@ -1605,9 +1554,13 @@ fn clock_set_by_hand() {
     }
     t.tap(Key::Menu);
     let local = ferrite_core::gps::unix_time(81_026, 143_000).unwrap();
-    assert_eq!(t.app.take_clock_set(), Some(local + 5 * 3600), "14:30 at UTC-5 is 19:30 UTC");
-    assert_eq!(t.app.take_clock_set(), None, "taken once");
-    // A date that doesn't exist stays to be fixed.
+    let want = local + 5 * 3600;
+    assert_eq!(t.app.clock_source(), 2, "manual setting enters ManualOverride immediately");
+    let got = t.app.utc_ms_now().expect("a clock");
+    assert!(got >= u64::from(want) * 1000 && got < u64::from(want + 5) * 1000, "14:30 at UTC-5 is 19:30 UTC, got {got}");
+    assert_eq!(t.app.clock_owner(), ferrite_core::utc::ClockOwner::ManualOverride);
+    let anchor = t.app.utc_ms_now().unwrap() - u64::from(t.app.now());
+    // A date that doesn't exist stays to be fixed and changes nothing.
     t.app.screen = Screen::Home;
     menu0(&mut t, &[6, 6]);
     t.tap(Key::Menu);
@@ -1616,19 +1569,9 @@ fn clock_set_by_hand() {
     }
     t.tap(Key::Menu);
     assert!(matches!(t.app.screen(), Screen::Text(_)));
-    assert_eq!(t.app.take_clock_set(), None);
-}
-
-/// DEC-7: 0 4 4 Popups is a real setting, # puts it back on.
-#[test]
-fn popups_setting() {
-    use crate::screens::groups::{change, reset};
-    let mut t = T::new();
-    assert!(t.app.set.popups, "on by default");
-    change(&mut t.app, &[4, 4], 1);
-    assert!(!t.app.set.popups);
-    reset(&mut t.app, &[4, 4]);
-    assert!(t.app.set.popups);
+    assert_eq!(t.app.clock_owner(), ferrite_core::utc::ClockOwner::ManualOverride);
+    let after = t.app.utc_ms_now().unwrap() - u64::from(t.app.now());
+    assert_eq!(anchor, after, "bad date changed nothing");
 }
 
 /// SCOPE-7, HOME-3: the scope screen and home's scope strip redraw their bars in place (no blank first: it
@@ -1723,6 +1666,7 @@ fn stops(m: Mode, c: &RadioCmd) -> bool {
         Mode::Xb => matches!(c, RadioCmd::Crossband(None)),
         Mode::Sat => matches!(c, RadioCmd::SatRx(0)),
         Mode::Acars => matches!(c, RadioCmd::AcarsRx(0)),
+        Mode::Ftx => matches!(c, RadioCmd::FtxRx { freq: 0, .. }),
         Mode::Off => false,
     }
 }
@@ -1749,14 +1693,15 @@ fn start(t: &mut T, m: Mode) {
         }
         Mode::Sat => t.open(Dest::Satellites),
         Mode::Acars => t.open(Dest::Acars),
+        Mode::Ftx => t.open(Dest::Ftx),
         Mode::Off => {}
     }
     assert_eq!(t.app.radio.mode, m, "{m:?} runs");
 }
 
-const MODES: [Mode; 9] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Fm, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars];
+const MODES: [Mode; 10] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Fm, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars, Mode::Ftx];
 /// The modes a screen runs (decision 352: FM broadcast is a slot in the band, which plays until it is tuned out).
-const SCREEN_MODES: [Mode; 8] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars];
+const SCREEN_MODES: [Mode; 9] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars, Mode::Ftx];
 
 /// HOME-2, SCOPE-4 and each mode's own rules: an exclusive mode stops with its screen, however the screen is left
 /// (BACK, hold BACK, the screen's timeout, PTT; the strip by leaving its layout), and only then: the Radio task
@@ -1786,7 +1731,7 @@ fn every_way_out_of_a_mode_stops_it() {
                     ptt(&mut t, true);
                     // keyed on another screen (Transmit): the mode stopped before the key-up, not after; HF mode
                     // transmits (or refuses) in place (HF-23, HF-24), the repeater is held (XB-14)
-                    if t.app.screen() != shown && !matches!(m, Mode::Hf | Mode::Xb) {
+                    if crate::uistate::id(t.app.screen()) != crate::uistate::id(shown) && !matches!(m, Mode::Hf | Mode::Xb) {
                         assert_eq!(t.app.radio.mode, Mode::Off, "{m:?}: PTT left its screen and the mode ran on");
                     }
                     ptt(&mut t, false);
@@ -1813,7 +1758,7 @@ fn every_way_out_of_a_mode_stops_it() {
                 // still running: only on its own screen (no timeout there; the scope refuses PTT unless listening,
                 // SCOPE-12.2), and nothing stopped
                 assert_eq!((t.app.radio.mode, sent), (m, 0), "{m:?}, {out:?}");
-                assert!(t.app.screen() == shown && matches!(out, Out::Timeout | Out::Ptt), "{m:?}, {out:?}: running behind another screen");
+                assert!(crate::uistate::id(t.app.screen()) == crate::uistate::id(shown) && matches!(out, Out::Timeout | Out::Ptt), "{m:?}, {out:?}: running behind another screen");
             }
         }
     }
@@ -2022,7 +1967,7 @@ fn random_use_keeps_modes_in_step() {
         Key::Menu, Key::Exit, Key::Up, Key::Down, Key::Left, Key::Right, Key::Slot, Key::VfoMem, Key::Digit(0),
         Key::Digit(1), Key::Digit(3), Key::Digit(7), Key::Star, Key::Hash, Key::Side(1), Key::Side(2),
     ];
-    const DESTS: [Dest; 9] = [Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Crossband, Dest::Scan, Dest::Squelch, Dest::Satellites, Dest::Acars];
+    const DESTS: [Dest; 10] = [Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Crossband, Dest::Scan, Dest::Squelch, Dest::Satellites, Dest::Acars, Dest::Ftx];
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Kind {
         Sweep,
@@ -2033,6 +1978,7 @@ fn random_use_keeps_modes_in_step() {
         Xb,
         Sat,
         Acars,
+        Ftx,
     }
     // the exclusive part (the broadcast is tracked apart: it may play beside the strip)
     fn kind(m: Mode) -> Option<Kind> {
@@ -2045,6 +1991,7 @@ fn random_use_keeps_modes_in_step() {
             Mode::Xb => Some(Kind::Xb),
             Mode::Sat => Some(Kind::Sat),
             Mode::Acars => Some(Kind::Acars),
+            Mode::Ftx => Some(Kind::Ftx),
         }
     }
     // the Radio task's view: what a command starts (Some) or stops (None)
@@ -2058,6 +2005,7 @@ fn random_use_keeps_modes_in_step() {
             RadioCmd::Crossband(x) => (Kind::Xb, x.is_some()),
             RadioCmd::SatRx(f) => (Kind::Sat, *f != 0),
             RadioCmd::AcarsRx(f) => (Kind::Acars, *f != 0),
+            RadioCmd::FtxRx { freq, .. } => (Kind::Ftx, *freq != 0),
             _ => return None,
         })
     }
@@ -2164,16 +2112,16 @@ fn random_use_keeps_modes_in_step() {
             seen.insert(std::format!("{m:?}"));
             assert_eq!(m, t.app.wanted_mode(), "seed {seed} step {step} ({what}): reconciled");
             assert_eq!(radio, (kind(m), t.app.radio.fm_on), "seed {seed} step {step} ({what}): the Radio task runs what the app thinks");
-            let fm = m == Mode::Fm || m == Mode::Strip && t.app.bcast_slot().is_some();
+            let fm = m == Mode::Fm || m == Mode::Strip && t.app.bcast_plays(); // BCR-6.1: not an off slot
             assert_eq!(t.app.radio.fm_on, fm, "seed {seed} step {step} ({what}): the broadcast plays in FM, or beside the strip");
             if radio == (Some(Kind::Sweep), true) {
                 beside += 1;
                 assert_eq!(m, Mode::Strip, "seed {seed} step {step} ({what}): only home's strip sweeps beside a broadcast");
                 assert!(!t.app.in_bcast_band(t.app.active), "seed {seed} step {step} ({what}): not with the broadcast slot active (HOME-14)");
             }
-            let mode_screen = |s: &Screen| matches!(s, Screen::Scope(_) | Screen::ToneSearch(_) | Screen::Counter(_) | Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Acars(_));
+            let mode_screen = |s: &Screen| matches!(s, Screen::Scope(_) | Screen::ToneSearch(_) | Screen::Counter(_) | Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Acars(_) | Screen::Ftx(_));
             if t.app.screen() == Screen::Home && t.app.set.layout == 0 && !t.app.back.iter().flatten().any(mode_screen) {
-                let want = if t.app.bcast_slot().is_some() && t.app.radio.keyed.is_none() { Mode::Fm } else { Mode::Off };
+                let want = if t.app.bcast_plays() && t.app.radio.keyed.is_none() { Mode::Fm } else { Mode::Off };
                 assert_eq!(m, want, "seed {seed} step {step} ({what}): home is normal receive, or the broadcast slot's");
             }
             if let Some(b) = t.app.bcast_slot() {
@@ -2369,60 +2317,6 @@ fn bar_callsign_without_a_clock() {
     t.app.status_bar(&t.live, &none).draw(&mut fb, None);
     let lit = (98..142).filter(|&x| (2..18).any(|y| fb.at(x, y) == ferrite_ui::theme::map(ferrite_ui::gfx::TEXT))).count();
     assert!(lit > 20, "the callsign drawn in the clock's slot ({lit} columns)");
-}
-
-/// MENU-31: OK (or its digit) on a frequency setting opens the frequency entry box; the digits as on home, OK or a
-/// whole frequency keeps it and BACK returns to the list; a frequency outside the setting's range is refused with the
-/// digits left to fix. 0 5 4 (APRS) and 0 4 2 3 (pager); a range preset's edges the same way.
-#[test]
-fn frequency_settings_open_the_entry_box() {
-    use crate::screens::entry::{EntryFor, FreqSet};
-    let mut t = ready();
-    menu0(&mut t, &[5, 4]);
-    assert!(matches!(t.app.screen(), Screen::Entry(e) if e.to == EntryFor::Setting(FreqSet::Aprs)), "{:?}", t.app.screen());
-    for d in [1, 4, 5, 4, 9, 5] {
-        t.tap(Key::Digit(d));
-    }
-    if matches!(t.app.screen(), Screen::Entry(_)) {
-        t.tap(Key::Menu);
-    }
-    assert_eq!(t.app.aprs_freq(), mhz(145) + 49_500);
-    assert!(matches!(t.app.screen(), Screen::Group(_)), "back on the list: {:?}", t.app.screen());
-    // out of range: refused, the entry stays with its digits
-    t.hold(Key::Exit);
-    menu0(&mut t, &[5, 4]);
-    for d in [4, 4, 6] {
-        t.tap(Key::Digit(d));
-    }
-    t.tap(Key::Menu);
-    assert!(matches!(t.app.screen(), Screen::Entry(e) if e.n == 3), "refused: still typing ({:?})", t.app.screen());
-    assert_eq!(t.app.aprs_freq(), mhz(145) + 49_500, "unchanged");
-    // off the 5 kHz grid
-    for _ in 0..3 {
-        t.tap(Key::Exit);
-    }
-    for d in [1, 4, 4, 3, 9, 1] {
-        t.tap(Key::Digit(d));
-    }
-    t.tap(Key::Menu);
-    assert_eq!(t.app.aprs_freq(), mhz(145) + 49_500, "144.391 is off the grid");
-    // the pager
-    t.hold(Key::Exit);
-    menu0(&mut t, &[4, 2, 3]);
-    assert!(matches!(t.app.screen(), Screen::Entry(e) if e.to == EntryFor::Setting(FreqSet::Pager)));
-    for d in [4, 3, 9, 9, 8, 7, 5] {
-        t.tap(Key::Digit(d));
-    }
-    if matches!(t.app.screen(), Screen::Entry(_)) {
-        t.tap(Key::Menu);
-    }
-    assert_eq!(t.app.set.pocsag_freq, mhz(439) + 98_750);
-    // BACK on an empty box leaves without a change
-    t.hold(Key::Exit);
-    menu0(&mut t, &[4, 2, 3]);
-    t.tap(Key::Exit);
-    assert!(matches!(t.app.screen(), Screen::Group(_)));
-    assert_eq!(t.app.set.pocsag_freq, mhz(439) + 98_750);
 }
 
 /// MENU-31: a range preset's edges take a typed frequency with the knob's checks: start under end, 18-1300 MHz,
@@ -2651,8 +2545,8 @@ fn system_and_about_rows() {
     assert_eq!(show(Page::About, "ID", 0, &id), "R28JM FRR1S 27V4T WPTH0", "one row");
 }
 
-/// PWR-26.1, PWR-26.9: the App's reasons for the build's speed: a key (3 s), the pager and SAME decoders (not APRS: PWR-26.9)
-/// (SAME only on a weather channel), a scan, an exclusive mode, transmit and the Transmit screen; none at rest.
+/// PWR-26.1, PWR-26.9: the App's reasons for the build's speed: a key (3 s), a scan, an exclusive mode, transmit
+/// and the Transmit screen; none at rest, and APRS mode alone isn't one (its capture leaves the App).
 #[test]
 fn clock_reasons() {
     use ferrite_core::clocktree::why;
@@ -2667,16 +2561,6 @@ fn clock_reasons() {
     t.app.set.aprs_mode = true;
     assert_eq!(r(&t), 0, "PWR-26.9: APRS mode alone (its capture, while the squelch is open, is the reason)");
     t.app.set.aprs_mode = false;
-    t.app.set.pocsag_on = true;
-    t.live.slots[1].freq = t.app.set.pocsag_freq;
-    assert_eq!(r(&t), why::DECODE, "the pager decoder");
-    t.app.set.pocsag_on = false;
-    t.app.set.same = true;
-    assert!(t.app.same_wanted(), "alerts on in the US");
-    t.live.slots[1].freq = 16_240_000;
-    assert_eq!(r(&t), why::DECODE, "SAME on a weather channel");
-    t.live.slots[1].freq = 14_652_000;
-    assert_eq!(r(&t), 0, "SAME off the weather channels");
     t.live.slots[0].scanning = true;
     assert_eq!(r(&t), why::SCAN);
     t.live.slots[0].scanning = false;
@@ -2700,9 +2584,9 @@ fn system_clock_row() {
         String::from_utf8(b.as_bytes().to_vec()).unwrap()
     };
     assert_eq!(show(&Device::default()), "Not measured", "the simulators");
-    let mut d = Device { mcu: ferrite_core::msg::McuClock { mhz: 24, switches: 1_234, held_us: 180, why: 0 }, ..Default::default() };
+    let mut d = Device { mcu: ferrite_core::msg::McuClock { mhz: 24, switches: 1_234, held_us: 180, why: 0, stuck: 0 }, ..Default::default() };
     assert_eq!(show(&d), "24 MHz \u{b7} 1,234 switches");
-    d.mcu = ferrite_core::msg::McuClock { mhz: 120, switches: 1, held_us: 180, why: 1 };
+    d.mcu = ferrite_core::msg::McuClock { mhz: 120, switches: 1, held_us: 180, why: 1, stuck: 0 };
     assert_eq!(show(&d), "120 MHz \u{b7} 1 switch");
     d.mcu.switches = 1_002_003;
     assert_eq!(show(&d), "120 MHz \u{b7} 1,002,003 switches");
@@ -2754,28 +2638,6 @@ fn aprs_mute_follows_the_setting_and_star() {
     t.tap(Key::Star);
     assert_ne!(t.app.mute & c, 0, "quick mute as any slot");
     assert!(t.app.set.aprs_mute, "the setting untouched without APRS mode");
-}
-
-/// DEC-6.1, LINK-19: DTMF heard on a slot takes its card's state word, in green ("DTMF 101#"), ahead of a tone
-/// hint; gone again when the Radio task clears it. 0 4 3 is on by default, off in Low Power Mode (DEC-6).
-#[test]
-fn card_shows_dtmf_heard() {
-    let mut t = T::new();
-    assert!(t.app.settings().dtmf_rx && t.app.dtmf_wanted());
-    t.live.slots[0].squelch_open = true;
-    t.live.slots[0].heard_tone = 885;
-    let mut d = ferrite_core::dtmfrx::Heard::NONE;
-    for c in [1, 0, 1, 15] {
-        d.push(c);
-    }
-    t.live.slots[0].dtmf = d;
-    t.wait(100);
-    let l = line_of(&t, "card A");
-    assert!(l.contains("state=\"DTMF\" hint=\"DTMF 101#\""), "{l}");
-    assert_eq!(t.app.state(0, &t.live).1, ferrite_ui::gfx::GREEN);
-    t.live.slots[0].dtmf = ferrite_core::dtmfrx::Heard::NONE;
-    t.wait(100);
-    assert!(line_of(&t, "card A").contains("hint=\"Heard 88.5\""));
 }
 
 /// WATCH-11.2, WATCH-11.3, SBAR-17: when the relay cancels watch (the Radio task marks the watched slots that need

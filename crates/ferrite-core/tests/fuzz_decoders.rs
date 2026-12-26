@@ -1,13 +1,9 @@
-//! The other decoders the radio runs on what it hears, fuzzed in the normal tests (ferrite-fuzzkit): POCSAG
-//! (codewords, and audio through the decoder slot), DSC (bits through the framer, symbols through the message
-//! reader, audio), SSTV (audio), SAME headers (the BK4829's FIFO words through the assembler, then the parser) and
-//! the DTMF digit tracker. Seeds come from the decoders' own encoders and, when present, the test data's
-//! recordings (`pocsag/`, `dsc/`, found by `testdata_dir`'s rule). Invariant: no panic, nothing slower than the
-//! limit, results inside their buffers.
+//! The other decoders the radio runs on what it hears, fuzzed in the normal tests (ferrite-fuzzkit): DSC (bits
+//! through the framer, symbols through the message reader, audio) and SSTV (audio). Seeds come from the decoders'
+//! own encoders and, when present, the test data's recordings (`dsc/`, found by `testdata_dir`'s rule). Invariant:
+//! no panic, nothing slower than the limit, results inside their buffers.
 
 use ferrite_core::decoders::{Decoder, Found, RATE_HZ};
-use ferrite_core::dtmfrx::{Track, MAX as DTMF_MAX};
-use ferrite_core::same_rx::{Assembler, Orient, Repeats, Step};
 use ferrite_fuzzkit::{bytes_to_samples, mutate, read_wav, samples_to_bytes, testdata, Fuzz, Rng};
 use std::sync::OnceLock;
 
@@ -43,13 +39,6 @@ fn recordings(dir: &str, max: usize) -> Vec<Vec<u8>> {
             samples_to_bytes(&s[start..(start + max).min(s.len())])
         })
         .collect()
-}
-
-fn pocsag_words(address: u32, text: &[u8], alpha: bool) -> Vec<u32> {
-    let mut w = Vec::new();
-    let c = if alpha { upocsag::encode::Content::Alpha(text) } else { upocsag::encode::Content::Numeric(text) };
-    upocsag::encode::encode(address, if alpha { 3 } else { 0 }, c, |x| w.push(x));
-    w
 }
 
 /// A DSC call's bits as sent: dot pattern, phasing, DX and RX copies (as udsc's unit tests build them).
@@ -136,36 +125,6 @@ fn through(mut d: Decoder, audio: &[u8]) {
 }
 
 #[test]
-fn fuzz_pocsag_words() {
-    let mut corpus: Vec<Vec<u8>> = Vec::new();
-    for (a, t, alpha) in [(1_234_567u32, &b"HELLO WORLD 73"[..], true), (8, b"0123456789*U -[]", false), (2_097_151, b"", true), (77, b"A much longer message that takes several batches to send, more than one", true)] {
-        corpus.push(pocsag_words(a, t, alpha).iter().flat_map(|w| w.to_le_bytes()).collect());
-    }
-    Fuzz::new("pocsag_words", 0x9C5A, 40_000).run(
-        |r| {
-            let mut d = mutated(r, &corpus, 1024);
-            d.truncate(d.len() & !3);
-            d
-        },
-        |data| {
-            let mut d: upocsag::decode::Decoder = upocsag::decode::Decoder::new();
-            d.sync();
-            let check = |m: &upocsag::decode::Message| {
-                assert!(m.data().len() * 8 >= m.bits());
-                let _ = (m.numeric().count(), m.alpha().count());
-            };
-            for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
-                if i % 17 == 16 {
-                    d.sync();
-                }
-                d.word(u32::from_le_bytes(*w), check);
-            }
-            d.end(check);
-        },
-    );
-}
-
-#[test]
 fn fuzz_dsc_framer() {
     let corpus: Vec<Vec<u8>> = dsc_calls().iter().map(|c| dsc_bits(c)).collect();
     Fuzz::new("dsc_framer", 0xD5C1, 20_000).run(
@@ -234,139 +193,8 @@ fn fuzz_sstv_audio() {
     Fuzz::new("sstv_audio", 0x557F, 150).slow_ms(5_000).run(|r| mutated(r, &corpus, 160_000), |a| through(Decoder::sstv(), a));
 }
 
-const SAME: &[u8] = b"ZCZC-WXR-TOR-039173-039051-139069+0030-1591829-KCLE/NWS-";
-
-/// A header's text after `ZCZC` as the chip's FIFO words in orientation `o` (the inverse of `Orient::bytes`).
-fn same_words(text: &[u8], o: Orient) -> Vec<u8> {
-    let mut d = text[4..].to_vec();
-    if d.len() % 2 == 1 {
-        d.push(0);
-    }
-    let mut out = Vec::new();
-    for p in d.chunks(2) {
-        let (mut a, mut b) = (p[0], p[1]);
-        if o.reversed {
-            (a, b) = (a.reverse_bits(), b.reverse_bits());
-        }
-        let (hi, lo) = if o.low_first { (b, a) } else { (a, b) };
-        out.extend(u16::from_be_bytes([hi, lo]).to_le_bytes());
-    }
-    out
-}
-
-#[test]
-fn fuzz_same() {
-    let headers: [&[u8]; 3] = [SAME, b"ZCZC-EAS-RWT-000000+0015-0011200-WAEB/AM -", b"ZCZC-CIV-CEM-024031-024033-024510-024005+0100-3651430-WBAL/TV -"];
-    let mut corpus: Vec<Vec<u8>> = Vec::new();
-    for h in headers {
-        for o in Orient::ALL {
-            let mut v = vec![b'W'];
-            v.extend(same_words(h, o));
-            corpus.push(v);
-        }
-        let mut v = vec![b'T'];
-        v.extend_from_slice(h);
-        corpus.push(v);
-    }
-    Fuzz::new("same", 0x5A3E, 60_000).run(
-        |r| mutated(r, &corpus, 300),
-        |d| {
-            let Some((&kind, rest)) = d.split_first() else { return };
-            let mut rep = Repeats::new();
-            if kind == b'T' {
-                // the text alone, twice: the second is a repeat
-                if let Some(h) = ferrite_core::same::parse(rest) {
-                    let _ = format!("{h:?}");
-                    assert!(rep.take(rest, 10).is_some());
-                    assert!(rep.take(rest, 20).is_none(), "a repeat within 5 minutes");
-                }
-                return;
-            }
-            let mut a = Assembler::new();
-            a.start();
-            for w in rest.as_chunks::<2>().0 {
-                match a.push(u16::from_le_bytes([w[0], w[1]])) {
-                    Step::More => {}
-                    Step::Done => {
-                        assert!(a.text().starts_with(b"ZCZC"));
-                        if let Some(h) = rep.take(a.text(), 100) {
-                            let _ = format!("{h:?}");
-                        }
-                        a.start();
-                    }
-                    Step::Bad => a.start(),
-                }
-            }
-        },
-    );
-}
-
-#[test]
-fn fuzz_dtmf_track() {
-    Fuzz::new("dtmf_track", 0xD7F0, 20_000).run(
-        |r| {
-            let n = r.len(200);
-            r.bytes(n * 3)
-        },
-        |d| {
-            let mut t = Track::NEW;
-            let mut now = 0u32;
-            for e in d.as_chunks::<3>().0 {
-                now = now.wrapping_add(u16::from_le_bytes([e[1], e[2]]) as u32 * if e[0] & 0x80 != 0 { 97 } else { 1 });
-                if e[0] & 0x40 != 0 {
-                    let _ = t.tick(now, e[0] & 0x20 != 0);
-                } else {
-                    t.digit(e[0] & 0x0F, now); // the detector gives 0 to 15
-                }
-                assert!(t.heard.len() <= DTMF_MAX);
-                for i in 0..t.heard.len() {
-                    assert!(b"0123456789ABCD*#".contains(&t.heard.char(i)), "{}", t.heard.char(i));
-                }
-            }
-        },
-    );
-}
-
 // ---- Liveness and bounds (ferrite#73: a freeze after traffic): each decoder that has eaten garbage is back to idle,
 // within a stated bound, for the next good signal; nothing it holds grows past its buffer.
-
-/// DEC-4, DEC-23: the pager receiver (the BK4829 modem's FIFO words into pages) gives a good page after any
-/// mix of syncs, words and ends: the modem's next sync starts afresh, whatever the last transmission left (half a
-/// codeword, a batch cut short, a frame run past its end).
-#[test]
-fn fuzz_pager_recovers() {
-    use ferrite_core::pagerrx::PagerRx;
-    let page = pocsag_words(1_234_567, b"FERRITE 73", true);
-    let first = page.iter().position(|&w| w == upocsag::SYNC).expect("a sync codeword");
-    let words: Vec<u16> = page[first + 1..].iter().flat_map(|&cw| [((cw >> 16) as u16).swap_bytes(), (cw as u16).swap_bytes()]).collect();
-    let corpus: Vec<Vec<u8>> = vec![words.iter().flat_map(|w| w.to_le_bytes()).collect()];
-    Fuzz::new("pager_recovers", 0x9C5B, 20_000).run(
-        |r| mutated(r, &corpus, 1200),
-        |d| {
-            let Some((&baud, rest)) = d.split_first() else { return };
-            let mut rx = PagerRx::new(ferrite_core::pagerrx::BAUDS[baud as usize & 1]);
-            // the garbage: each 3 bytes an event (a word, now and then a sync or an end)
-            for e in rest.as_chunks::<3>().0 {
-                match e[0] & 0x1F {
-                    0 => rx.sync(|_| {}),
-                    1 => rx.end(|_| {}),
-                    _ => rx.word(u16::from_le_bytes([e[1], e[2]]), |p| assert!(p.len as usize <= p.text.len())),
-                }
-            }
-            let mut got = Vec::new();
-            rx.sync(|_| {});
-            for &w in &words {
-                rx.word(w, |p| got.push(p));
-            }
-            rx.end(|p| got.push(p));
-            assert!(
-                got.iter().any(|p| p.capcode == 1_234_567 && &p.text[..p.len as usize] == b"FERRITE 73"),
-                "a good page lost after garbage ({} pages)",
-                got.len()
-            );
-        },
-    );
-}
 
 /// DEC-5: the DSC framer finds a good call after any bits, within a bound: a false lock (or a call cut short)
 /// holds it at most 2 x (MAX_SYMBOLS + 8) words (960 bits, 8 s at 1200 baud), so the call comes after that many
@@ -405,83 +233,6 @@ fn fuzz_dsc_recovers() {
             for c in &clean {
                 assert!(got.contains(c), "a good DSC call lost after garbage");
             }
-        },
-    );
-}
-
-/// DEC-19: the SAME assembler, fed FIFO words with no sync between (a missed sync interrupt, words after a bad
-/// burst), ends each burst within its buffer (Done or Bad before 4 + MAX_LEN bytes) and never panics; after the
-/// next sync a good header comes out whole.
-#[test]
-fn fuzz_same_recovers() {
-    let mut corpus: Vec<Vec<u8>> = Vec::new();
-    for o in Orient::ALL {
-        corpus.push(same_words(SAME, o));
-    }
-    Fuzz::new("same_recovers", 0x5A3F, 30_000).run(
-        |r| {
-            let mut v = vec![r.byte()];
-            v.extend(mutated(r, &corpus, 1200));
-            v
-        },
-        |d| {
-            let Some((&o, g)) = d.split_first() else { return };
-            let mut a = Assembler::new();
-            let mut since = 0usize;
-            for w in g.as_chunks::<2>().0 {
-                // no start(): the words keep coming as the radio's FIFO could hand them
-                since += 1;
-                match a.push(u16::from_le_bytes([w[0], w[1]])) {
-                    Step::More => assert!(since <= ferrite_core::same_rx::MAX_LEN / 2 + 8, "a burst that never ends"),
-                    Step::Done | Step::Bad => since = 0,
-                }
-                assert!(a.text().len() <= 4 + ferrite_core::same_rx::MAX_LEN);
-            }
-            let o = Orient::ALL[o as usize % 4];
-            a.start();
-            let mut done = false;
-            for w in same_words(SAME, o).as_chunks::<2>().0 {
-                if a.push(u16::from_le_bytes([w[0], w[1]])) == Step::Done {
-                    done = true;
-                    break;
-                }
-            }
-            assert!(done && a.text() == SAME, "a good header lost after garbage");
-        },
-    );
-}
-
-/// DEC-6, DEC-6.2: the DTMF digits clear HOLD_MS after the last digit once the carrier is gone, whatever the
-/// clock did before (jumps either way, the 49.7-day wrap of the millisecond count, zero): the string can't stick.
-#[test]
-fn fuzz_dtmf_clears() {
-    Fuzz::new("dtmf_clears", 0xD7F1, 20_000).run(
-        |r| {
-            let n = r.len(100);
-            r.bytes(n * 5)
-        },
-        |d| {
-            let mut t = Track::NEW;
-            let mut now = 0u32;
-            let mut last = None;
-            for e in d.as_chunks::<5>().0 {
-                let v = u32::from_le_bytes([e[1], e[2], e[3], e[4]]);
-                now = match e[0] >> 6 {
-                    0 => now.wrapping_add(v % 2000),
-                    1 => now.wrapping_sub(v % 100_000),
-                    2 => v,
-                    _ => now,
-                };
-                if e[0] & 0x20 != 0 {
-                    t.digit(e[0] & 0x0F, now);
-                    last = Some(now);
-                } else {
-                    let _ = t.tick(now, e[0] & 0x10 != 0);
-                }
-            }
-            let Some(at) = last else { return };
-            let _ = t.tick(at.wrapping_add(ferrite_core::dtmfrx::HOLD_MS), false);
-            assert!(t.heard.is_empty(), "the digits stuck after the carrier went");
         },
     );
 }

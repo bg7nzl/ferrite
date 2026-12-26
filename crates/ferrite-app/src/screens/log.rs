@@ -1,7 +1,7 @@
-//! The event log (MENU 0 4 1; manual chapters 24 and 27, INBOX-6 to INBOX-10, MENU-26), and one
+//! The event log (MENU 0 9 9 5; manual chapters 24 and 27, INBOX-6 to INBOX-10, MENU-26), and one
 //! event's detail (C1, C2). Newest first, unread marked; ◀▶ filter by source with that source's unread count
 //! (INBOX-9); OK opens the detail and marks it read; # "Go" tunes the active slot to it (INBOX-10); hold MENU
-//! for the log's options (mark all read, clear, decoder settings).
+//! for the log's options (mark all read, clear).
 
 use super::lists::*;
 use super::opts::Of;
@@ -31,12 +31,6 @@ pub struct Log {
 impl Log {
     pub fn new() -> Self {
         Log { cur: Cursor::default(), filter: 0, detail: false }
-    }
-
-    /// DEC-22: Pages, the log on its POCSAG filter.
-    pub fn pages() -> Self {
-        let i = Src::ALL.iter().position(|&s| s == Src::Pocsag).unwrap_or(0);
-        Log { filter: i as u8 + 1, ..Log::new() }
     }
 
     fn src(self) -> Option<Src> {
@@ -117,7 +111,7 @@ impl View for Log {
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let data = cx.store.data();
         if !self.detail && self.filter != 0 {
-            // DEC-22: opened on a filter (Pages) the cursor starts on the first event the filter keeps
+            // DEC-22: opened on a filter the cursor starts on the first event the filter keeps
             let k = keep(cx.store, self.src());
             let first = Cursor::first(data.events(), &k);
             if !k(self.cur.sel) && k(first.sel) {
@@ -132,10 +126,7 @@ impl View for Log {
         }
         if self.detail {
             match data.event(self.cur.sel) {
-                Some(mut e) => {
-                    crate::pager::page_named(data, &mut e); // DEC-24.1
-                    detail(app, lcd, &e, self.cur.sel, cx)
-                }
+                Some(e) => detail(app, lcd, &e, cx),
                 None => app.empty(lcd, b"No such event", b"The log was cleared"),
             }
             return;
@@ -161,8 +152,7 @@ impl View for Log {
         }
         app.list_head(lcd, l.as_bytes(), r.as_bytes());
         let rows = self.cur.rows(n, ROWS2, &k, |row, i| {
-            if let Some(mut e) = data.event(i) {
-                crate::pager::page_named(data, &mut e); // DEC-24.1
+            if let Some(e) = data.event(i) {
                 let (mut t, mut sub, mut time, mut f) = (Buf::<24>::new(), Buf::<48>::new(), Buf::<12>::new(), Buf::<16>::new());
                 title(&e, &mut t, true);
                 summary(&e, &mut sub);
@@ -207,7 +197,7 @@ fn is_distress(e: &Event) -> bool {
 }
 
 /// The row's title: who or what. On a list's row a page's capcode is the number alone (DEC-22: the row's tag says
-/// POCSAG); the detail names it. A named capcode's name takes its place on both (DEC-24.1: [`crate::pager::page_named`]).
+/// POCSAG); the detail names it. A named capcode's name takes its place on both (DEC-24.1).
 fn title(e: &Event, b: &mut Buf<24>, row: bool) {
     b.clear();
     match e.src {
@@ -224,6 +214,7 @@ fn title(e: &Event, b: &mut Buf<24>, row: bool) {
         Src::Selcall => {
             let _ = uwrite!(b, "{} {}", Txt(e.name.as_bytes()), e.id);
         }
+        Src::Ftx => b.push(e.name.as_bytes()),
     }
 }
 
@@ -319,7 +310,7 @@ fn same(h: &[u8]) -> Same<'_> {
 }
 
 /// C2: the event's fields by type (chapter 27, "Event detail").
-fn detail(app: &mut App, lcd: &mut impl Panel, e: &Event, i: u16, cx: &Cx<impl ChannelStore>) {
+fn detail(app: &mut App, lcd: &mut impl Panel, e: &Event, cx: &Cx<impl ChannelStore>) {
     let (mut t, mut time, mut age) = (Buf::<24>::new(), Buf::<12>::new(), Buf::<12>::new());
     title(e, &mut t, false);
     clock_text(cx.dev.clock_min, e.ago_s, &mut time);
@@ -396,6 +387,9 @@ fn detail(app: &mut App, lcd: &mut impl Panel, e: &Event, i: u16, cx: &Cx<impl C
             add("Waypoint", e.name.as_bytes());
             add("Arrival", e.text.as_bytes());
         }
+        Src::Ftx => {
+            add("Timing", e.text.as_bytes());
+        }
     }
     if let Some(p) = e.pos {
         let mut pb = Buf::<32>::new();
@@ -422,19 +416,7 @@ fn detail(app: &mut App, lcd: &mut impl Panel, e: &Event, i: u16, cx: &Cx<impl C
     }
     // The message itself, wrapped, under the rows.
     let y = y + 6;
-    if e.src == Src::Pocsag && e.part & crate::data::PART_LONG != 0 {
-        return long_page(app, lcd, cx.store.data(), i, e, y); // DEC-4.5
-    }
     note(app, lcd, body, y);
-}
-
-/// DEC-4.5: a long page's whole text, from its first record (`i`, `e`) and its later parts, under the rows: the
-/// 240-byte text is held only in this frame.
-#[inline(never)]
-fn long_page(app: &mut App, lcd: &mut impl Panel, d: &dyn crate::data::Data, i: u16, e: &Event, y: i32) {
-    let mut t = Buf::<{ crate::data::PAGE_MAX }>::new();
-    crate::pager::page_text(d, i, e, &mut t);
-    note(app, lcd, t.as_bytes(), y);
 }
 
 /// The detail's message, wrapped from `y` down to the hint bar.
@@ -458,6 +440,7 @@ impl Event {
             Src::Dtmf => b"DTMF sequence",
             Src::Selcall => b"Selcall",
             Src::Gps => b"Waypoint arrival",
+            Src::Ftx => b"FTX decode timing",
         }
     }
 }

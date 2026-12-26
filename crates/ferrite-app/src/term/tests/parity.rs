@@ -90,13 +90,29 @@ fn aprs_page() {
     assert!(r.vt.has("Beacon now") || r.vt.has("Not sent"), "{}", r.vt.text());
 }
 
-/// TERM-50: the GPS page shows the radio's position page as text and the satellites; G steps 0 6 1.
+/// TERM-50, FR-13: the GPS page shows the radio's position page as text and the satellites only while the radio's
+/// own Position or Satellites page (the detail NMEA set) is open; in the normal set the satellite list is
+/// explicitly empty, not a stale one; G steps 0 6 1.
 #[test]
 fn gps_page() {
     let mut r = Rig::main();
     r.send(b"6");
     assert_eq!(r.term.page(), Page::Gps);
     assert!(r.vt.has("Satellites in view") && r.vt.has("PRN"), "{}", r.vt.text());
+    assert!(r.vt.has("Satellites in view   0"), "normal set: explicitly empty:\n{}", r.vt.text());
+    // The radio's Position page is open: the detail set supplies the sky, and the terminal lists it.
+    r.app.screen = Screen::Gps(crate::screens::gps::Gps::new(crate::screens::gps::Page::Position));
+    for _ in 0..12 {
+        r.poll();
+    }
+    assert!(r.vt.has("Satellites in view   12"), "detail set: the sats:\n{}", r.vt.text());
+    assert!(r.vt.has("yes"), "used row shown:\n{}", r.vt.text());
+    // Back to normal: empty again, never the old list.
+    r.app.go_home();
+    for _ in 0..12 {
+        r.poll();
+    }
+    assert!(!r.vt.has("yes"), "normal: no stale rows:\n{}", r.vt.text());
     let g = r.app.set.gps;
     r.send(b"g");
     assert_ne!(r.app.set.gps, g);
@@ -116,4 +132,44 @@ fn settings_rows_open_pages() {
     r.send(b"433"); // 0 3 2: the frequency counter, a page on the radio
     assert_eq!(r.term.page(), Page::Settings);
     assert!(r.vt.has("open it there"), "{}", r.vt.text());
+}
+
+/// GPS-33.1 shared with the terminal: GPS off with no fresh position refuses Beacon now at once (the note says
+/// why, nothing queued); GPS Auto waits for a fix (queued); the Fixed source still sends with the GPS off.
+#[test]
+fn aprs_beacon_position_states() {
+    use crate::settings::{GPS_AUTO, GPS_OFF};
+    // GPS off, no fix: refused at once.
+    let mut r = Rig::main();
+    r.app.set_aprs_mode(true);
+    r.app.settings_mut().gps = GPS_OFF;
+    r.store.fix.set(None);
+    r.send(b"5");
+    assert_eq!(r.term.page(), Page::Aprs);
+    r.send(b"b");
+    assert!(r.vt.has("no position"), "{}", r.vt.text());
+    assert!(!r.vt.has("Beacon now: queued"), "{}", r.vt.text());
+    assert!(!r.store.beacon_asked(), "nothing requested behind the refusal");
+
+    // GPS Auto, no fix: accepted, waiting for a fix.
+    let mut r = Rig::main();
+    r.app.set_aprs_mode(true);
+    r.app.settings_mut().gps = GPS_AUTO;
+    r.store.fix.set(None);
+    r.send(b"5");
+    r.send(b"b");
+    assert!(r.vt.has("Beacon now: queued"), "{}", r.vt.text());
+    assert!(r.store.beacon_asked(), "the beacon was requested");
+
+    // GPS off with the Fixed source: sends the fixed position.
+    let mut r = Rig::main();
+    r.app.set_aprs_mode(true);
+    r.app.settings_mut().gps = GPS_OFF;
+    r.app.settings_mut().fixed_on = true;
+    r.app.settings_mut().aprs_fixed = true;
+    r.store.fix.set(None);
+    r.send(b"5");
+    r.send(b"b");
+    assert!(r.vt.has("Beacon now: queued"), "{}", r.vt.text());
+    assert!(r.store.beacon_asked(), "the fixed position was beaconed");
 }

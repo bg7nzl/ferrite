@@ -75,17 +75,45 @@ pub struct Demod {
 
 impl Demod {
     pub fn new(rate: u32) -> Demod {
+        let mut slot = core::mem::MaybeUninit::<Demod>::uninit();
+        // SAFETY: `slot` is aligned stack storage for `Demod`, written fully by `init_in_place`.
+        unsafe {
+            Self::init_in_place(slot.as_mut_ptr(), rate);
+            slot.assume_init()
+        }
+    }
+
+    /// Write a fresh discriminator into `dst` without building `Demod` on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, currently uninitialised or already invalid, and unaliased
+    /// for the duration of the call. Previous contents are overwritten and not dropped.
+    pub unsafe fn init_in_place(dst: *mut Self, rate: u32) {
         // the mixer's step from the sine table (0.3 Hz at most off): no series at run time
         let step = (LEADER_HZ as u64 * (1u64 << 32) / rate as u64) as u32;
         let (c, s) = (crate::math::sin_at(step.wrapping_add(1 << 30)) as f32 / 32767.0, crate::math::sin_at(step) as f32 / 32767.0);
         // two running sums: nulls at 3 and 4 kHz from the centre, where the mixer's image falls
         let l1 = ((rate + 1500) / 3000).clamp(2, BOX as u32) as usize;
         let l2 = ((rate + 2000) / 4000).clamp(2, BOX as u32) as usize;
-        Demod { rate: rate as f32, osc: (1.0, 0.0), rot: (c, s), n: 0, l1, l2, b1: [(0.0, 0.0); BOX], b2: [(0.0, 0.0); BOX], s1: (0.0, 0.0), s2: (0.0, 0.0), i1: 0, i2: 0, prev: (0.0, 0.0), band: [
-            Biquad::new(rate, 1000, 0.707, true),
-            Biquad::new(rate, 2500, 0.541, false),
-            Biquad::new(rate, 2500, 1.307, false),
-        ] }
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).rate).write(rate as f32);
+            core::ptr::addr_of_mut!((*dst).osc).write((1.0, 0.0));
+            core::ptr::addr_of_mut!((*dst).rot).write((c, s));
+            core::ptr::addr_of_mut!((*dst).n).write(0);
+            core::ptr::addr_of_mut!((*dst).l1).write(l1);
+            core::ptr::addr_of_mut!((*dst).l2).write(l2);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).b1).cast::<u8>(), 0, core::mem::size_of::<[(f32, f32); BOX]>());
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).b2).cast::<u8>(), 0, core::mem::size_of::<[(f32, f32); BOX]>());
+            core::ptr::addr_of_mut!((*dst).s1).write((0.0, 0.0));
+            core::ptr::addr_of_mut!((*dst).s2).write((0.0, 0.0));
+            core::ptr::addr_of_mut!((*dst).i1).write(0);
+            core::ptr::addr_of_mut!((*dst).i2).write(0);
+            core::ptr::addr_of_mut!((*dst).prev).write((0.0, 0.0));
+            let band = core::ptr::addr_of_mut!((*dst).band);
+            core::ptr::addr_of_mut!((*band)[0]).write(Biquad::new(rate, 1000, 0.707, true));
+            core::ptr::addr_of_mut!((*band)[1]).write(Biquad::new(rate, 2500, 0.541, false));
+            core::ptr::addr_of_mut!((*band)[2]).write(Biquad::new(rate, 2500, 1.307, false));
+        }
     }
 
     /// The filters' delay, samples.
@@ -132,6 +160,17 @@ fn level(f: f32) -> u8 {
     clamp_u8((f - BLACK_HZ as f32) * 255.0 / (WHITE_HZ - BLACK_HZ) as f32)
 }
 
+/// SSTV-2.5: a sample at the sync's 1200 Hz, for a mode picked by hand until it locks: below black (1500) and no
+/// lower than 900. An open squelch's noise, de-emphasized by the receiver, reads mostly low: as "below black" alone
+/// a picked mode locked onto it (Dec 8, 2026, black: 4-line pictures of nothing). Once locked, anything below black
+/// counts, which keeps a noisy sync.
+fn is_sync(f: f32) -> bool {
+    f < (SYNC_HZ + BLACK_HZ) as f32 / 2.0 && f > SYNC_LOW_HZ
+}
+
+/// [`is_sync`]'s floor: 300 Hz under the sync, as far as black is above it.
+const SYNC_LOW_HZ: f32 = (SYNC_HZ - (BLACK_HZ - SYNC_HZ)) as f32;
+
 fn near(f: f32, hz: u16, tol: f32) -> bool {
     crate::math::abs(f - hz as f32) < tol
 }
@@ -157,6 +196,15 @@ impl Acc {
     fn clear(&mut self) {
         self.sum = [[0; WIDTH]; 4];
         self.n = [[0; WIDTH]; 4];
+    }
+
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased. Previous contents are overwritten, not dropped.
+    unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).sum).cast::<u8>(), 0, core::mem::size_of::<[[u16; WIDTH]; 4]>());
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).n).cast::<u8>(), 0, core::mem::size_of::<[[u8; WIDTH]; 4]>());
+        }
     }
 
     /// A channel's levels, gaps filled from the left (or the right at the start).
@@ -236,7 +284,21 @@ struct Img {
     /// disagreed with the count.
     sep: (f32, u32),
     sep_bad: u8,
+    /// SSTV-2.7: the lock was lost: the frame due next and where it was due (sample), while the next sync is
+    /// looked for anywhere ([`Img::hunt`]).
+    lost: Option<(u16, u32)>,
+    /// Started by [`Decoder::force`], not a VIS: until two syncs are confirmed (the fit has two points; one can be
+    /// the header's tones in a sync window) it gives no lines and gives way to a header (SSTV-2.5).
+    forced: bool,
 }
+
+/// SSTV-2.2: syncs fitted before the line period follows them: three, so a sender's clock off by a percent (1.5 ms
+/// a Robot 36 frame) is followed before its sync leaves the window (four let +0.8 % walk out of it; two fitted a
+/// noisy picture's sync times badly: Dec 8, 2026).
+const FIT_MIN: f32 = 3.0;
+
+/// SSTV-2.7: syncs missed in a row, the line timing known, before the next one is looked for anywhere.
+const RESYNC_MISSES: u16 = 2;
 
 /// The receiver.
 pub struct Decoder {
@@ -261,22 +323,37 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(rate: u32) -> Decoder {
-        Decoder {
-            rate,
-            demod: Demod::new(rate),
-            n: 0,
-            bin_len: rate / 1000,
-            bin_acc: 0.0,
-            bin_cnt: 0,
-            bins: [0; BINS],
-            nb: 0,
-            low_run: 0,
-            vis_at: None,
-            img: None,
-            acc: Acc { sum: [[0; WIDTH]; 4], n: [[0; WIDTH]; 4] },
-            keep_y: [0; WIDTH],
-            keep_ry: [0; WIDTH],
-            last: None,
+        let mut slot = core::mem::MaybeUninit::<Decoder>::uninit();
+        // SAFETY: `slot` is aligned stack storage for `Decoder`, written fully by `init_in_place`.
+        unsafe {
+            Self::init_in_place(slot.as_mut_ptr(), rate);
+            slot.assume_init()
+        }
+    }
+
+    /// Write a fresh SSTV decoder into `dst` without building `Decoder` or its large fields on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, currently uninitialised or already invalid, and unaliased
+    /// for the duration of the call. Previous contents are overwritten and not dropped
+    /// (`Decoder` has no destructor).
+    pub unsafe fn init_in_place(dst: *mut Self, rate: u32) {
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).rate).write(rate);
+            Demod::init_in_place(core::ptr::addr_of_mut!((*dst).demod), rate);
+            core::ptr::addr_of_mut!((*dst).n).write(0);
+            core::ptr::addr_of_mut!((*dst).bin_len).write(rate / 1000);
+            core::ptr::addr_of_mut!((*dst).bin_acc).write(0.0);
+            core::ptr::addr_of_mut!((*dst).bin_cnt).write(0);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).bins).cast::<u8>(), 0, BINS * 2);
+            core::ptr::addr_of_mut!((*dst).nb).write(0);
+            core::ptr::addr_of_mut!((*dst).low_run).write(0);
+            core::ptr::addr_of_mut!((*dst).vis_at).write(None);
+            core::ptr::addr_of_mut!((*dst).img).write(None);
+            Acc::init_in_place(core::ptr::addr_of_mut!((*dst).acc));
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).keep_y).cast::<u8>(), 0, WIDTH);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).keep_ry).cast::<u8>(), 0, WIDTH);
+            core::ptr::addr_of_mut!((*dst).last).write(None);
         }
     }
 
@@ -296,9 +373,9 @@ impl Decoder {
     pub fn force(&mut self, mode: &'static Mode, sink: &mut impl Sink) {
         self.stop(sink);
         // a frame start placed now; the first syncs found put it right (the fit takes over after four)
-        self.begin(mode, self.n, sink);
+        self.begin(mode, self.n, sink, 1.0);
         if let Some(i) = self.img.as_mut() {
-            i.hunt = Some(0);
+            (i.hunt, i.forced) = (Some(0), true);
         }
     }
 
@@ -338,7 +415,10 @@ impl Decoder {
         if self.low_run == 20 && self.vis_at.is_none() && b >= 140 {
             let s = b - 19;
             let lead = (s - 120..s - 20).filter(|&k| near(at(k), LEADER_HZ, 150.0)).count();
-            let busy = self.img.as_ref().is_some_and(|i| i.missed < 3);
+            // SSTV-2.5: a mode picked by hand with no sync confirmed yet isn't busy: the sender's header places the
+            // picture (its start bit, 30 ms of 1200 Hz, otherwise reads as a line's sync and every line after is
+            // misplaced: Bob LB5JJ, Dec 8, 2026)
+            let busy = self.img.as_ref().is_some_and(|i| i.missed < 3 && !(i.forced && i.fit.n < 2.0));
             if lead >= 70 && !busy {
                 self.vis_at = Some(s);
             }
@@ -359,19 +439,45 @@ impl Decoder {
                 if let (true, Some(mode)) = (parity_ok, Mode::by_vis(code)) {
                     // the start bit's edge is about half a bin before its first whole bin
                     let edge = s * self.bin_len - self.bin_len / 2;
-                    let start = edge + 300 * self.bin_len;
+                    // The VIS bits are timed on the sender's clock: the start-bit→bit-0 and parity→stop
+                    // transitions (nominal 30 ms and 270 ms) measure it before the image starts, so a clock
+                    // off by a percent or so is followed from the first frame (QA Stage C, Dec 22, 2026:
+                    // Martin M1 -1% lost the picture with the nominal 300 ms start). No clean crossing, or
+                    // ones outside ±3%, fall back to the nominal clock.
+                    let at = |k: u32| self.bins[k as usize % BINS] as f32;
+                    let d0 = if bit(0) { VIS_ONE_HZ } else { VIS_ZERO_HZ } as f32;
+                    let par = if bit(7) { VIS_ONE_HZ } else { VIS_ZERO_HZ } as f32;
+                    let cross = |lo: u32, hi: u32, mid: f32| -> Option<f32> {
+                        let mut prev = at(s + lo) - mid;
+                        for k in lo + 1..=hi {
+                            let cur = at(s + k) - mid;
+                            if (prev <= 0.0 && cur > 0.0) || (prev >= 0.0 && cur < 0.0) {
+                                let d = prev.abs() + cur.abs();
+                                return Some((k - 1) as f32 + if d > 0.0 { prev.abs() / d } else { 0.0 });
+                            }
+                            prev = cur;
+                        }
+                        None
+                    };
+                    let e1 = cross(20, 42, (SYNC_HZ as f32 + d0) / 2.0);
+                    let e2 = cross(255, 292, (par + SYNC_HZ as f32) / 2.0);
+                    let scale = match (e1, e2) {
+                        (Some(a), Some(b)) if b > a => ((b - a) / 240.0).clamp(0.97, 1.03),
+                        _ => 1.0,
+                    };
+                    let start = edge + (300.0 * self.bin_len as f32 * scale) as u32;
                     self.stop(sink);
-                    self.begin(mode, start, sink);
+                    self.begin(mode, start, sink, scale);
                 }
             }
         }
     }
 
-    fn begin(&mut self, mode: &'static Mode, image_start: u32, sink: &mut impl Sink) {
-        let per_us = self.rate as f32 / 1e6;
+    fn begin(&mut self, mode: &'static Mode, image_start: u32, sink: &mut impl Sink, scale: f32) {
+        let per_us = self.rate as f32 / 1e6 * scale;
         let start = image_start + (mode.lead_us() as f32 * per_us) as u32;
         let period = mode.frame_us() as f32 * per_us;
-        let mut img = Img { mode, frame: 0, start, frac: 0.0, period, per_us, seg: 0, seg_start: 0.0, seg_end: 0.0, win: (0.0, 0.0), sync_n: 0, sync_sum: 0.0, t0: start, fit: Fit::default(), missed: 0, hunt: None, sep: (0.0, 0), sep_bad: 0 };
+        let mut img = Img { mode, frame: 0, start, frac: 0.0, period, per_us, seg: 0, seg_start: 0.0, seg_end: 0.0, win: (0.0, 0.0), sync_n: 0, sync_sum: 0.0, t0: start, fit: Fit::default(), missed: 0, hunt: None, sep: (0.0, 0), sep_bad: 0, lost: None, forced: false };
         Self::layout(&mut img);
         self.acc.clear();
         self.img = Some(img);
@@ -395,14 +501,44 @@ impl Decoder {
     fn pixel(&mut self, f: f32, sink: &mut impl Sink) {
         let Some(i) = self.img.as_mut() else { return };
         if let Some(run) = i.hunt {
-            // a forced mode: the first sync places the frames
+            // a forced mode: the first sync places the frames; a lost lock (SSTV-2.7): the next sync places them
+            // again, at the frame the time since says
+            if let Some((frame, due)) = i.lost {
+                if self.n.wrapping_sub(due) as f32 > 12.0 * i.period {
+                    // SSTV-2.4: 12 frames' time without a sync: the signal went
+                    self.last = Some((i.mode, i.mode.lines_of(frame.saturating_sub(1)).end, false));
+                    self.img = None;
+                    sink.end(false);
+                    return;
+                }
+            }
             let (at, len) = i.mode.sync();
-            let low = f < (SYNC_HZ + BLACK_HZ) as f32 / 2.0;
+            let low = is_sync(f);
             if low {
                 i.hunt = Some(run + 1);
             } else if run as f32 >= 0.7 * len as f32 * i.per_us {
                 let centre = self.n as f32 - run as f32 / 2.0;
-                let start = centre - (at as f32 + len as f32 / 2.0) * i.per_us + i.period;
+                // the start of the frame this sync belongs to
+                let this = centre - (at as f32 + len as f32 / 2.0) * i.per_us;
+                let mut start = this + i.period;
+                if let Some((frame, due)) = i.lost.take() {
+                    // frames since the one due: this sync's frame, then the next one is decoded
+                    let since = (this - due as f32) / i.period;
+                    let k = if since > -0.5 { (since + 0.5) as u16 } else { 0 };
+                    i.frame = frame.saturating_add(k).saturating_add(1);
+                    if i.frame >= i.mode.frames {
+                        self.last = Some((i.mode, i.mode.lines_of(i.mode.frames - 1).end, false));
+                        self.img = None;
+                        sink.end(false);
+                        return;
+                    }
+                    if k == 0 && since < -0.5 {
+                        start = this; // a slip back: the sync is the due frame's own
+                        i.frame = frame;
+                    }
+                    i.fit = Fit::default();
+                    i.missed = 0;
+                }
                 (i.start, i.frac, i.t0, i.hunt) = (start as u32, start - (start as u32) as f32, start as u32, None);
                 Self::layout(i);
                 self.acc.clear();
@@ -442,7 +578,10 @@ impl Decoder {
                 self.acc.n[s][x] = self.acc.n[s][x].saturating_add(1);
             }
         }
-        if rel >= i.win.0 && rel < i.win.1 && f < (SYNC_HZ + BLACK_HZ) as f32 / 2.0 {
+        // a mode picked by hand, before it is locked, takes only a true sync (noise reads low); after that, anything
+        // below black, which keeps a noisy sync
+        let sync = if i.forced && i.fit.n < 2.0 { is_sync(f) } else { f < (SYNC_HZ + BLACK_HZ) as f32 / 2.0 };
+        if rel >= i.win.0 && rel < i.win.1 && sync {
             i.sync_n += 1;
             i.sync_sum += rel;
         }
@@ -485,12 +624,23 @@ impl Decoder {
                 i.sep_bad = 0;
             }
         }
-        self.emit(&i, sink);
+        if !(i.forced && i.fit.n < 2.0) {
+            self.emit(&i, sink);
+        }
         let next = i.frame + 1;
         // a forced mode's lock that keeps missing (Scottie's starting sync taken for a frame's): hunt again
-        if i.missed >= 3 && i.fit.n < 4.0 && next < i.mode.frames {
+        if i.missed >= 3 && i.fit.n < FIT_MIN && next < i.mode.frames {
             (i.frame, i.hunt, i.missed) = (next, Some(0), 0);
             Self::layout(&mut i);
+            self.acc.clear();
+            self.img = Some(i);
+            return;
+        }
+        // SSTV-2.7: the timing known and its syncs missed: a slip (lost samples, a fade); look for the next sync
+        // anywhere instead of where the old timing says
+        if i.missed >= RESYNC_MISSES && i.fit.n >= FIT_MIN && next < i.mode.frames {
+            let due = i.start.wrapping_add((i.frac + i.period) as u32);
+            (i.lost, i.hunt, i.missed) = (Some((next, due)), Some(0), RESYNC_MISSES.max(3));
             self.acc.clear();
             self.img = Some(i);
             return;
@@ -502,7 +652,7 @@ impl Decoder {
         }
         // where the next frame starts: from the fit, or one period on
         let centre = (at as f32 + len as f32 / 2.0) * self.rate as f32 / 1e6;
-        let rel_next = if i.fit.n >= 4.0 {
+        let rel_next = if i.fit.n >= FIT_MIN {
             let (mut b, a) = i.fit.line();
             if crate::math::abs(b) > 0.015 * nominal {
                 b = 0.0;
@@ -512,8 +662,11 @@ impl Decoder {
             i.per_us = period / i.mode.frame_us() as f32;
             nominal * next as f32 + a + b * next as f32 - centre * period / nominal
         } else if i.fit.n >= 1.0 {
-            // too few to fit: the mean deviation, the nominal period
-            nominal * next as f32 + i.fit.my - centre
+            // too few to fit: the point seen, at the period already known (nominal at first; after a resync the
+            // slant fitted before it, SSTV-2.7)
+            let b = i.period - nominal;
+            let a = i.fit.my - b * i.fit.mx;
+            nominal * next as f32 + a + b * next as f32 - centre * i.period / nominal
         } else {
             rel_start + i.period
         };

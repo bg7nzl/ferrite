@@ -301,36 +301,55 @@ pub struct Demod {
 impl Demod {
     /// At `rate_hz` (the DSP task's is 24 kHz; 12 to 48 kHz).
     pub fn new(rate_hz: u32) -> Self {
+        let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `slot` is aligned stack storage for `Self`, written fully by `init_in_place`.
+        unsafe {
+            Self::init_in_place(slot.as_mut_ptr(), rate_hz);
+            slot.assume_init()
+        }
+    }
+
+    /// Write a fresh ACARS receiver into `dst` without building `Self` on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, currently uninitialised or already invalid, and unaliased
+    /// for the duration of the call. Previous contents are overwritten and not dropped.
+    pub unsafe fn init_in_place(dst: *mut Self, rate_hz: u32) {
         let r = rate_hz as u64 * 1000;
-        let chains = core::array::from_fn(|i| {
-            let n = samples(rate_hz, SMOOTH_MBITS[i / PULL_SHIFT.len()]);
-            Chain {
-                smooth: Boxcar::new(n),
-                delay: ((n.clamp(1, BOX_MAX) - 1) / 2).min(HIST - 1) as u8,
-                pull: PULL_SHIFT[i % PULL_SHIFT.len()],
-                clock: 0,
-                above: false,
-                quiet: 0,
-                fast: 0,
-                r: (0, 0),
-                k: 0,
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).nco).write(0);
+            core::ptr::addr_of_mut!((*dst).nco_step).write(phase_step(1_800_000, r));
+            core::ptr::addr_of_mut!((*dst).bit_step).write(phase_step(2_400_000, r));
+            let lp = core::ptr::addr_of_mut!((*dst).lp);
+            core::ptr::addr_of_mut!((*lp)[0]).write(Boxcar::new(samples(rate_hz, LP_MBITS)));
+            core::ptr::addr_of_mut!((*lp)[1]).write(Boxcar::new(samples(rate_hz, LP_MBITS)));
+            core::ptr::addr_of_mut!((*dst).last).write((0, 0));
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).hist).cast::<u8>(), 0, core::mem::size_of::<[(i32, i32); HIST]>());
+            core::ptr::addr_of_mut!((*dst).at).write(0);
+            let chains = core::ptr::addr_of_mut!((*dst).chains);
+            for i in 0..CHAINS {
+                let n = samples(rate_hz, SMOOTH_MBITS[i / PULL_SHIFT.len()]);
+                core::ptr::addr_of_mut!((*chains)[i]).write(Chain {
+                    smooth: Boxcar::new(n),
+                    delay: ((n.clamp(1, BOX_MAX) - 1) / 2).min(HIST - 1) as u8,
+                    pull: PULL_SHIFT[i % PULL_SHIFT.len()],
+                    clock: 0,
+                    above: false,
+                    quiet: 0,
+                    fast: 0,
+                    r: (0, 0),
+                    k: 0,
+                });
             }
-        });
-        Demod {
-            nco: 0,
-            nco_step: phase_step(1_800_000, r),
-            bit_step: phase_step(2_400_000, r),
-            lp: [Boxcar::new(samples(rate_hz, LP_MBITS)); 2],
-            last: (0, 0),
-            hist: [(0, 0); HIST],
-            at: 0,
-            chains,
-            readers: [Deframer::NEW; CHAINS],
-            held: [0; FRAME_MAX],
-            held_n: 0,
-            held_ok: false,
-            held_until: 0,
-            bits: 0,
+            let readers = core::ptr::addr_of_mut!((*dst).readers);
+            for i in 0..CHAINS {
+                core::ptr::addr_of_mut!((*readers)[i]).write(Deframer::NEW);
+            }
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).held).cast::<u8>(), 0, FRAME_MAX);
+            core::ptr::addr_of_mut!((*dst).held_n).write(0);
+            core::ptr::addr_of_mut!((*dst).held_ok).write(false);
+            core::ptr::addr_of_mut!((*dst).held_until).write(0);
+            core::ptr::addr_of_mut!((*dst).bits).write(0);
         }
     }
 

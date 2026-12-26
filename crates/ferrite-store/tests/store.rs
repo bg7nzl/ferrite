@@ -6,7 +6,6 @@
 
 use ferrite_app::chan::{channel, ChanWrite, Channel, ChannelStore, Name, MAX_CHANNELS, NO_ZONE};
 use ferrite_app::data::{Data, NoData, Op, RangePreset, ZoneCfg};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
@@ -32,8 +31,7 @@ impl Rng {
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn mount(f: SimFlash) -> Store {
@@ -168,11 +166,11 @@ fn put_header(f: &mut SimFlash, at: u32, version: u16) {
 fn another_layouts_data_is_left_alone() {
     use ferrite_core::layout::{LAYOUT_HEADER, V2_HEADER};
     let mut f = seeded();
-    put_header(&mut f, LAYOUT_HEADER.start, 4);
+    put_header(&mut f, LAYOUT_HEADER.start, 3);
     f.ops = 0;
     let before = f.mem.clone();
     let s = mount(f);
-    assert_eq!((s.mounted(), s.layout_found()), (Mounted::Update(4), Some(4)));
+    assert_eq!((s.mounted(), s.layout_found()), (Mounted::Update(3), Some(3)));
     assert!(!s.first_boot() && s.count() == 0 && s.presets() == 0 && s.zones() == 0 && s.by_num(0).is_none());
     assert!(!s.apply(ChanWrite::Put { ch: channel(5, NO_ZONE, 14_600_000, "X", DEFAULT_CFG), from: None }), "writes refused");
     assert!(!s.save(&app()));
@@ -671,8 +669,36 @@ fn power_cuts_during_the_first_format() {
         n
     };
     assert!(total > 10);
-    let used = [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG, SCRATCH_RING];
-    let addr = |i: usize| if i < ferrite_store::sim::LOW { i as u32 } else { ferrite_store::sim::HIGH.start + (i - ferrite_store::sim::LOW) as u32 };
+    let used = [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, FTX_QSO, FTX_LOG, EVENT_LOG, NAME_POOL, FONTS, CONFIG_FREE, NAME_MARK, SCRATCH_RING];
+    let (low, high, parts) = (ferrite_store::sim::LOW, ferrite_store::sim::HIGH, ferrite_store::sim::PARTS);
+    let parts_at = low + high.len();
+    let air_at = parts_at + parts.len();
+    let ft8_at = air_at + AIRLINES.len();
+    let ftx_log_at = ft8_at + FTX_QSO.len();
+    let name_at = ftx_log_at + FTX_LOG.len();
+    let fonts_at = name_at + NAME_POOL.len();
+    let ftx_map_at = fonts_at + FONTS.len();
+    let addr = |i: usize| {
+        if i < low {
+            i as u32
+        } else if i < parts_at {
+            high.start + (i - low) as u32
+        } else if i < air_at {
+            parts.start + (i - parts_at) as u32
+        } else if i < ft8_at {
+            AIRLINES.start + (i - air_at) as u32
+        } else if i < ftx_log_at {
+            FTX_QSO.start + (i - ft8_at) as u32
+        } else if i < name_at {
+            FTX_LOG.start + (i - ftx_log_at) as u32
+        } else if i < fonts_at {
+            NAME_POOL.start + (i - name_at) as u32
+        } else if i < ftx_map_at {
+            FONTS.start + (i - fonts_at) as u32
+        } else {
+            FTX_MAP.start + (i - ftx_map_at) as u32
+        }
+    };
     let kept = |i: usize| !used.iter().any(|r| r.contains(&addr(i)));
     assert!(kept(SSB_PATCH.start as usize) && kept(CALIBRATION.start as usize) && kept(MAILBOX.start as usize));
     for cut in [1, 2, total / 3, total / 2, total - 2, total - 1] {

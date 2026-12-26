@@ -53,6 +53,9 @@ pub fn refusal(app: &App, slot: u8) -> Option<Refusal> {
 
 /// [`refusal`] for PTT: the same checks, but a running crossband repeater doesn't refuse it.
 pub fn ptt_refusal(app: &App, slot: u8) -> Option<Refusal> {
+    if app.pin_locked() {
+        return Some(Refusal::Locked); // PIN-11: nothing keys behind the power-on PIN
+    }
     if app.radio.keyed.is_some() {
         return Some(Refusal::InProgress);
     }
@@ -105,7 +108,7 @@ pub fn ptt(app: &mut App, slot: u8) {
     let emergency = txplan::emergency(tx_freq(app, slot));
     if emergency || app.aprs_voice_gate(slot) {
         // TX-3, APRS-21.3: the second PTT within 5 s transmits.
-        app.radio.t0 = app.now.wrapping_add(EMERGENCY_MS);
+        app.radio.t0 = app.now().wrapping_add(EMERGENCY_MS);
         app.screen = Screen::Emergency(Emergency { slot, aprs: !emergency });
         return;
     }
@@ -172,7 +175,7 @@ fn key_as(app: &mut App, slot: u8, confirmed: bool) {
     app.radio.keyed = Some(slot);
     app.radio.refusals_at_key = app.radio.refusals_seen; // TX-50: only a refusal after this one ends it
     app.reconcile_mode(); // MODE-1: a mode that doesn't run keyed stops before the key-up (BCR-16, SCOPE-12)
-    app.radio.t0 = app.now;
+    app.radio.t0 = app.now();
     let region = txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
     app.out.push(RadioCmd::TxPlan { tx: tx_freq(app, slot), region, extend: app.set.extend_tx, confirmed });
     app.out.push(RadioCmd::Transmit { slot, on: true });
@@ -469,11 +472,11 @@ impl View for Transmit {
             return;
         }
         // TX-30: unkey at the timeout; PTT must come up before the next transmission.
-        if app.radio.keyed.is_some() && app.now.wrapping_sub(app.radio.t0) >= app.set.tx_timeout_s() * 1000 {
+        if app.radio.keyed.is_some() && app.now().wrapping_sub(app.radio.t0) >= app.set.tx_timeout_s() * 1000 {
             app.ptt_released();
             app.back();
             app.show_toast(b"TX timeout", b"release PTT", false);
-            app.timeout_beep = app.now.wrapping_add(400).max(1); // TX-30.2: a beep once it is off
+            app.timeout_beep = app.now().wrapping_add(400).max(1); // TX-30.2: a beep once it is off
         }
     }
 
@@ -481,7 +484,7 @@ impl View for Transmit {
         let live = cx.live;
         let s = self.slot;
         let hf = s == super::transmit::HF_SLOT;
-        let secs = if app.radio.keyed.is_some() { app.now.wrapping_sub(app.radio.t0) / 1000 } else { 0 };
+        let secs = if app.radio.keyed.is_some() { app.now().wrapping_sub(app.radio.t0) / 1000 } else { 0 };
         let (y, h) = place(s, s);
         let remote = app.remote_keyed();
         if app.dirty(1, 1 + remote as u32) {
@@ -606,7 +609,7 @@ impl View for Transmit {
             t.push(w::freq3(sl.freq()).as_bytes());
             t.push(" \u{b7} ".as_bytes());
             match sl.ch.filter(|_| sl.on_channel()) {
-                Some(c) => t.push(c.name()),
+                Some(c) => t.push(crate::name_draw::display(&c)),
                 None => t.push(band_name(sl.freq()).as_bytes()),
             }
             t
@@ -767,7 +770,7 @@ impl View for TxRefused {
                         b"Turn the radio off and on. The check:".as_slice(),
                     ),
                     (_, CalState::CrcMismatch) => (
-                        Buf::from(b"Transmit is locked: the calibration changed since Ferrite first read it.".as_slice()),
+                        Buf::from(b"Transmit is locked: the calibration changed since Cementite first read it.".as_slice()),
                         b"OK on About uses it as it is, if it checks out:".as_slice(),
                     ),
                     _ => (Buf::from(b"Transmit is locked: a calibration or hardware check failed.".as_slice()), b"Which check failed:".as_slice()),
@@ -779,7 +782,7 @@ impl View for TxRefused {
                 more = b"OK sets it, on its own page:";
             }
             Refusal::RxOnlyBuild => {
-                a.set(b"This build of Ferrite has no transmit code.");
+                a.set(b"This build of Cementite has no transmit code.");
                 more = b"Flash a transmit build. The version:";
             }
             Refusal::ReceiveOnlyHere => {
@@ -880,7 +883,7 @@ impl View for Emergency {
     }
 
     fn tick(self, app: &mut App, _: &LiveAll) {
-        if crate::after(app.now, app.radio.t0) {
+        if crate::after(app.now(), app.radio.t0) {
             app.go_home();
         }
     }
@@ -901,7 +904,7 @@ impl View for Emergency {
             wrap(lcd, 19, 204, y + 45, 17, 2, a.as_bytes(), &UI_12, TEXT, SURFACE);
             w::field(lcd, 19, 204, y + 70, y + 92, y + 86, b"PTT again to transmit", const { &w::st(&UI_12B, AMBER, SURFACE, Align::Left) });
         }
-        let left = app.radio.t0.wrapping_sub(app.now).min(EMERGENCY_MS);
+        let left = app.radio.t0.wrapping_sub(app.now()).min(EMERGENCY_MS);
         let s = left.div_ceil(1000);
         if app.dirty(2, Mix::new().h(&(left / 100)).get()) {
             parts::bar(lcd, 19, y + 100, 170, 6, left, EMERGENCY_MS, AMBER, SURFACE);

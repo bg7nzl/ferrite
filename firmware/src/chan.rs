@@ -1,7 +1,6 @@
 //! The channels between the tasks (types in ferrite_core::msg): a command channel per owner and the snapshots the
 //! UI draws from. All static. A sender to a full channel waits, tries again on its next pass, or, where an old
-//! message is worth less than a late one, drops it (`try_send`: the input sampler's keys and knob steps, the pager's
-//! pages, SAME alerts).
+//! message is worth less than a late one, drops it (`try_send`: the input sampler's keys and knob steps).
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::channel::Channel;
@@ -11,7 +10,8 @@ use crate::ring::Ring;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8};
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{DebugAns, DebugReq};
-use ferrite_core::msg::{GGA_MAX, DspCmd, GpsFix, GpsSky, LiveAll, RadioCmd, SameDecoded, StorageCmd};
+use ferrite_core::msg::{GGA_MAX, DspCmd, GpsFix, GpsSky, LiveAll, RadioCmd, StorageCmd};
+use ferrite_core::utc::GpsTimeSample;
 
 pub static RADIO: Channel<M, RadioCmd, 8> = Channel::new();
 pub static STORAGE: Channel<M, StorageCmd, 8> = Channel::new();
@@ -32,10 +32,6 @@ pub enum Input {
 }
 pub static INPUT: Channel<M, Input, 16> = Channel::new();
 
-/// Alerts the decoders heard (SAME headers), to the UI task: it raises the alert screen (`App::same_alert`).
-/// Two deep: a second header (SAME repeats each three times) waits while the first is shown.
-pub static ALERTS: Channel<M, SameDecoded, 2> = Channel::new();
-
 /// The Radio task's snapshot of all three slots (one copy, 308 B: the UI keeps its own).
 pub static LIVE: Watch<M, LiveAll, 2> = Watch::new();
 
@@ -50,6 +46,12 @@ pub static SQ_CAL: Signal<M, ferrite_core::sqcal::SqCal> = Signal::new();
 /// satellites in view for the UI's sky plot. The GPS task sends both.
 pub static POSITION: Watch<M, GpsFix, 3> = Watch::new();
 pub static SKY: Watch<M, GpsSky, 1> = Watch::new();
+/// FR-9/FR-10: the latest GPS legal-RMC time sample `(utc_ms, rx_tick)` from the GPS task to the UI task,
+/// a latest-only Signal consumed every UI pass (not only housekeeping). The UI owns the only `UtcClock`.
+pub static GPS_SAMPLE: Signal<M, GpsTimeSample> = Signal::new();
+/// FR-9: the GPS module's wake/off/reset: the UI clears only its pending abnormal-RMC candidates (never the
+/// clock or its age).
+pub static GPS_RECOVER: Signal<M, ()> = Signal::new();
 /// What the GPS should do (0 6 1, 0 6 8), from the UI when the settings change.
 pub static GPS_CFG: Signal<M, ferrite_app::gpsdata::GpsCfg> = Signal::new();
 /// Who needs a position (GPS-26 to GPS-28), from the UI when it changes, for the GPS task's power manager; and

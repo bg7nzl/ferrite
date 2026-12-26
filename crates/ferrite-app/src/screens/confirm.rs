@@ -81,7 +81,7 @@ pub(crate) fn words(ask: Ask) -> (&'static str, Option<Txt>, Txt, &'static str) 
         Ask::ToneTx(_) => ("Set the TX tone too?", None, txt!("The RX tone is already set. BACK leaves TX as it is."), "Set"),
         Ask::AcceptCal => (
             "Use the calibration as it is?",
-            Some(txt!("Ferrite's record of it. It changed since Ferrite first read it: another firmware may have written it.")),
+            Some(txt!("Cementite's record of it. It changed since Cementite first read it: another firmware may have written it.")),
             txt!("The calibration, read only. Each value is checked first: it is used only if all of them pass."),
             "Use it",
         ),
@@ -207,21 +207,21 @@ impl View for Confirm {
     /// The armed reset counts # held from its key down, not from the long press.
     fn raw(self, app: &mut App, key: Option<Key>, _: Option<u8>, down: bool) {
         if self.ask == (Ask::Reset { armed: true }) && key == Some(Key::Hash) {
-            app.screen = Screen::Confirm(Confirm { since: if down { app.now.max(1) } else { 0 }, ..self });
+            app.screen = Screen::Confirm(Confirm { since: if down { app.now().max(1) } else { 0 }, ..self });
         }
     }
 
     fn tick(self, app: &mut App, _: &ferrite_core::msg::LiveAll) {
-        if self.since != 0 && app.now.wrapping_sub(self.since) >= RESET_HOLD_MS {
+        if self.since != 0 && app.now().wrapping_sub(self.since) >= RESET_HOLD_MS {
             app.screen = Screen::Confirm(Confirm { since: 0, ..self });
-            app.want_reset = true; // done in App::tick, which has the store
+            app.set_want_reset(); // done in App::tick, which has the store
         }
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let (mut title, goes, kept, _) = words(self.ask);
         if self.since != 0 {
-            title = ["Resetting in 3 s", "Resetting in 2 s", "Resetting in 1 s"][(app.now.wrapping_sub(self.since) / 1000).min(2) as usize];
+            title = ["Resetting in 3 s", "Resetting in 2 s", "Resetting in 1 s"][(app.now().wrapping_sub(self.since) / 1000).min(2) as usize];
         }
         // What it names: the channel (the one to delete, or the active slot's for the copy), the zone, the tone.
         let mut what = Buf::<40>::new();
@@ -238,7 +238,7 @@ impl View for Confirm {
                     what.push(l.as_bytes());
                     if let Some(c) = cx.store.get(n) {
                         what.push(" \u{b7} ".as_bytes());
-                        what.push(c.name());
+                        what.push(if c.name_is_ref() { &b"?"[..] } else { c.name() });
                         // The frequency only when it fits whole: a cut-off number is worse than none.
                         let mut full = what;
                         full.push(" \u{b7} ".as_bytes());
@@ -313,7 +313,7 @@ pub(crate) fn reset_all(app: &mut App, store: &impl ChannelStore) {
     for s in 0..SLOTS as u8 {
         app.send_slot(s);
     }
-    (app.inbox, app.log_unread, app.alert, app.pages_unread) = (0, 0, 0, 0);
+    (app.inbox, app.log_unread) = (0, 0);
     app.reset_aprs();
     app.first_boot();
     app.show_toast(b"Reset done", b"", false);

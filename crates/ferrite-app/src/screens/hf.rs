@@ -3,7 +3,7 @@
 //! BK4829 chip 1 through the relay (18-64 MHz, FM and AM). While it is open, or under the screen in view (its
 //! options, the full menu from it), everything else pauses (HF-6): [`open`] starts the exclusive mode
 //! ([`super::activity::Mode::Hf`]) and leaving home stops it, and the status bar shows `HF` without TW/DW/SCN
-//! and with the alerts-paused bell when SAME is on (HF-5, SBAR-18).
+//! (HF-5).
 //!
 //! Keys (HF-12, HF-13; decision 349, after nicFW's tuner keys): knob or ▲▼ tune by the step (SIDE2 + knob:
 //! 1 MHz), ◀▶ the step (the tuned digit underlined), SIDE2 the mode (its row shown a moment), SIDE1 the band (held:
@@ -462,7 +462,7 @@ pub fn recall(app: &mut App, c: &crate::chan::Channel) {
     let mut l = Buf::<32>::new();
     crate::slot::chan_label(c.num, &mut l);
     l.push(b" ");
-    l.push(c.name());
+    l.push(crate::name_draw::display(c));
     app.show_toast(b"HF mode", l.as_bytes(), false);
 }
 
@@ -513,12 +513,12 @@ fn seek(app: &mut App, up: bool) {
         return app.show_toast(b"Seek", b"AM below 18 MHz only", false);
     }
     app.radio.hf_seeking = true;
-    app.radio.hf_tuned_at = app.now;
+    app.radio.hf_tuned_at = app.now();
     app.out.push(RadioCmd::HfSeek { up });
 }
 
 pub(crate) fn send(app: &mut App) {
-    (app.radio.hf_tuned_at, app.radio.hf_counted) = (app.now, false);
+    (app.radio.hf_tuned_at, app.radio.hf_counted) = (app.now(), false);
     let h = &app.set.hf;
     app.out.push(RadioCmd::Hf { freq: h.freq, mode: h.mode, on: true });
 }
@@ -850,7 +850,7 @@ impl View for Hf {
                     app.set.hf.step = if matches!(m, USB | LSB | CW) { 2 } else { app.set.hf.step };
                     tune_to(app, h.freq, Some(m));
                 }
-                app.radio.hf_pick_at = app.now.max(1);
+                app.radio.hf_pick_at = app.now().max(1);
             }
             // HF-12: * a narrower filter, # a wider one, stopping at either end
             (Key::Star | Key::Hash, Short) => {
@@ -918,9 +918,9 @@ impl View for Hf {
             // kept, and its band VFO and recent list follow as for tuning.
             if heard != 0 && khz != self.heard {
                 (app.set.hf.freq, me.heard) = (heard, khz);
-                (app.radio.hf_seeking, app.radio.hf_tuned_at, app.radio.hf_counted) = (false, app.now, false);
+                (app.radio.hf_seeking, app.radio.hf_tuned_at, app.radio.hf_counted) = (false, app.now(), false);
             }
-            if app.now.wrapping_sub(app.radio.hf_tuned_at) >= SEEK_MS {
+            if app.now().wrapping_sub(app.radio.hf_tuned_at) >= SEEK_MS {
                 app.radio.hf_seeking = false;
             }
         } else {
@@ -928,12 +928,12 @@ impl View for Hf {
         }
         if !self.loaded && !(app.radio.ssb_patch && loading(live) < 100) {
             me.loaded = true;
-            app.radio.hf_tuned_at = app.now;
+            app.radio.hf_tuned_at = app.now();
         }
         if me != self {
             me.put(app);
         }
-        if self.loaded && !app.radio.hf_counted && app.now.wrapping_sub(app.radio.hf_tuned_at) >= USED_MS {
+        if self.loaded && !app.radio.hf_counted && app.now().wrapping_sub(app.radio.hf_tuned_at) >= USED_MS {
             remember(&mut app.set.hf);
             app.radio.hf_counted = true;
         }
@@ -1002,7 +1002,7 @@ impl View for Hf {
         }
         // SIDE2's mode row for a moment (HF-12), over the band strip and the meter; else those.
         // HF-3, HF-19: the patch's progress in a box of the same place while it streams.
-        let picking = app.radio.hf_pick_at != 0 && app.now.wrapping_sub(app.radio.hf_pick_at) < PICK_MS;
+        let picking = app.radio.hf_pick_at != 0 && app.now().wrapping_sub(app.radio.hf_pick_at) < PICK_MS;
         // DISP-25: a centre popup (the lock's) sits over the strip and the meter: they wait, or the meter paints
         // into it (black, Nov 3, 2026); its going redraws them
         let popup = app.toast.is_some_and(|t| t.center);

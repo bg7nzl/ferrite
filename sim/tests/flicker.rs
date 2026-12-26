@@ -44,8 +44,13 @@ fn exercise(r: &mut Radio) {
         r.event(e);
         r.wait(300);
     }
-    r.knob(1).wait(200).knob(-1).wait(200);
-    r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    if r.screen().contains("FTX") {
+        // The FT8 knob changes the preset dial (a whole header/title redraw); use ▲▼ for the list's live step.
+        r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    } else {
+        r.knob(1).wait(200).knob(-1).wait(200);
+        r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    }
     r.wait(61_000); // a clock minute and a backlight timeout's worth of live traffic
 }
 
@@ -199,8 +204,13 @@ fn short(name: &str, r: &mut Radio) {
         r.event(e);
         r.wait(300);
     }
-    r.knob(1).wait(200).knob(-1).wait(200);
-    r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    if name.contains("FTX") {
+        // The FT8 knob changes the preset dial; the small live step is the decoded-list cursor.
+        r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    } else {
+        r.knob(1).wait(200).knob(-1).wait(200);
+        r.press(Key::Down).wait(200).press(Key::Up).wait(200);
+    }
     r.wait(2000);
     if name.starts_with("Home") {
         for k in [Key::Slot, Key::Slot, Key::VfoMem, Key::VfoMem] {
@@ -228,7 +238,6 @@ const BUDGET: &[(&str, u64)] = &[
     ("A10 Add repeater", 117000),
     ("A11 Range preset", 58000),
     ("A12 Zone editor", 58000),
-    ("A13 Location codes", 37000),
     ("A14 DTMF dialer", 10000),
     ("A15 DTMF memories", 37000),
     // The address book on the empty recipient redraws when a message arrives (its Recent group; decision 226).
@@ -254,8 +263,19 @@ const BUDGET: &[(&str, u64)] = &[
     ("B25 SSTV", 130000),
     // the list drawn whole on opening (72,000 px measured Nov 24, 2026); the rows only when a message comes
     ("B26 ACARS", 90000),
+    // header once, then the 15 s bar a few pixels a second
+    ("B27 FTX", 80000),
+    // the header, waterfall strip and 12 rows drawn once on opening (measured 7,448 px)
+    // Dec 8, 2026: the empty list's "No rows yet" toast redraws the hint bar whole (240 x 20 = 4,800 px); short()'s knob +/-1 and UP/DOWN trigger it once: 12,248 px measured.
+    // Dec 12, 2026: the 15-unit slot bar (above the waterfall) measured 17,198 px. Its increment is 1,856 px:
+    // one slot wrap clears the old track (240 x 4 = 960) plus 14 units of 16 x 4 = 64 each; that is the bar's
+    // minimum cost. The baseline measured here just before the bar was ~15,342 px, not the 12,248 px above
+    // (the difference is not attributed). Budget by the usual x1.25 rounded to a thousand: 22,000.
+    // Dec 12, 2026 (P2-T02): a title for every tuned slot measured 38,318 px: the 17,198 baseline + one
+    // title append with tail-follow (2 rows: old selected 4,320 + new 4,320) + the knob's two N updates
+    // (2 x 4,320) + ~3,840 outside the list. No page-wide redraw; flicker 0. The 22,000 budget only covered
+    // the bar alone; by the same x1.25 rounded to a thousand: 48,000.
     ("B15 Frequency counter", 142000),
-    ("B17 Alert", 2541000),
     ("B18 Crossband repeater", 135000),
     ("B21 Squelch", 430000),
     ("C1 Event log", 90000),

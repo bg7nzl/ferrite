@@ -324,7 +324,7 @@ impl View for Scope {
         if s.listen == 3 {
             if open {
                 s.heard = true;
-            } else if s.heard || ((app.now >> 4) as u16).wrapping_sub(s.since) as u32 * 16 > TRIGGER_WAIT_MS {
+            } else if s.heard || ((app.now() >> 4) as u16).wrapping_sub(s.since) as u32 * 16 > TRIGGER_WAIT_MS {
                 listen(app, 0);
                 s = s.sweeping();
             }
@@ -337,7 +337,7 @@ impl View for Scope {
                 let f = bar_freq(centre, step_of(app), n, p as i32);
                 if trig == 1 {
                     listen(app, f);
-                    s = Scope { listen: 3, at: p, heard: false, since: (app.now >> 4) as u16, ..s };
+                    s = Scope { listen: 3, at: p, heard: false, since: (app.now() >> 4) as u16, ..s };
                 } else {
                     // Log: the event log's store isn't built yet; until then the toast is the record.
                     app.show_toast(b"Over the line", w::freq3(f).as_bytes(), false);

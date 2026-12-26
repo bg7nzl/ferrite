@@ -12,7 +12,7 @@ import time
 
 from .core import Fail, test
 
-REGIONS = 8
+REGIONS = 9
 
 
 def setup_line(u):
@@ -40,7 +40,7 @@ def ok_through(t, u, region=None):
 @test("SETUP-3", "SETUP-10", pages=("Home", "Setup"))
 def setup_again_ok_through(t):
     """Run setup again (MENU 0 9 7 1): eight pages, OK on each keeps a working radio; the region page lists all
-    eight regions on one screen (and Extend TX after them); the summary shows the transmit state (region,
+    nine regions on one screen (and Extend TX after them); the summary shows the transmit state (region,
     Extend TX, callsign), the channels and how to add them; OK there goes home with every setting as it was."""
     before = [x for x in t.cmd("dump").splitlines() if not x.startswith("#")]
     region = t.get("0 9 4")
@@ -53,7 +53,7 @@ def setup_again_ok_through(t):
         pages.append(s["head"])
         if s["head"] == "Region":
             names = [r["name"] for r in u.rows]
-            t.eq(len(names), REGIONS + 1, "eight regions and Extend TX, on one page")
+            t.eq(len(names), REGIONS + 1, "nine regions and Extend TX, on one page")
             t.eq(names[-1], "Extend TX", "Extend TX after the regions")
             chosen = [r["name"] for r in u.rows if r["value"] == "chosen"]
             t.eq(chosen, [region], "the radio's region is the one chosen")

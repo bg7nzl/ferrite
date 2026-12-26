@@ -40,16 +40,16 @@ fn init_once() {
         pin(GPIOA, n).config(Mode::Analog);
     }
     set_div(super::clock::tree());
-    modify(CRM_APB2EN, 0, CRM_APB2_ADC1);
+    super::modify_shared(CRM_APB2EN, 0, CRM_APB2_ADC1);
     wr(ADC_CTRL1, 0);
     wr(ADC_SPT1, 0x00FF_FFFF); // 239.5 cycles everywhere: high-impedance dividers
     wr(ADC_SPT2, 0x3FFF_FFFF); // and the sensor's 17 us minimum
     wr(ADC_OSQ1, 0); // one conversion per sequence
     wr(ADC_CTRL2, ADC_CTRL2_ADCEN | ADC_CTRL2_OCTEN | ADC_CTRL2_OCTESEL_SW); // the sensors off: `sensors`
     time::delay_us(20); // power-up before calibration
-    modify(ADC_CTRL2, 0, ADC_CTRL2_ADCALINIT);
+    super::modify_shared(ADC_CTRL2, 0, ADC_CTRL2_ADCALINIT);
     while rd(ADC_CTRL2) & ADC_CTRL2_ADCALINIT != 0 {}
-    modify(ADC_CTRL2, 0, ADC_CTRL2_ADCAL);
+    super::modify_shared(ADC_CTRL2, 0, ADC_CTRL2_ADCAL);
     while rd(ADC_CTRL2) & ADC_CTRL2_ADCAL != 0 {}
 }
 
@@ -63,10 +63,10 @@ pub fn read(ch: u32) -> u16 {
 /// time (10 us at most, datasheet) is waited on the way on.
 pub fn sensors(on: bool) {
     if on {
-        modify(ADC_CTRL2, 0, ADC_CTRL2_ITSRVEN);
+        super::modify_shared(ADC_CTRL2, 0, ADC_CTRL2_ITSRVEN);
         time::delay_us(10);
     } else {
-        modify(ADC_CTRL2, ADC_CTRL2_ITSRVEN, 0);
+        super::modify_shared(ADC_CTRL2, ADC_CTRL2_ITSRVEN, 0);
     }
 }
 

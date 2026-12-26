@@ -95,7 +95,7 @@ impl App {
     /// Err: why not, for the PC (the radio shows a refusal as a PTT's: the refused screen, or the toast VOX gets).
     /// One keyer at a time (LINK-28): refused while the other port's session holds the key.
     pub fn remote_key(&mut self, slot: u8, by: u8, now: u32, store: &impl ChannelStore) -> Result<u8, &'static str> {
-        self.now = now;
+        self.set_now(now);
         // The PTT that keys it (KEY-7): PTT B keys B; PTT A and the side connector the active slot. A or C keys only
         // while it is the active slot, since the radio has no PTT for it otherwise.
         let (ptt, s) = match slot {
@@ -132,14 +132,15 @@ impl App {
             return Err("APRS frequency: data only: PTT on the radio, twice");
         }
         // LINK-20.16: never on the satellite screens: their PTT keys the satellite's uplink (SAT_SLOT), not the slot's,
-        // so a remote key-up there went out for a moment and was then let go (black, Nov 30, 2026); PTT on the radio
-        if matches!(self.screen, Screen::Sat(_)) {
+        // so a remote key-up there went out for a moment and was then let go (black, Nov 30, 2026); PTT on the radio.
+        // A screen over the satellite screen leaves it up underneath, so it is still refused there.
+        if self.sat_open() {
             self.show_toast(b"No remote TX", b"satellites", false);
             return Err("satellites: PTT on the radio");
         }
         // APRS-18: a PTT there sends or opens a message; remote PTT is voice only.
         if matches!(self.screen, Screen::Compose(_)) || self.aprs_slot(s) {
-            return Err(if self.pager_on() { "Pager: no voice there" } else { "APRS: no voice there" });
+            return Err("APRS: no voice there");
         }
         self.remote = Some(Remote { ptt, slot: s, last: now, by });
         self.remote_ended = None;

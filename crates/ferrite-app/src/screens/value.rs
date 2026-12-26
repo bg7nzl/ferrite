@@ -10,7 +10,7 @@ use super::shared::*;
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::keys::{KeyEvent, Press};
-use crate::slot::{band_near, Item, QUICK};
+use crate::slot::{Item, QUICK};
 use crate::{App, MENU_TIMEOUT_MS};
 use ferrite_core::keys::Key;
 use ferrite_ui::assets::*;
@@ -62,7 +62,7 @@ pub(crate) fn text_of(app: &App, item: Item, i: i32, b: &mut Buf<16>) {
         Item::Offset if i == 3 => b.set(b"Split"), // VFO-16: its TX frequency is typed (OK)
         _ => {
             let mut c = *app.slots[app.active as usize].cfg();
-            let shift = crate::slot::band_shift(band_near(app.slots[app.active as usize].freq()), app.set.region());
+            let shift = crate::slot::shift_at(app.slots[app.active as usize].freq(), app.set.region());
             item.set(&mut c, i, shift);
             item.text(&c, true, b);
         }
@@ -73,7 +73,7 @@ pub(crate) fn text_of(app: &App, item: Item, i: i32, b: &mut Buf<16>) {
 fn tx_line(app: &App, i: i32, b: &mut Buf<24>) {
     let s = &app.slots[app.active as usize];
     let mut c = *s.cfg();
-    let shift = crate::slot::band_shift(band_near(s.freq()), app.set.region());
+    let shift = crate::slot::shift_at(s.freq(), app.set.region());
     Item::Offset.set(&mut c, i, shift);
     b.set(b"TX ");
     b.push(w::freq3(c.tx_of(s.freq())).as_bytes());

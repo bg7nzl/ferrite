@@ -15,7 +15,7 @@ pub fn set(v: u8) {
     if v == 0 {
         return zero();
     }
-    modify(CRM_APB1EN, 0, CRM_APB1_DAC);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_DAC);
     modify(CRM_APB1RST, CRM_APB1_DAC, 0);
     wr(DAC_DHR8R2, v as u32);
     modify(DAC_CTRL, 0, DAC_CTRL_EN2);
@@ -29,4 +29,11 @@ pub fn set(v: u8) {
 /// state's GPIO low; the safe state itself (`board::safe_state`, SAFE-7) still resets the DAC and drives it low.
 pub fn zero() {
     wr(DAC_DHR8R2, 0);
+}
+
+/// Write one step of a raised-cosine PA ramp from/to `base` (`steps` selects the 0/4/8/12/16 ms fade, `step`
+/// 0..=steps, 0.5 ms apart): the symbol-transition dip in FTX. Goes through [`set`], so Dry TX still holds the PA
+/// at 0.
+pub fn set_cos(base: u8, step: u8, steps: u8, rising: bool) {
+    set(ferrite_core::txseq::pa_cos_value(base, step, steps, rising));
 }

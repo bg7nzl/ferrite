@@ -1,5 +1,5 @@
-//! The settings groups (chapter 11 and appendix A): rows that show their state (the power-on text, the pager's
-//! frequency, the log's new count), OK on the power-on text, the calibration's names, Dry TX from the link.
+//! The settings groups (chapter 11 and appendix A): rows that show their state (the power-on text, the log's
+//! new count), OK on the power-on text, the calibration's names, Dry TX from the link.
 
 use super::*;
 use crate::screens::groups::{self, Group};
@@ -29,18 +29,14 @@ fn power_on_text() {
     assert_eq!(t.app.text.as_bytes(), b"HELLO");
 }
 
-/// DEC-4, DEC-18, INBOX-6: the pager row shows its frequency while decoding; the log's row its new count.
+/// INBOX-6: the log's row shows its new count.
 #[test]
 fn rows_with_state() {
     let mut t = T::new();
-    t.app.set.pocsag_on = true;
-    t.app.set.pocsag_freq = ferrite_core::freq::mhz(439) + 98_750;
-    assert_eq!(row(&t, &[4, 2]), "439.987");
     t.app.log_unread = 3;
-    t.open(Dest::Group(4));
+    t.open(Dest::Sub(9, 9));
     t.shows("3 new");
-    assert_eq!(t.screen().mockup(), Some("MenuGroup.png"));
-    assert_eq!(Screen::Group(Group { g: 4, sub: 2, row: 0 }).mockup(), None, "a third-level list has none");
+    assert_eq!(Screen::Group(Group { g: 9, sub: 9, row: 4 }).mockup(), None, "a third-level list has none");
 }
 
 /// CAL-5, CAL-6: the calibration state's names.

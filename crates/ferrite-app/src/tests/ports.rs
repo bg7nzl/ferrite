@@ -31,16 +31,18 @@ struct Rig {
     st: Sample,
     p: Ports,
     now: u32,
+    /// FM-2: the real monotonic u64 tick at the poll seam; a `0x00` fed now takes it as T2.
+    tick: u64,
     cable: Out,
     bt: Out,
 }
 
 impl Rig {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         app.set.bt = true;
-        Rig { app, st: Sample::new(), p: Ports::new(), now: 1000, cable: Out::default(), bt: Out::default() }
+        Rig { app, st: Sample::new(), p: Ports::new(), now: 1000, tick: 10_000, cable: Out::default(), bt: Out::default() }
     }
 
     /// Bytes from a port, each routed and fed; then a few polls. What each byte was routed to.
@@ -49,7 +51,8 @@ impl Rig {
         for &b in bytes {
             let t = self.p.route(&self.app, port, b, self.now);
             to.push(t);
-            self.p.feed(&mut self.app, &self.st, &Default::default(), &Default::default(), t, b, self.now);
+            let frame_t2 = if b == 0 { Some(self.tick) } else { None };
+            self.p.feed(&mut self.app, &self.st, &Default::default(), &Default::default(), t, b, self.now, frame_t2);
             while let Some(w) = self.app.pop_write() {
                 self.st.apply(w);
             }
@@ -63,7 +66,9 @@ impl Rig {
 
     fn poll(&mut self) {
         self.now = self.now.wrapping_add(10); // the firmware's count wraps (fuzz_ports_recover starts anywhere in it)
-        self.p.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &mut self.cable, &mut self.bt);
+        self.tick = self.tick.wrapping_add(20);
+        let tick = self.tick;
+        self.p.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &|| tick, &mut self.cable, &mut self.bt);
         while let Some(w) = self.app.pop_write() {
             self.st.apply(w);
         }
@@ -391,6 +396,7 @@ fn live_for_the_clock() {
 }
 
 /// A PC's side of LINK-51: its windows and counts, its requests coded, the radio's frames decoded.
+#[cfg(feature = "lz")]
 struct Pc {
     up: ferrite_core::linkz::LzEnc<{ ferrite_core::linkz::UP }>,
     down: ferrite_core::linkz::LzDec<{ ferrite_core::linkz::DOWN }>,
@@ -398,6 +404,7 @@ struct Pc {
     down_n: u8,
 }
 
+#[cfg(feature = "lz")]
 impl Pc {
     fn new() -> Self {
         Pc { up: ferrite_core::linkz::LzEnc::new(), down: ferrite_core::linkz::LzDec::new(), up_n: 0, down_n: 0 }
@@ -445,6 +452,7 @@ impl Pc {
 /// too); the other port's `HELLO` doesn't get it while it is taken, and gets it once the first session ends; a
 /// frame with the wrong count is dropped, and a new `HELLO` starts both ends over. LINK-41.2: a `WRITE_MANY` record
 /// of length 0 deletes the channel.
+#[cfg(feature = "lz")]
 #[test]
 /// (The caps byte is the seventh from last: the two layout bytes, LINK-62, and the lists generation, LINK-71, end the
 /// answer.)
@@ -518,6 +526,69 @@ fn compression_first_come_first_served() {
     hello[1] = 1;
     let (_, b) = r.ask_full(Port::Bt, msg::HELLO, &hello);
     assert!(b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ != 0), "Bluetooth gets it now");
+}
+
+/// LINK-51 builds without compression (`lz` off): a `HELLO` asking for it never gets `caps::LZ` or enters
+/// compression, a `Z` frame is just an unknown type, and TIME_SYNC, TIME_SET, the old CLOCK setting and ordinary
+/// reads and writes all answer plain.
+#[cfg(not(feature = "lz"))]
+#[test]
+fn no_lz_keeps_link_plain_and_time_and_records_working() {
+    use ferrite_core::link::caps;
+    use ferrite_core::link::time::{self, SetAnswer, SetRequest};
+    let mut r = Rig::new();
+    // A HELLO asking for compression (bit 0 of the first reserved byte) is not granted on either port.
+    let mut hello = std::vec![wire::PROTOCOL, 1, 0, 0, 0, 0, 0, 0, 0];
+    hello.extend_from_slice(b"test");
+    let (s, a) = r.ask_full(Port::Cable, msg::HELLO, &hello);
+    assert_eq!(s, 0);
+    assert!(a.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0), "not granted: {a:?}");
+    let (_, b) = r.ask_full(Port::Bt, msg::HELLO, &hello);
+    assert!(b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0), "not granted on Bluetooth");
+    assert!(!r.p.links[0].lz && !r.p.links[1].lz, "both sessions stay plain");
+
+    // A Z frame is an unknown type: the session stays plain and answers it as such.
+    let (s, _) = r.ask_full(Port::Cable, link::z::Z, &[msg::INFO, 0]);
+    assert_eq!(s, Status::UnknownType as u8);
+    assert!(!r.p.links[0].lz);
+
+    // FR-2: TIME_SYNC answers the historical ticks plainly.
+    let (s, ans) = r.ask_full(Port::Cable, msg::TIME_SYNC, &[]);
+    assert_eq!(s, 0);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert!(!a.clock_valid && a.t2_tick < a.t3_tick);
+
+    // FR-4: TIME_SET applies the manual time.
+    let target = 1_793_700_000_123u64;
+    let req = SetRequest::Absolute(target).encode();
+    let (s, ans) = r.ask_full(Port::Cable, msg::TIME_SET, &req);
+    assert_eq!(s, 0);
+    assert_eq!(time::SetAnswer::decode(&ans).unwrap(), SetAnswer { utc_ms: target, source: 2, gps_age_ms: None });
+    assert_eq!((r.app.clock_owner(), r.app.clock_source()), (ferrite_core::utc::ClockOwner::ManualOverride, 2));
+
+    // LINK-65: the old 4-byte CLOCK setting reads back the real state and still sets the time.
+    let old = 1_793_800_000u32;
+    let (s, ans) = r.ask_full(Port::Cable, msg::CLOCK, &old.to_le_bytes());
+    assert_eq!(s, 0);
+    assert_eq!(ans.len(), 5);
+    assert_eq!(u32::from_le_bytes([ans[0], ans[1], ans[2], ans[3]]), old);
+    assert_eq!(ans[4], 2, "manual source");
+
+    // Ordinary reads and writes stay plain and answer.
+    let (s, rec) = r.ask_full(Port::Cable, msg::READ, &[what::SETTINGS, 0, 0, 0, 0, 200]);
+    assert_eq!(s, 0);
+    assert!(rec.len() >= 2 && rec.len() <= crate::link::RECORD_MAX);
+    let base = r.st.free_num(700).unwrap();
+    let rec = crate::link::tests::chan_rec(base, 43_500_000, b"PLAIN");
+    let mut body = std::vec![what::CHANNEL];
+    body.extend_from_slice(&base.to_le_bytes());
+    body.push(rec.len() as u8);
+    body.extend_from_slice(&rec);
+    let (s, rest) = r.ask_full(Port::Cable, msg::WRITE_MANY, &body);
+    assert_eq!((s, rest.as_slice()), (0, &[1u8][..]));
+    assert!(r.st.get(base).is_some());
+    let (s, _) = r.ask_full(Port::Cable, msg::READ_MANY, &[what::CHANNEL, (base & 0xff) as u8, (base >> 8) as u8, 1, 0]);
+    assert_eq!(s, 0);
 }
 
 /// LINK-13.4, LINK-13.5: receive audio to the PC: the cable only, never on by itself; while the cable's session
@@ -709,7 +780,8 @@ fn a_waiting_frame_holds_its_port() {
     let n = wire::build(msg::INFO, 1, &[], &mut w).unwrap();
     for &b in [&[0u8][..], &w[..n]].concat().iter() {
         let t = r.p.route(&r.app, Port::Bt, b, r.now);
-        r.p.feed(&mut r.app, &r.st, &Default::default(), &Default::default(), t, b, r.now);
+        let frame_t2 = if b == 0 { Some(r.tick) } else { None };
+        r.p.feed(&mut r.app, &r.st, &Default::default(), &Default::default(), t, b, r.now, frame_t2);
     }
     assert!(!r.p.ready_for(Port::Bt));
     assert!(r.p.ready_for(Port::Cable));
@@ -777,7 +849,8 @@ fn fuzz_ports_recover() {
             assert!(turns < 50, "{port:?} takes no byte after 50 turns: stuck");
         }
         let t = r.p.route(&r.app, port, b, r.now);
-        r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now);
+        let frame_t2 = if b == 0 { Some(r.tick) } else { None };
+        r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now, frame_t2);
         while let Some(w) = r.app.pop_write() {
             r.st.apply(w);
         }
@@ -888,4 +961,47 @@ fn kiss_port_is_binary() {
     assert!(r.p.binary(&r.app, Port::Cable, r.now) && !r.p.binary(&r.app, Port::Bt, r.now), "KISS on the cable");
     r.app.set.kiss_port = 2;
     assert!(!r.p.binary(&r.app, Port::Cable, r.now) && r.p.binary(&r.app, Port::Bt, r.now), "KISS on Bluetooth");
+}
+
+/// FR-2: the two ports' frame receive ticks T2 are independent; each `TIME_SYNC` answer reports its own
+/// frame's T2 and the same commit tick T3 from the poll seam.
+#[test]
+fn dual_ports_keep_independent_frame_t2() {
+    use ferrite_core::link::time::SyncAnswer;
+    let mut r = Rig::new();
+    r.app.set_tick(10_000);
+    assert_eq!(r.app.manual_clock_at(1_793_700_000_000, 10_000), ferrite_core::utc::ManualOutcome::Applied);
+    let build = |seq: u8| {
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(msg::TIME_SYNC, seq, &[], &mut w).unwrap();
+        let mut v = std::vec![0u8]; // the leading sync 0 claims the auto port
+        v.extend_from_slice(&w[..n]);
+        v
+    };
+    let cable = build(1);
+    let bt = build(2);
+    // Cable: sync marker 19_000, frame delimiter T2 20_000. Bluetooth: 29_000 / 30_000.
+    let feed = |r: &mut Rig, port: Port, bytes: &[u8], t2: u64| {
+        for (i, &b) in bytes.iter().enumerate() {
+            let t = r.p.route(&r.app, port, b, r.now);
+            let marker = if b == 0 { Some(if i == 0 { t2 - 1_000 } else { t2 }) } else { None };
+            r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now, marker);
+        }
+    };
+    feed(&mut r, Port::Cable, &cable, 20_000);
+    feed(&mut r, Port::Bt, &bt, 30_000);
+    let tick = 50_000u64;
+    r.p.poll(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), r.now, &|| tick, &mut r.cable, &mut r.bt);
+    let decode = |out: &mut Out, seq: u8| {
+        let k = out.0.iter().position(|&b| b == 0).expect("answer delimiter");
+        let f = wire::parse(&mut out.0[..k]).unwrap();
+        assert_eq!((f.ty, f.seq), (msg::TIME_SYNC | wire::ANSWER, seq));
+        SyncAnswer::decode(&f.payload[1..]).unwrap()
+    };
+    let c = decode(&mut r.cable, 1);
+    let b = decode(&mut r.bt, 2);
+    assert_eq!((c.t2_tick, c.t3_tick), (20_000, tick));
+    assert_eq!((b.t2_tick, b.t3_tick), (30_000, tick));
+    assert_eq!(c.utc_t2_ms, 1_793_700_000_000 + (20_000 - 10_000) / 2);
+    assert_eq!(b.utc_t2_ms, 1_793_700_000_000 + (30_000 - 10_000) / 2);
 }

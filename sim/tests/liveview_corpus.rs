@@ -1,5 +1,5 @@
 //! Live View completeness (LINK-19.4, decision 289): for every screen the simulator reaches (the jump list, home in
-//! each slot and holder, broadcast, scan, entry with digits, toasts and alerts, About's pages), the texts the firmware
+//! each slot and holder, broadcast, scan, entry with digits, toasts, About's pages), the texts the firmware
 //! drew and the UI readback it would send, written to `target/liveview/corpus.json`. Ferrite Console's
 //! `liveview-complete` test draws each readback with its Live View and fails on any drawn text it doesn't show, so a
 //! screen the radio changes and Console doesn't follow fails there. Run by Console's test, or by hand:
@@ -85,7 +85,6 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("frequency entry, HF", "type 7; wait 1s"),
     ("quick menu", "press MENU; wait 1s"),
     ("message toast", "event message; wait 500ms"),
-    ("alert", "event alert; wait 1s"),
     ("crossband running", "event crossband; wait 2s"),
     ("tone hint", "event tonehint; wait 1s"),
     ("low battery", "event battery; wait 1s"),

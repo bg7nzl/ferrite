@@ -6,8 +6,6 @@
 use super::*;
 use std::vec::Vec;
 
-const DECODERS: [Use; 3] = [Use::Dtmf, Use::Pager, Use::Same];
-
 fn held(n: u8, u: Use) -> Owners {
     let mut o = Owners::new();
     if u != Use::None {
@@ -42,29 +40,21 @@ fn tx_49_3_every_claim_pair() {
     }
 }
 
-/// TX-49.3: the ranks: transmit over everything, the bench over a decoder, decoders equal.
+/// TX-49.3: the ranks: transmit over everything, the bench over FT8 receive, nobody last.
 #[test]
 fn tx_49_3_ranks() {
     assert!(Use::Tx.rank() > Use::FskBench.rank());
-    for d in DECODERS {
-        assert!(Use::FskBench.rank() > d.rank());
-        assert!(d.decoder());
-        for e in DECODERS {
-            assert_eq!(d.rank(), e.rank());
-        }
-    }
-    assert!(!Use::Tx.decoder() && !Use::FskBench.decoder() && !Use::None.decoder());
+    assert!(Use::FskBench.rank() > Use::Ftx.rank());
+    assert!(Use::Ftx.rank() > Use::None.rank());
 }
 
-/// TX-49.3: each user's off: DTMF detection's own, the modem's for the pager, SAME and the bench; none for
-/// transmit (its unkey ends its own) or nobody.
+/// TX-49.3: each user's off: the modem's for the bench; none for transmit (its unkey ends its own), FT8 receive or
+/// nobody.
 #[test]
 fn tx_49_3_offs() {
-    assert_eq!(Use::Dtmf.off(), Some(Off::Dtmf));
-    for u in [Use::Pager, Use::Same, Use::FskBench] {
-        assert_eq!(u.off(), Some(Off::Fsk));
-    }
+    assert_eq!(Use::FskBench.off(), Some(Off::Fsk));
     assert_eq!(Use::Tx.off(), None);
+    assert_eq!(Use::Ftx.off(), None);
     assert_eq!(Use::None.off(), None);
 }
 
@@ -106,126 +96,83 @@ fn tx_49_2_take_from_anyone_and_release() {
     }
 }
 
-/// TX-49.4: each decoder sets up again after a key-up on its chip: refused while keyed, set up (nothing to turn
+/// TX-49.4: FT8 receive sets up again after a key-up on its chip: refused while keyed, set up (nothing to turn
 /// off: the unkey left nothing) the first tick after.
 #[test]
-fn tx_49_4_each_decoder_again_after_tx() {
-    for d in DECODERS {
-        let mut o = held(1, d);
-        assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Keep]);
-        assert_eq!(o.take_tx(1), d.off());
-        assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Wait], "{d:?} waits while keyed");
-        o.release_tx();
-        assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::SetUp(None)], "{d:?} again");
-        assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Keep]);
-    }
+fn tx_49_4_each_user_again_after_tx() {
+    let d = Use::Ftx;
+    let mut o = held(1, d);
+    assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Keep]);
+    assert_eq!(o.take_tx(1), d.off());
+    assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Wait], "{d:?} waits while keyed");
+    o.release_tx();
+    assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::SetUp(None)], "{d:?} again");
+    assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Idle, Act::Keep]);
 }
 
-/// TX-49.4: each decoder sets up again after the bench's FSK test had its chip (TERM-43).
+/// TX-49.4: FT8 receive sets up again after the bench's FSK test had its chip (TERM-43).
 #[test]
-fn tx_49_4_each_decoder_again_after_the_bench() {
-    for d in DECODERS {
-        let mut o = held(0, d);
-        assert_eq!(o.claim(0, Use::FskBench), Claim::SetUp(d.off()));
-        assert_eq!(step(&mut o, d, [true, false], [true; 2])[0], Act::Wait);
-        assert_eq!(o.release(0, Use::FskBench, true), Some(Off::Fsk));
-        assert_eq!(step(&mut o, d, [true, false], [true; 2])[0], Act::SetUp(None));
-    }
+fn tx_49_4_each_user_again_after_the_bench() {
+    let d = Use::Ftx;
+    let mut o = held(0, d);
+    assert_eq!(o.claim(0, Use::FskBench), Claim::SetUp(d.off()));
+    assert_eq!(step(&mut o, d, [true, false], [true; 2])[0], Act::Wait);
+    assert_eq!(o.release(0, Use::FskBench, true), Some(Off::Fsk));
+    assert_eq!(step(&mut o, d, [true, false], [true; 2])[0], Act::SetUp(None));
 }
 
-/// TX-49.4: a retune, a wake or an exclusive mode makes the owner set up again; transmit isn't touched.
+/// TX-49.4: a retune, a wake or the frame's end makes the owner set up again; transmit isn't touched.
 #[test]
-fn tx_49_4_retune_wake_park() {
-    for d in DECODERS {
-        let mut o = held(0, d);
-        o.retuned(0);
-        assert_eq!(o.claim(0, d), Claim::SetUp(None));
-        o.retuned(1); // the other chip: nothing
-        assert_eq!(o.claim(0, d), Claim::Keep);
-        o.park();
-        assert_eq!(o.claim(0, d), Claim::SetUp(None));
-        o.again(0, Use::Tx); // not its owner: nothing
-        assert_eq!(o.claim(0, d), Claim::Keep);
-        o.again(0, d);
-        assert_eq!(o.claim(0, d), Claim::SetUp(None));
-    }
+fn tx_49_4_retune_wake() {
+    let d = Use::Ftx;
+    let mut o = held(0, d);
+    o.retuned(0);
+    assert_eq!(o.claim(0, d), Claim::SetUp(None));
+    o.retuned(1); // the other chip: nothing
+    assert_eq!(o.claim(0, d), Claim::Keep);
+    o.again(0, Use::Tx); // not its owner: nothing
+    assert_eq!(o.claim(0, d), Claim::Keep);
+    o.again(0, d);
+    assert_eq!(o.claim(0, d), Claim::SetUp(None));
     let mut o = held(0, Use::Tx);
     o.retuned(0);
-    o.park();
     assert!(o.ready(0));
     let mut o = held(0, Use::FskBench);
-    o.park();
-    assert!(o.ready(0), "the bench's test isn't a decoder");
     o.retuned(0);
-    assert!(!o.ready(0), "but sets up again after a retune (TERM-43)");
+    assert!(!o.ready(0), "sets up again after a retune (TERM-43)");
 }
 
-/// TX-49.3: between decoders the first to claim keeps the chip; the other gets it the tick after the first lets go.
-#[test]
-fn tx_49_3_first_decoder_keeps() {
-    for a in DECODERS {
-        for b in DECODERS.into_iter().filter(|&b| b != a) {
-            let mut o = Owners::new();
-            assert_eq!(step(&mut o, a, [true, false], [true; 2])[0], Act::SetUp(None));
-            assert_eq!(step(&mut o, b, [true, false], [true; 2])[0], Act::Wait);
-            assert_eq!(step(&mut o, a, [false, false], [true; 2])[0], Act::Off(a.off().unwrap()));
-            assert_eq!(step(&mut o, b, [true, false], [true; 2])[0], Act::SetUp(None));
-        }
-    }
-}
-
-/// A decoder moving chips: the old one let go (its own off) in the same step as the new one is claimed.
+/// A user moving chips: the old one let go (its own off) in the same step as the new one is claimed.
 #[test]
 fn step_moves_chips() {
-    for d in DECODERS {
-        let mut o = Owners::new();
-        assert_eq!(step(&mut o, d, [true, false], [true; 2]), [Act::SetUp(None), Act::Idle]);
-        assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Off(d.off().unwrap()), Act::SetUp(None)]);
-        assert_eq!((o.owner(0), o.owner(1)), (Use::None, d));
-        // its chip asleep: kept, nothing written, let go when awake
-        assert_eq!(step(&mut o, d, [false, false], [true, false]), [Act::Idle, Act::Idle]);
-        assert_eq!(o.owner(1), d);
-        assert_eq!(step(&mut o, d, [false, false], [true, true]), [Act::Idle, Act::Off(d.off().unwrap())]);
-        assert_eq!(o.owner(1), Use::None);
-    }
-}
-
-/// DTMF detection on both chips at once (DEC-6): it owns each it wants.
-#[test]
-fn dtmf_owns_both() {
+    let d = Use::FskBench;
     let mut o = Owners::new();
-    assert_eq!(step(&mut o, Use::Dtmf, [true, true], [true; 2]), [Act::SetUp(None); 2]);
-    assert_eq!(step(&mut o, Use::Dtmf, [true, true], [true; 2]), [Act::Keep; 2]);
-    assert_eq!(o.chip_of(Use::Dtmf), Some(0));
-    assert_eq!(o.chip_of(Use::None), None);
-}
-
-/// DEC-6: DTMF detection's chips: on, no APRS slot held, receiving for a home slot, not SAME's chip.
-#[test]
-fn dec_6_dtmf_want() {
-    assert_eq!(dtmf_want(true, false, [true, true], None), [true, true]);
-    assert_eq!(dtmf_want(true, false, [true, true], Some(1)), [true, false]);
-    assert_eq!(dtmf_want(true, false, [false, true], Some(0)), [false, true]);
-    assert_eq!(dtmf_want(false, false, [true, true], None), [false, false]);
-    assert_eq!(dtmf_want(true, true, [true, true], None), [false, false]);
+    assert_eq!(step(&mut o, d, [true, false], [true; 2]), [Act::SetUp(None), Act::Idle]);
+    assert_eq!(step(&mut o, d, [false, true], [true; 2]), [Act::Off(d.off().unwrap()), Act::SetUp(None)]);
+    assert_eq!((o.owner(0), o.owner(1)), (Use::None, d));
+    // its chip asleep: kept, nothing written, let go when awake
+    assert_eq!(step(&mut o, d, [false, false], [true, false]), [Act::Idle, Act::Idle]);
+    assert_eq!(o.owner(1), d);
+    assert_eq!(step(&mut o, d, [false, false], [true, true]), [Act::Idle, Act::Off(d.off().unwrap())]);
+    assert_eq!(o.owner(1), Use::None);
 }
 
 fn regs() -> [Regs; 2] {
     [Regs::new(), Regs::new()]
 }
 
-/// TX-49.3: the model's write rule: REG_30 is the receive path's but while transmit owns the chip; the tone,
-/// modem and DTMF registers only the owner's.
+/// TX-49.3: the model's write rule: REG_30 is the receive path's but while transmit owns the chip; the tone and
+/// modem registers only the owner's.
 #[test]
 fn tx_49_3_model_write_rule() {
     let mut r = Regs::new();
     r.write(0x30, R30_RX);
     r.write(0x47, 0); // the audio route: anyone's
     assert_eq!(r.foul, None);
-    r.write(0x70, R70_DTMF); // the receive path never writes the generators
+    r.write(0x70, 0xC5C5); // the receive path never writes the generators
     assert_eq!(r.foul.map(|f| f.reg), Some(0x70));
     let mut r = Regs::new();
-    (r.owner, r.writer) = (Use::Pager, Writer::Of(Use::Pager));
+    (r.owner, r.writer) = (Use::FskBench, Writer::Of(Use::FskBench));
     r.write(0x58, 0x00C1);
     r.write(0x70, 0x00AC);
     assert_eq!(r.foul, None);
@@ -234,10 +181,6 @@ fn tx_49_3_model_write_rule() {
     let mut r = Regs::new();
     (r.owner, r.writer) = (Use::Tx, Writer::Rx);
     r.write(0x30, R30_RX); // a receive tune of a keyed chip
-    assert!(r.foul.is_some());
-    let mut r = Regs::new();
-    (r.owner, r.writer) = (Use::Same, Writer::Of(Use::Dtmf));
-    r.write(0x24, 0); // DTMF detection's off on SAME's chip
     assert!(r.foul.is_some());
 }
 
@@ -258,14 +201,14 @@ fn model_reads() {
         assert_eq!(r.mode(), m);
         assert!(r.transmitting());
     }
-    assert_eq!(r.holders(), [None; 3]);
+    assert_eq!(r.holders(), [None; 2]);
     r.write(0x70, 0x9700);
     assert!(r.tones());
     r.write(0x70, 0x0045);
     assert!(!r.tones(), "a gain without its enable bit is off");
     r.write(0x70, 0x00C5);
     r.write(0x58, 0x00C1);
-    assert_eq!(r.holders(), [Some(Writer::Of(Use::Tx)), Some(Writer::Of(Use::Tx)), None]);
+    assert_eq!(r.holders(), [Some(Writer::Of(Use::Tx)), Some(Writer::Of(Use::Tx))]);
     assert_eq!(r.foul, None);
 }
 
@@ -283,24 +226,11 @@ fn state(owner: [Use; 2]) -> (Owners, [Regs; 2]) {
     (o, r)
 }
 
-/// TX-49 (Oct 27): DTMF detection left on the keyed chip is a broken state; DTMF's off by transmit's claim isn't.
+/// TX-49.1 (Nov 28): a received tone left on the keyed chip is a broken state.
 #[test]
-fn tx_49_check_dtmf_under_the_voice() {
+fn tx_49_1_check_tone_under_the_voice() {
     let (o, mut r) = state([Use::Tx, Use::None]);
-    r[0].writer = Writer::Of(Use::Tx);
-    r[0].write(0x30, R30_TX_MIC);
-    assert_eq!(check(&o, &r, Some(0)), Ok(()));
-    r[0].by[Group::Tone as usize] = Writer::Of(Use::Dtmf);
-    r[0].r[0x70] = R70_DTMF;
-    r[0].r[0x24] = 0x87FF;
-    assert_eq!(check(&o, &r, Some(0)), Err(Broken::ToneUnderVoice { chip: 0 }));
-}
-
-/// TX-49.1 (Nov 28): the pager's tone 2 left on the keyed chip is a broken state.
-#[test]
-fn tx_49_1_check_pager_tone_under_the_voice() {
-    let (o, mut r) = state([Use::Tx, Use::None]);
-    r[0].by[Group::Tone as usize] = Writer::Of(Use::Pager);
+    r[0].by[Group::Tone as usize] = Writer::Of(Use::FskBench);
     r[0].r[0x70] = 0x00AC;
     assert_eq!(check(&o, &r, Some(0)), Err(Broken::ToneUnderVoice { chip: 0 }));
     // transmit's own end tone is fine
@@ -313,28 +243,20 @@ fn tx_49_1_check_pager_tone_under_the_voice() {
 /// transmitting after the unkey, a set-up that isn't the owner's.
 #[test]
 fn tx_49_2_check_states() {
-    let (o, r) = state([Use::Dtmf, Use::None]);
+    let (o, r) = state([Use::Ftx, Use::None]);
     assert_eq!(check(&o, &r, Some(0)), Err(Broken::KeyedNotTx { chip: 0 }));
     let (o, r) = state([Use::None, Use::Tx]);
     assert_eq!(check(&o, &r, None), Err(Broken::TxLeft { chip: 1 }));
     let (o, mut r) = state([Use::None, Use::None]);
     r[1].r[0x30] = R30_TX_TONES;
     assert_eq!(check(&o, &r, None), Err(Broken::TxLeft { chip: 1 }));
-    let (o, mut r) = state([Use::Same, Use::None]);
-    r[0].by[Group::Modem as usize] = Writer::Of(Use::Pager);
+    let (o, mut r) = state([Use::Ftx, Use::None]);
+    r[0].by[Group::Modem as usize] = Writer::Of(Use::FskBench);
     r[0].r[0x58] = 1;
-    assert_eq!(check(&o, &r, None), Err(Broken::NotOwners { chip: 0, by: Writer::Of(Use::Pager) }));
-    let (o, mut r) = state([Use::None, Use::None]);
-    r[0].by[Group::Dtmf as usize] = Writer::Of(Use::Dtmf);
-    r[0].r[0x24] = 0x87FF;
-    assert_eq!(check(&o, &r, None), Err(Broken::NotOwners { chip: 0, by: Writer::Of(Use::Dtmf) }));
-    let (o, mut r) = state([Use::Dtmf, Use::None]);
-    r[0].by[Group::Dtmf as usize] = Writer::Of(Use::Dtmf);
-    r[0].r[0x24] = 0x87FF;
-    assert_eq!(check(&o, &r, None), Ok(()));
+    assert_eq!(check(&o, &r, None), Err(Broken::NotOwners { chip: 0, by: Writer::Of(Use::FskBench) }));
 }
 
-/// Every claim, release, retune and park in random order keeps the table's own laws: at most one owner per chip
+/// Every claim, release, retune and again in random order keeps the table's own laws: at most one owner per chip
 /// (by construction), a release changes only its own chip's entry, transmit's entry only by `take_tx` and
 /// `release_tx`, and `ready` only with an owner.
 #[test]
@@ -348,9 +270,9 @@ fn table_laws_random() {
         let mut o = Owners::new();
         let mut log = Vec::new();
         for _ in 0..60 {
-            let (n, u) = (rnd(2) as u8, USES[rnd(6) as usize]);
+            let (n, u) = (rnd(2) as u8, USES[rnd(USES.len() as u64) as usize]);
             let before = o;
-            let op = rnd(7);
+            let op = rnd(6);
             log.push((op, n, u));
             match op {
                 0 => {
@@ -360,11 +282,10 @@ fn table_laws_random() {
                     o.release(n, u, rnd(2) == 0);
                 }
                 2 => o.retuned(n),
-                3 => o.park(),
-                4 => {
+                3 => {
                     o.take_tx(n);
                 }
-                5 => {
+                4 => {
                     o.release_tx();
                 }
                 _ => o.again(n, u),
@@ -372,7 +293,7 @@ fn table_laws_random() {
             for c in 0..2u8 {
                 assert!(!o.ready(c) || o.owner(c) != Use::None, "{log:?}");
                 let tx_moved = (before.owner(c) == Use::Tx) != (o.owner(c) == Use::Tx);
-                assert!(!tx_moved || op == 4 || op == 5 || (op == 0 && u == Use::Tx), "{log:?}");
+                assert!(!tx_moved || op == 3 || op == 4 || (op == 0 && u == Use::Tx), "{log:?}");
                 if op <= 1 && c != n {
                     assert_eq!(before.owner(c), o.owner(c), "{log:?}");
                 }

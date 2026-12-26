@@ -16,6 +16,8 @@ struct Pc {
     st: Sample,
     link: Session,
     now: u32,
+    /// FR-2: real monotonic u64 tick supplied to the poll seam (T3) and marker of the next 0x00 (T2).
+    tick: u64,
     seq: u8,
     /// What the firmware tells the session (the build, LINK-35).
     dev: Device,
@@ -34,9 +36,9 @@ impl Sink for Wire {
 
 impl Pc {
     fn new(trusted: bool) -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
-        Pc { app, st: Sample::new(), link: Session::new(trusted), now: 1000, seq: 0, dev: Device::default() }
+        Pc { app, st: Sample::new(), link: Session::new(trusted), now: 1000, tick: 10_000, seq: 0, dev: Device::default() }
     }
 
     /// Sends one request, polls until its answer: (status, the rest of the payload).
@@ -48,7 +50,35 @@ impl Pc {
         let mut out = Wire(Vec::new());
         for _ in 0..4 {
             self.now += 10;
-            self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &mut out);
+            self.tick = self.tick.wrapping_add(20);
+            let tick = self.tick;
+            self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &|| tick, &mut out);
+            while let Some(wr) = self.app.pop_write() {
+                self.st.apply(wr);
+            }
+            if !out.0.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(out.0.last(), Some(&0), "one delimited answer");
+        let k = out.0.len() - 1;
+        let f = wire::parse(&mut out.0[..k]).unwrap();
+        assert_eq!((f.ty, f.seq), (ty | wire::ANSWER, self.seq));
+        (f.payload[0], f.payload[1..].to_vec())
+    }
+
+    /// Sends one request to another store `st`, polls until its answer: (status, the rest of the payload).
+    fn ask_with<S: ChannelStore>(&mut self, st: &S, ty: u8, payload: &[u8]) -> (u8, Vec<u8>) {
+        self.seq = self.seq.wrapping_add(1);
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(ty, self.seq, payload, &mut w).unwrap();
+        self.raw(&w[..n]);
+        let mut out = Wire(Vec::new());
+        for _ in 0..4 {
+            self.now += 10;
+            self.tick = self.tick.wrapping_add(20);
+            let tick = self.tick;
+            self.link.poll(&mut self.app, st, &self.dev, &LiveAll::default(), self.now, &|| tick, &mut out);
             while let Some(wr) = self.app.pop_write() {
                 self.st.apply(wr);
             }
@@ -66,7 +96,7 @@ impl Pc {
     fn raw(&mut self, b: &[u8]) {
         for &c in b {
             assert!(self.link.ready());
-            self.link.feed(c, self.now);
+            self.link.feed(c, self.now, if c == 0 { Some(self.tick) } else { None });
         }
     }
 
@@ -196,13 +226,13 @@ fn hello_and_info_give_the_build() {
         let v = 4 + a[3] as usize;
         let cmds = if cfg!(feature = "line-cmds") { ferrite_core::link::caps::LINE_CMDS } else { 0 };
         let g = super::lists_gen(&pc.st).to_le_bytes();
-        assert_eq!(a[v..], [b, ferrite_core::link::caps::AUDIO | cmds, 3, 3, g[0], g[1], g[2], g[3]], "HELLO, tx {tx} on {on} bench {bench}; LINK-35.2's caps (decision 385: no LZ, not asked; AUDIO, the cable; the line commands by build), then the layouts (LINK-62) and the lists hash (LINK-71)");
+        assert_eq!(a[v..], [b, ferrite_core::link::caps::AUDIO | cmds | ferrite_core::link::caps::CHAN_UTF8 | ferrite_core::link::caps::MAP | ferrite_core::link::caps::TIME_SYNC, 4, 4, g[0], g[1], g[2], g[3]], "HELLO, tx {tx} on {on} bench {bench}; LINK-35.2's caps (decision 385: no LZ, not asked; AUDIO, the cable; the line commands by build; CHAN_UTF8; MAP, APRS map v2 §10; bit5 TIME_SYNC, FR-2/FR-4), then the layouts (LINK-62) and the lists hash (LINK-71)");
         let (_, a) = pc.ask(msg::INFO, &[]);
         let v = 1 + a[0] as usize + 8;
         let c = v + 1 + a[v] as usize;
         assert_eq!(a[c], b, "INFO");
         assert_eq!(a[c + 1..c + 13], [0; 12], "LINK-35.1: the unique ID follows, zeros until read");
-        assert_eq!(a[c + 13..], [3, 3], "LINK-62: the layouts, this firmware's and the chip's");
+        assert_eq!(a[c + 13..], [4, 4], "LINK-62: the layouts, this firmware's and the chip's");
     }
     assert_eq!(build::name(2), "tx-dry");
     assert_eq!(build::name(0x82), "tx-dry");
@@ -222,7 +252,8 @@ fn errors_are_answered() {
     w[4] ^= 0x10;
     pc.raw(&w[..n]);
     let mut out = Wire(Vec::new());
-    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), 2000, &mut out);
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), 2000, &|| tick, &mut out);
     let k = out.0.len() - 1;
     let f = wire::parse(&mut out.0[..k]).unwrap();
     assert_eq!((f.ty, f.seq, f.payload[0]), (msg::INFO | wire::ANSWER, 9, Status::BadFrame as u8));
@@ -483,8 +514,10 @@ impl Pc {
         let end = self.now + ms;
         while self.now < end {
             self.now += 50;
+            self.tick = self.tick.wrapping_add(100);
+            let tick = self.tick;
             self.app.tick(self.now, live, &self.st);
-            self.link.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &mut Wire(Vec::new()));
+            self.link.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &|| tick, &mut Wire(Vec::new()));
         }
     }
 
@@ -743,14 +776,16 @@ fn remote_ptt_answered_with_a_full_ring() {
     let k = wire::build(msg::KEY, 1, &b[..n], &mut w).unwrap();
     pc.raw(&w[..k]);
     let mut out = Small(Vec::new());
-    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), pc.now, &mut out);
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), pc.now, &|| tick, &mut out);
     assert!(pc.app.remote_keyed() && !out.0.is_empty(), "answered with 16 bytes of room");
     // a full ring: the keepalive still counts, its answer is dropped whole
     let n = Ptt::Alive.encode(&mut b);
     let k = wire::build(msg::KEY, 2, &b[..n], &mut w).unwrap();
     pc.now += 1500;
     pc.raw(&w[..k]);
-    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), pc.now, &mut Small(std::vec![0; 16]));
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &Device::default(), &LiveAll::default(), pc.now, &|| tick, &mut Small(std::vec![0; 16]));
     assert!(pc.link.ready(), "handled");
     pc.now += 1000;
     pc.app.tick(pc.now, &LiveAll::default(), &pc.st);
@@ -1735,7 +1770,9 @@ impl Pc {
         let mut out = Wire(Vec::new());
         for _ in 0..64 {
             self.now += 10;
-            self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &mut out);
+            self.tick = self.tick.wrapping_add(20);
+            let tick = self.tick;
+            self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &|| tick, &mut out);
             while let Some(wr) = self.app.pop_write() {
                 self.st.apply(wr);
             }
@@ -1858,6 +1895,42 @@ fn write_many_channels() {
     assert_eq!(pc.ask(msg::WRITE_MANY, &[what::CHANNEL]).0, Status::BadArg as u8);
 }
 
+/// CHANUTF: a v3 name pointer is only accepted in a write session that is writing the name mark / pool / pack;
+/// another writer's pointer is refused `invalid` and changes nothing.
+#[test]
+fn v3_name_pointer_needs_a_name_session() {
+    let mut pc = Pc::new(true);
+    let num = pc.st.free_num(700).unwrap();
+    let r = ferrite_core::name::NameRef { off: 32, raw_len: 6, glyphs: 2, flags: 0, crc: 0x1234 };
+    let rec = |n: u16| {
+        let c = Channel { num: n, zone: NO_ZONE, rx: 14_652_000, name: r.to_bytes(), cfg: SlotCfg::default(), flags: 0, tones: 0 };
+        let mut out = std::vec![0u8; 64];
+        let mut w = Window { b: &mut out, from: 0, n: 0 };
+        channel_save(&c, &mut w);
+        let k = w.n;
+        out.truncate(k);
+        out
+    };
+    let (s, a) = pc.write_many(what::CHANNEL, &[(num, rec(num))]);
+    assert_eq!(s, Status::Invalid as u8);
+    assert_eq!(std::str::from_utf8(&a[1..]).unwrap(), "name: v3 pointer outside a name session");
+    assert!(pc.st.get(num).is_none(), "nothing written");
+
+    let mut mark = [0u8; 16];
+    mark[0..4].copy_from_slice(b"FNM1");
+    mark[4] = 1;
+    let mc = ferrite_core::link::crc16(&mark[..14]);
+    mark[14..16].copy_from_slice(&mc.to_le_bytes());
+    assert_eq!(pc.write(what::NAME_MARK, 0, &mark, 200).0, 0);
+    let (s, a) = pc.write_many(what::CHANNEL, &[(num, rec(num))]);
+    assert_eq!((s, a.as_slice()), (0, &[1u8][..]), "accepted in the name session");
+    assert!(pc.st.get(num).is_some_and(|c| c.name == r.to_bytes()));
+    // Clearing the mark ends the name session; a pointer after it is refused again.
+    assert_eq!(pc.write(what::NAME_MARK, 0, &[0u8; 16], 200).0, 0);
+    let (s, _) = pc.write_many(what::CHANNEL, &[(num + 1, rec(num + 1))]);
+    assert_eq!(s, Status::Invalid as u8);
+}
+
 /// LINK-41, CHAN-26 (Console#50): a channel written over the link takes what the radio's editor takes: an HF channel
 /// in USB, LSB or CW (8.176 MHz USB, as a CHIRP CSV or Console's own export has it), but not USB on 2 m, nor past
 /// 30 MHz where HF mode offers no SSB.
@@ -1909,7 +1982,8 @@ fn write_many_holds_the_port() {
         let n = wire::build(msg::WRITE_MANY, 8, &p, &mut w).unwrap();
         pc.raw(&w[..n]);
         let mut out = Wire(Vec::new());
-        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &mut out);
+        let tick = pc.tick;
+        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| tick, &mut out);
         let k = out.0.len() - 1;
         let f = wire::parse(&mut out.0[..k]).unwrap();
         assert_eq!((f.ty, f.payload), (msg::WRITE_MANY | wire::ANSWER, &[0u8, 3][..]), "the whole frame in one pass");
@@ -1925,7 +1999,7 @@ fn log_read_newest_first() {
     use ferrite_core::link::{LOG_FIXED, LOG_POS, LOG_UNREAD};
     let mut pc = Pc::new(true);
     let kept = pc.st.data().events();
-    assert!(kept >= 3, "the sample has events");
+    assert!(kept >= 2, "the sample has events");
     let (mut before, mut seen, mut asks) = (u32::MAX, Vec::new(), 0);
     loop {
         let mut p = before.to_le_bytes().to_vec();
@@ -2022,7 +2096,8 @@ fn stock_restore_start_on_the_cable_only() {
     let n = wire::build(msg::STOCK_RESTORE, 42, &[START], &mut w).unwrap();
     pc.raw(&w[..n]);
     let mut out = Wire(Vec::new());
-    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now + 10, &mut out);
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now + 10, &|| tick, &mut out);
     assert!(out.0.is_empty(), "the caller answers");
     assert_eq!(pc.link.take_restore(), Some(42));
     assert_eq!(pc.link.take_restore(), None, "once");
@@ -2044,12 +2119,13 @@ fn raw_data_shapes_ranges_and_ports() {
     assert_eq!(pc.ask(msg::DATA_READ, &[9]).0, Status::BadArg as u8);
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0x10, 0, 0, 0]).0, Status::BadArg as u8, "not a sector");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 0x30, 0]).0, Status::Refused as u8, "the update area");
+    assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 0x21, 0]).0, Status::Refused as u8, "the FTX log ring is the store's");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0, 0, 1, 0]).0, Status::BadArg as u8, "no bytes");
     // the last byte past the top of the address space: a bad argument (its address overflowed: found by fuzzing)
     assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2]).0, Status::BadArg as u8, "past the top");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0xFF, 0xFF, 0xFF, 0xFF, 1]).0, Status::Refused as u8, "one byte at the top: outside the data range");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 1, 0]).0, Status::Busy as u8, "no store to queue it");
-    assert_eq!(pc.ask(msg::DATA_WRITE, &[STAMP, 4, 0]).0, Status::Invalid as u8);
+    assert_eq!(pc.ask(msg::DATA_WRITE, &[STAMP, 3, 0]).0, Status::Invalid as u8);
     let mut bt = Pc::new(false);
     assert_eq!(bt.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 1, 0]).0, Status::Refused as u8, "never over Bluetooth");
     assert_eq!(bt.ask(msg::DATA_READ, &[READ, 0, 0, 0, 0, 16]).0, Status::NotFound as u8, "reads go on over Bluetooth");
@@ -2065,7 +2141,7 @@ fn ssb_write_shapes() {
     let mut pc = Pc::new(true);
     assert_eq!(pc.ask(msg::SSB_WRITE, &[CHECK]), (Status::Ok as u8, std::vec![0]), "none held");
     let (st, why) = pc.ask(msg::SSB_WRITE, &begin(15_832, &[0x5A; 32]));
-    assert_eq!((st, &why[..]), (Status::Invalid as u8, &b"ssb: not the stock patch Ferrite knows"[..]));
+    assert_eq!((st, &why[..]), (Status::Invalid as u8, &b"ssb: not the stock patch Cementite knows"[..]));
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_830, &KNOWN_SHA256)).0, Status::BadArg as u8, "not whole records");
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(16_384, &KNOWN_SHA256)).0, Status::BadArg as u8, "past the region");
     assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_832, &KNOWN_SHA256)[..36]).0, Status::BadArg as u8);
@@ -2083,6 +2159,230 @@ fn ssb_write_shapes() {
     assert_eq!(bt.ask(msg::SSB_WRITE, &[CHECK]).0, Status::NotAuthorised as u8, "Bluetooth: the PIN first");
     assert_eq!(bt.ask(msg::AUTH, b"1234").0, Status::Ok as u8);
     assert_eq!(bt.ask(msg::SSB_WRITE, &[CHECK]).0, Status::Ok as u8);
+}
+
+/// APRS map v2 §10: `MAP_INFO` answers the 13-byte status record; `MAP_WRITE` checks its order (the USB cable,
+/// no map view, no waiting update), the image's version and sizes, and that PROGRAM and FINISH follow a BEGIN; the
+/// RAM sample has no flash, so every write it is asked to queue answers `busy` and leaves no session behind.
+#[test]
+fn map_write_shapes_and_refusals() {
+    use ferrite_core::link::map as m;
+    let begin = |version: u8, total_len: u32, generation: u32, crc: u32| {
+        let mut p = std::vec![m::BEGIN, version];
+        p.extend_from_slice(&total_len.to_le_bytes());
+        p.extend_from_slice(&generation.to_le_bytes());
+        p.extend_from_slice(&crc.to_le_bytes());
+        p
+    };
+    let program = |off: u32, bytes: &[u8]| {
+        let mut p = std::vec![m::PROGRAM];
+        p.extend_from_slice(&off.to_le_bytes());
+        p.extend_from_slice(bytes);
+        p
+    };
+    let mut finish = std::vec![m::FINISH];
+    finish.extend_from_slice(&[0u8; 64]);
+    let mut pc = Pc::new(true);
+    let (s, a) = pc.ask(msg::MAP_INFO, &[]);
+    assert_eq!((s, a.len()), (Status::Ok as u8, 13), "state, version, ntiles, generation, total_len, error");
+    assert_eq!((a[0], a[1]), (m::STATE_INVALID, ferrite_core::tmap::image::VERSION as u8));
+    assert_eq!(&a[2..], &[0u8; 11][..], "no image: zeros, no error");
+    // Bluetooth is refused with its reason (only Invalid keeps the text).
+    let mut bt = Pc::new(false);
+    let (s, why) = bt.ask(msg::MAP_WRITE, &begin(2, 8192, 1, 0));
+    assert_eq!((s, text(&why)), (Status::Invalid as u8, "map: USB cable only"));
+    // The map view reads the flash: a write waits.
+    pc.app.screen = Screen::AprsMap(Default::default());
+    assert_eq!(pc.ask(msg::MAP_WRITE, &begin(2, 8192, 1, 0)).0, Status::Busy as u8);
+    pc.app.screen = Screen::Home;
+    // The image format's version: only 2 is read, anything else is refused with its reason.
+    for version in [0u8, 1, 3, 255] {
+        let (s, why) = pc.ask(msg::MAP_WRITE, &begin(version, 8192, 1, 0));
+        assert_eq!((s, text(&why)), (Status::Invalid as u8, "map: image format version"), "version {version}");
+    }
+    // Sizes: at least a sector, in the MAP region, a multiple of 4.
+    for total in [0u32, 4092, 4097, ferrite_core::layout::MAP.len() as u32 + 4] {
+        assert_eq!(pc.ask(msg::MAP_WRITE, &begin(2, total, 1, 0)).0, Status::BadArg as u8, "total {total}");
+    }
+    assert_eq!(pc.ask(msg::MAP_WRITE, &program(64, &[0; 4])).0, Status::BadArg as u8, "PROGRAM before BEGIN");
+    assert_eq!(pc.ask(msg::MAP_WRITE, &finish).0, Status::BadArg as u8, "FINISH before BEGIN");
+    // Every write is Busy on the sample; the format version passes the version check and reaches the store.
+    assert_eq!(pc.ask(msg::MAP_WRITE, &begin(2, 8192, 1, 0)).0, Status::Busy as u8);
+    // A refused BEGIN leaves no session, so BEGIN again is Busy too.
+    assert_eq!(pc.ask(msg::MAP_WRITE, &begin(2, 8192, 1, 0)).0, Status::Busy as u8);
+    assert_eq!(pc.ask(msg::MAP_WRITE, &program(64, &[0; 4])).0, Status::BadArg as u8, "no session after a Busy BEGIN");
+    assert_eq!(pc.ask(msg::MAP_WRITE, &[m::ABORT]).0, Status::Busy as u8, "the sample refuses ABORT too");
+    // Past a BEGIN (the session's own), offsets run on from 64 and FINISH waits for the whole image.
+    pc.link.map = Some(super::MapSession { total_len: 8192, off: 64 });
+    assert_eq!(pc.ask(msg::MAP_WRITE, &program(65, &[0; 4])).0, Status::BadArg as u8, "off isn't the next byte");
+    assert_eq!(pc.ask(msg::MAP_WRITE, &finish).0, Status::BadArg as u8, "not all bytes written");
+    assert_eq!(pc.ask(msg::MAP_WRITE, &program(64, &[0; 4])).0, Status::Busy as u8, "shape ok: no store");
+    assert!(pc.link.map.is_none(), "a refused PROGRAM drops the session");
+    // A refused ABORT leaves the session as it was.
+    pc.link.map = Some(super::MapSession { total_len: 8192, off: 64 });
+    assert_eq!(pc.ask(msg::MAP_WRITE, &[m::ABORT]).0, Status::Busy as u8, "the store refused ABORT");
+    assert!(pc.link.map.is_some(), "ABORT refused keeps the session");
+    // Malformed requests, its own and the parser's.
+    for p in [&[][..], &[m::BEGIN, 1][..], &[m::PROGRAM, 0, 0, 0, 0][..], &[m::FINISH][..], &[m::ABORT, 0][..], &[9][..]] {
+        assert_eq!(pc.ask(msg::MAP_WRITE, p).0, Status::BadArg as u8, "{p:?}");
+    }
+}
+
+/// A scripted store for the map link's refusals: what `map_write`/`map_writing`/`map_error` answer is set by
+/// the test; there are no channels.
+struct MapProbe {
+    accept: core::cell::Cell<bool>,
+    abort_ok: core::cell::Cell<bool>,
+    writing: core::cell::Cell<bool>,
+    error: core::cell::Cell<u8>,
+    ops: core::cell::RefCell<Vec<u8>>,
+}
+
+impl MapProbe {
+    fn new() -> Self {
+        MapProbe {
+            accept: core::cell::Cell::new(false),
+            abort_ok: core::cell::Cell::new(false),
+            writing: core::cell::Cell::new(false),
+            error: core::cell::Cell::new(0),
+            ops: core::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn ops(&self) -> Vec<u8> {
+        self.ops.borrow().clone()
+    }
+
+    fn clear_ops(&self) {
+        self.ops.borrow_mut().clear();
+    }
+}
+
+impl ChannelStore for MapProbe {
+    fn zones(&self) -> crate::chan::ZoneId {
+        0
+    }
+    fn zone_name(&self, _zone: crate::chan::ZoneId) -> Option<crate::chan::Name> {
+        None
+    }
+    fn zone_len(&self, _zone: crate::chan::ZoneId) -> u16 {
+        0
+    }
+    fn zone_at(&self, _zone: crate::chan::ZoneId, _i: u16) -> Option<crate::chan::Channel> {
+        None
+    }
+    fn count(&self) -> u16 {
+        0
+    }
+    fn data(&self) -> &dyn crate::data::Data {
+        self
+    }
+}
+
+impl crate::data::Data for MapProbe {
+    fn map_write(&self, w: ferrite_core::link::map::MapWrite) -> bool {
+        use ferrite_core::link::map::{ABORT, BEGIN, FINISH, PROGRAM};
+        let op = match w {
+            ferrite_core::link::map::MapWrite::Begin { .. } => BEGIN,
+            ferrite_core::link::map::MapWrite::Program { .. } => PROGRAM,
+            ferrite_core::link::map::MapWrite::Finish { .. } => FINISH,
+            ferrite_core::link::map::MapWrite::Abort => ABORT,
+        };
+        self.ops.borrow_mut().push(op);
+        match w {
+            ferrite_core::link::map::MapWrite::Abort => self.abort_ok.get(),
+            _ => self.accept.get(),
+        }
+    }
+    fn map_writing(&self) -> bool {
+        self.writing.get()
+    }
+    fn map_error(&self) -> u8 {
+        self.error.get()
+    }
+}
+
+/// APRS map v2 §10: a refused PROGRAM or FINISH drops the session and answers by the store's map error (CRC and
+/// flash failures as `invalid` with their reasons, anything else `busy`); ABORT clears it only when accepted;
+/// BEGIN aborts a write the store still reports from a dropped session, and still answers `busy` for its own.
+#[test]
+fn map_write_refusals_and_stale_write() {
+    use ferrite_core::link::map as m;
+    let begin = |total_len: u32| {
+        let mut p = std::vec![m::BEGIN, 2];
+        p.extend_from_slice(&total_len.to_le_bytes());
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p
+    };
+    let program = |off: u32| {
+        let mut p = std::vec![m::PROGRAM];
+        p.extend_from_slice(&off.to_le_bytes());
+        p.extend_from_slice(&[0u8; 4]);
+        p
+    };
+    let mut finish = std::vec![m::FINISH];
+    finish.extend_from_slice(&[0u8; 64]);
+    let mut pc = Pc::new(true);
+    let probe = MapProbe::new();
+
+    // Refused PROGRAM: CRC and flash failures give invalid with the reason; other errors are busy; every one
+    // drops the session.
+    for (err, status, reason) in [
+        (m::ERR_CRC, Status::Invalid as u8, "map: image CRC mismatch"),
+        (m::ERR_FLASH, Status::Invalid as u8, "flash: a write failed"),
+        (m::ERR_ABORTED, Status::Busy as u8, ""),
+        (m::ERR_NONE, Status::Busy as u8, ""),
+    ] {
+        pc.link.map = Some(super::MapSession { total_len: 8192, off: 64 });
+        probe.error.set(err);
+        let (s, a) = pc.ask_with(&probe, msg::MAP_WRITE, &program(64));
+        assert_eq!(s, status, "error {err}");
+        assert_eq!(text(&a), reason, "error {err}");
+        assert!(pc.link.map.is_none(), "error {err}: session dropped");
+    }
+    // Refused FINISH: the same answers, once the whole image has been sent.
+    for (err, status, reason) in [
+        (m::ERR_CRC, Status::Invalid as u8, "map: image CRC mismatch"),
+        (m::ERR_FLASH, Status::Invalid as u8, "flash: a write failed"),
+        (m::ERR_NONE, Status::Busy as u8, ""),
+    ] {
+        pc.link.map = Some(super::MapSession { total_len: 8192, off: 8192 });
+        probe.error.set(err);
+        let (s, a) = pc.ask_with(&probe, msg::MAP_WRITE, &finish);
+        assert_eq!(s, status, "FINISH error {err}");
+        assert_eq!(text(&a), reason, "FINISH error {err}");
+        assert!(pc.link.map.is_none(), "FINISH error {err}: session dropped");
+    }
+    // ABORT clears the session only when the store accepts it.
+    probe.clear_ops();
+    pc.link.map = Some(super::MapSession { total_len: 8192, off: 64 });
+    probe.abort_ok.set(false);
+    assert_eq!(pc.ask_with(&probe, msg::MAP_WRITE, &[m::ABORT]).0, Status::Busy as u8);
+    assert!(pc.link.map.is_some(), "refused ABORT keeps the session");
+    probe.abort_ok.set(true);
+    assert_eq!(pc.ask_with(&probe, msg::MAP_WRITE, &[m::ABORT]).0, Status::Ok as u8);
+    assert!(pc.link.map.is_none(), "accepted ABORT drops the session");
+    assert_eq!(probe.ops(), [m::ABORT, m::ABORT]);
+
+    // BEGIN with no session of ours while the store still writes: ABORT first; refused -> busy; accepted ->
+    // BEGIN. With our own session, BEGIN is busy and sends nothing.
+    probe.clear_ops();
+    probe.writing.set(true);
+    probe.abort_ok.set(false);
+    probe.accept.set(true);
+    assert_eq!(pc.ask_with(&probe, msg::MAP_WRITE, &begin(8192)).0, Status::Busy as u8);
+    assert_eq!(probe.ops(), [m::ABORT], "refused abort stops BEGIN");
+    assert!(pc.link.map.is_none());
+    probe.clear_ops();
+    probe.abort_ok.set(true);
+    assert_eq!(pc.ask_with(&probe, msg::MAP_WRITE, &begin(8192)).0, Status::Ok as u8);
+    assert_eq!(probe.ops(), [m::ABORT, m::BEGIN], "BEGIN aborts the stale write first");
+    assert!(pc.link.map.is_some());
+    probe.clear_ops();
+    assert_eq!(pc.ask_with(&probe, msg::MAP_WRITE, &begin(8192)).0, Status::Busy as u8);
+    assert!(probe.ops().is_empty(), "own write in progress: no abort, just busy");
+    assert!(pc.link.map.is_some(), "own session stays");
 }
 
 /// UPD-16.2: `DATA_WRITE` `PART` names the part the installer writes now, for the Updating page; nothing is written.
@@ -2160,7 +2460,8 @@ fn stream_answers_back_to_back() {
     let mut out = Wire(Vec::new());
     for _ in 0..64 {
         pc.now += 10;
-        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &mut out);
+        let tick = pc.tick;
+        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| tick, &mut out);
     }
     let mut got = Vec::new();
     for (k, f) in out.0.split_mut(|&b| b == 0).filter(|f| !f.is_empty()).enumerate() {
@@ -2181,7 +2482,8 @@ fn stream_answers_back_to_back() {
     let n = wire::build(msg::STREAM, 78, &[msg::UI], &mut w).unwrap();
     pc.raw(&w[..n]);
     let mut out = Wire(Vec::new());
-    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &mut out);
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| tick, &mut out);
     let k = out.0.iter().position(|&b| b == 0).unwrap();
     let f = wire::parse(&mut out.0[..k]).unwrap();
     assert_eq!(f.payload[2..], ui[1..], "the first page is UI's");
@@ -2358,4 +2660,786 @@ fn dec_4_5_long_page_flags_on_the_link() {
         assert!(super::log_record(&mut o, 7, &Event { part, unread, ..base }));
         assert_eq!(p[10], want, "part {part}");
     }
+}
+
+#[test]
+fn ftx_cfg_and_qso_read_and_write_over_link() {
+    use ferrite_core::ftx_qso::{decode_cfg_link, decode_link, encode_cfg_link, encode_link, FtxCfg, FtxQso, StrBuf, NO_RST};
+    use ferrite_core::link::{ADD, FT8_CFG_LEN, FTX_QSO_LEN};
+
+    let mut pc = Pc::new(true);
+    let read_cfg = |pc: &mut Pc| {
+        let (s, a) = pc.ask(msg::READ, &[what::FT8_CFG, 0, 0, 0, 0, 200]);
+        assert_eq!(s, 0);
+        assert_eq!(u16::from_le_bytes([a[0], a[1]]) as usize, FT8_CFG_LEN);
+        decode_cfg_link(&a[2..]).unwrap()
+    };
+    let write_cfg = |pc: &mut Pc, rec: &[u8]| {
+        let mut p = std::vec![what::FT8_CFG, 0, 0, 0, 0];
+        p.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+        p.extend_from_slice(rec);
+        pc.ask(msg::WRITE, &p).0
+    };
+
+    // Default FT8 settings read cleanly.
+    assert_eq!(read_cfg(&mut pc), FtxCfg::DEFAULT);
+
+    // Valid write updates all 5 fields and uppercases lowercase grid.
+    let mut raw = encode_cfg_link(&FtxCfg { grid: StrBuf::from_bytes(b"ol63ab"), tx_hz: 1850, hold_tx: true, power: 2, shape: 1 });
+    assert_eq!(write_cfg(&mut pc, &raw), 0);
+    assert_eq!(read_cfg(&mut pc), FtxCfg { grid: StrBuf::from_bytes(b"OL63AB"), tx_hz: 1850, hold_tx: true, power: 2, shape: 1 });
+
+    // Invalid grid / tx_hz / power / shape refused without mutating state.
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::from_bytes(b"RR73"), tx_hz: 1500, hold_tx: false, power: 0, shape: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 50, hold_tx: false, power: 0, shape: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 1500, hold_tx: false, power: 3, shape: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 1500, hold_tx: false, power: 0, shape: 3 });
+    assert_eq!(write_cfg(&mut pc, &raw), Status::Invalid as u8);
+    assert_eq!(write_cfg(&mut pc, &[0; 5]), Status::BadArg as u8);
+    assert_eq!(read_cfg(&mut pc).tx_hz, 1850, "unchanged by refusals");
+    assert_eq!(read_cfg(&mut pc).shape, 1, "unchanged by refusals");
+
+    // A record from before the shaping byte (10 bytes) is still taken, and leaves the modulation alone.
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 1600, hold_tx: false, power: 1, shape: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw[..10]), 0);
+    let cfg = read_cfg(&mut pc);
+    assert_eq!((cfg.tx_hz, cfg.power, cfg.shape), (1600, 1, 1), "the old record's fields, the radio's modulation");
+    assert_eq!(write_cfg(&mut pc, &raw[..9]), Status::BadArg as u8, "any other length");
+    raw = encode_cfg_link(&FtxCfg { grid: StrBuf::EMPTY, tx_hz: 1500, hold_tx: false, power: 0, shape: 0 });
+    assert_eq!(write_cfg(&mut pc, &raw), 0);
+
+    // FT8 QSO log: empty read, then wipe + append via WRITE_MANY, then READ_MANY returns newest first.
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FTX_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(a, [0, 0]);
+
+    let older = FtxQso {
+        start_time: 1_700_000_100,
+        end_time: 1_700_000_160,
+        my_call: StrBuf::from_bytes(b"BG7NZL"),
+        peer_call: StrBuf::from_bytes(b"W1AW"),
+        stage: 5,
+        complete: true,
+        rst_sent: -8,
+        rst_rcvd: -12,
+        my_grid: *b"OL63",
+        peer_grid: *b"FN31",
+        tx_freq_hz: 14_075_500,
+        tx_offset_hz: 1500,
+        rx_carrier_hz: 14_074_000,
+        rx_offset_hz: 1200,
+        proto: ferrite_core::msg::FtxProto::Ft8,
+        prop: ferrite_core::ftx_qso::FtxProp::Terrestrial,
+        submode: 0,
+    };
+    let newer = FtxQso { start_time: 1_700_000_200, end_time: 1_700_000_260, peer_call: StrBuf::from_bytes(b"K1ABC"), rst_sent: NO_RST, ..older };
+    let mut wm = std::vec![what::FTX_QSO];
+    // Clear
+    wm.extend_from_slice(&ADD.to_le_bytes());
+    wm.push(0);
+    // Append older then newer
+    for q in [&older, &newer] {
+        wm.extend_from_slice(&ADD.to_le_bytes());
+        wm.push(FTX_QSO_LEN as u8);
+        wm.extend_from_slice(&encode_link(q).expect("valid record"));
+    }
+    let (s, _) = pc.ask(msg::WRITE_MANY, &wm);
+    assert_eq!(s, 0);
+
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FTX_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(u16::from_le_bytes([a[0], a[1]]), 2);
+    // Entry 0 is newest (`newer`), entry 1 is `older`.
+    let r0 = decode_link(&a[5..5 + FTX_QSO_LEN]).unwrap();
+    let r1 = decode_link(&a[5 + FTX_QSO_LEN + 3..5 + 2 * FTX_QSO_LEN + 3]).unwrap();
+    assert_eq!(r0, newer);
+    assert_eq!(r1, older);
+
+    // An old 53-byte record is refused by the length check.
+    let mut old = std::vec![what::FTX_QSO];
+    old.extend_from_slice(&ADD.to_le_bytes());
+    old.push(53);
+    old.extend_from_slice(&encode_link(&older).expect("valid record")[..53]);
+    assert_eq!(pc.ask(msg::WRITE_MANY, &old).0, Status::BadArg as u8);
+
+    // Three 64-byte records still fit in one WRITE_MANY frame (1 + 3 * 67 = 202 bytes).
+    let third = FtxQso { start_time: 1_700_000_300, end_time: 1_700_000_360, peer_call: StrBuf::from_bytes(b"DL1ABC"), ..older };
+    let mut wm3 = std::vec![what::FTX_QSO];
+    wm3.extend_from_slice(&ADD.to_le_bytes());
+    wm3.push(0);
+    for q in [&older, &newer, &third] {
+        wm3.extend_from_slice(&ADD.to_le_bytes());
+        wm3.push(FTX_QSO_LEN as u8);
+        wm3.extend_from_slice(&encode_link(q).expect("valid record"));
+    }
+    assert_eq!(pc.ask(msg::WRITE_MANY, &wm3).0, 0, "3 records in one frame");
+    let (s, a) = pc.ask(msg::READ_MANY, &[what::FTX_QSO, 0, 0, 10, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(u16::from_le_bytes([a[0], a[1]]), 3);
+}
+
+/// FR-5/FR-7/LINK-65: the legacy 4-byte `CLOCK` setting goes through the shared manual event entry at the
+/// frame's ISR receive tick T2, not a later housekeeping turn. Inside the 5 s GPS protection window it returns
+/// Ok with the real clock and source unchanged (old Console compatibility); outside it applies and enters
+/// ManualOverride; range errors remain BadArg; a stale old event is safely ignored.
+#[test]
+fn legacy_clock_protection_and_manual_entry() {
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    // Unset clock: source 0, zero seconds.
+    let (st, ans) = pc.ask(msg::CLOCK, &[]);
+    assert_eq!((st, ans.len(), &ans[..]), (Status::Ok as u8, 5, &[0, 0, 0, 0, 0][..]));
+    // Range errors (below 2020 and at/after 2100) are BadArg before any clock event.
+    for bad_s in [0u32, 1_577_836_799, 4_102_444_800] {
+        assert_eq!(pc.ask(msg::CLOCK, &bad_s.to_le_bytes()).0, Status::BadArg as u8);
+    }
+    let gps_tick = 10_000u64;
+    let base_ms = 1_793_542_000_000u64;
+    pc.app.set_tick(gps_tick);
+    assert!(pc.app.gps_time_sample(GpsTimeSample { utc_ms: base_ms, tick: gps_tick }));
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::GpsOwned, 1));
+    let before = pc.app.clock_snapshot_at(gps_tick + 200);
+    // Inside the window (T2 = gps_tick + 100: 50 ms old): Ok, unchanged, source 1.
+    pc.tick = gps_tick + 100;
+    let target = 1_793_700_000u32;
+    let (st, ans) = pc.ask(msg::CLOCK, &target.to_le_bytes());
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(ans[4], 1, "source stays GPS-owned");
+    assert_eq!(u32::from_le_bytes([ans[0], ans[1], ans[2], ans[3]]), 1_793_542_000, "answer is the real GPS clock, not the request");
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::GpsOwned, 1));
+    assert_eq!(pc.app.clock_snapshot_at(gps_tick + 200), before, "actual UTC unchanged by protected old CLOCK");
+    let (st, ans) = pc.ask(msg::CLOCK, &[]);
+    assert_eq!((st, ans[4]), (Status::Ok as u8, 1), "protected read source is GPS");
+
+    // Outside 5 s: the same legacy setting is accepted into ManualOverride at T2 immediately.
+    let t2 = gps_tick + 12_000; // 6 s after the GPS receive tick
+    pc.tick = t2;
+    let (st, ans) = pc.ask(msg::CLOCK, &target.to_le_bytes());
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(u32::from_le_bytes([ans[0], ans[1], ans[2], ans[3]]), target);
+    assert_eq!(ans[4], 2, "manual source");
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::ManualOverride, 2));
+    // The clock was anchored at T2 (no substitution of a newer tick).
+    assert_eq!(pc.app.utc_at(t2), Some(u64::from(target) * 1000));
+    // Now a late old RMC (received before the manual tick) cannot take the clock back; a later new one can.
+    assert!(!pc.app.gps_time_sample(GpsTimeSample { utc_ms: 1_793_543_000_000, tick: t2 - 2 }));
+    assert_eq!(pc.app.clock_owner(), ClockOwner::ManualOverride);
+    assert!(pc.app.gps_time_sample(GpsTimeSample { utc_ms: 1_793_544_000_000, tick: t2 + 2 }));
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::GpsOwned, 1));
+    // Range check remains BadArg before any clock event.
+    assert_eq!(pc.ask(msg::CLOCK, &5u32.to_le_bytes()).0, Status::BadArg as u8);
+}
+
+impl Pc {
+    /// Sends one request with explicit T2 marker for its delimiter and a fixed T3 commit tick; one poll.
+    fn ask_at(&mut self, ty: u8, payload: &[u8], t2: Option<u64>, t3: u64) -> (u8, Vec<u8>) {
+        self.seq = self.seq.wrapping_add(1);
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(ty, self.seq, payload, &mut w).unwrap();
+        for &c in &w[..n] {
+            self.link.feed(c, self.now, if c == 0 { t2 } else { None });
+        }
+        let mut out = Wire(Vec::new());
+        self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &|| t3, &mut out);
+        assert_eq!(out.0.last(), Some(&0), "one delimited answer");
+        let k = out.0.len() - 1;
+        let f = wire::parse(&mut out.0[..k]).unwrap();
+        assert_eq!((f.ty, f.seq), (ty | wire::ANSWER, self.seq));
+        (f.payload[0], f.payload[1..].to_vec())
+    }
+}
+
+/// FR-2/§6.2: `TIME_SYNC` measures the unified clock at the receive tick T2 and the send-stack commit tick T3;
+/// invalid clocks report `clock_valid = false` with zero UTC, and source/protected/gps age are the real state.
+#[test]
+fn time_sync_measures_historical_utc_and_real_state() {
+    use ferrite_core::link::time;
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    // Unset: invalid clock, zero UTC at both ticks, no fake decades offset.
+    let t2 = 10_000u64;
+    let t3 = 10_020u64;
+    let (st, ans) = pc.ask_at(msg::TIME_SYNC, &[], Some(t2), t3);
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(ans.len(), time::SYNC_ANS_LEN);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert!(!a.clock_valid && a.source == 0 && !a.protected && a.gps_age_ms.is_none());
+    assert_eq!((a.t2_tick, a.t3_tick, a.utc_t2_ms, a.utc_t3_ms), (t2, t3, 0, 0));
+
+    // Fresh legal GPS sample at its receive tick: protected, source 1, age at T2, UTC at each historical tick.
+    let gps_tick = 20_000u64;
+    let base = 1_793_542_000_000u64;
+    pc.app.set_tick(gps_tick);
+    assert!(pc.app.gps_time_sample(GpsTimeSample { utc_ms: base + 900, tick: gps_tick }));
+    let t2 = gps_tick + 1_000;
+    let t3 = gps_tick + 1_040;
+    let (st, ans) = pc.ask_at(msg::TIME_SYNC, &[], Some(t2), t3);
+    assert_eq!(st, Status::Ok as u8);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert!(a.clock_valid && a.source == 1 && a.protected);
+    assert_eq!(a.gps_age_ms, Some(500), "age at T2 from the RMC receive tick");
+    assert_eq!(a.utc_t2_ms, base + 900 + 500, "unified UTC at T2");
+    assert_eq!(a.utc_t3_ms, base + 900 + 520, "unified UTC at T3");
+    assert_ne!(a.utc_t2_ms, a.utc_t3_ms, "both historical ticks computed");
+
+    // Manual ownership (outside the guard) reports source 2 and not protected.
+    let manual_tick = 40_000u64;
+    let manual = base + 50_000;
+    assert_eq!(pc.app.manual_clock_at(manual, manual_tick), ferrite_core::utc::ManualOutcome::Applied);
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::ManualOverride, 2));
+    let (st, ans) = pc.ask_at(msg::TIME_SYNC, &[], Some(manual_tick + 40), manual_tick + 80);
+    assert_eq!(st, Status::Ok as u8);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert!(a.clock_valid && a.source == 2 && !a.protected);
+    assert_eq!(a.utc_t2_ms, manual + 20);
+    assert_eq!(a.utc_t3_ms, manual + 40);
+    // A non-empty measurement request is BadArg.
+    assert_eq!(pc.ask_at(msg::TIME_SYNC, &[0], Some(t2), t3).0, Status::BadArg as u8);
+}
+
+/// FR-2: a missing T2 marker (overflow/lost) fails explicitly and an empty sync never lends its marker to the
+/// next frame; T3 is the commit tick sampled by the poll seam, not a previous tick or T2.
+#[test]
+fn time_sync_missing_t2_and_commit_t3() {
+    use ferrite_core::link::time;
+    let mut pc = Pc::new(true);
+    // Empty sync 0 with a marker, then a valid TIME_SYNC frame without a marker: no carry-over.
+    pc.link.feed(0, pc.now, Some(77_000));
+    let (st, ans) = pc.ask_at(msg::TIME_SYNC, &[], None, 88_000);
+    assert_eq!(st, Status::Invalid as u8, "missing T2 is an explicit failure");
+    assert!(ans.is_empty(), "no fabricated T2/T3 sample");
+
+    // A complete frame gets its own marker, and T3 is the tick returned by the commit seam.
+    let calls = core::cell::Cell::new(0u32);
+    pc.seq = pc.seq.wrapping_add(1);
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::TIME_SYNC, pc.seq, &[], &mut w).unwrap();
+    for &c in &w[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(99_000) } else { None });
+    }
+    let mut out = Wire(Vec::new());
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n == 0 { 99_500 } else { 99_940 }
+    }, &mut out);
+    assert_eq!(calls.get(), 1, "T3 sampled once at the answer commit");
+    let k = out.0.len() - 1;
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    let a = time::SyncAnswer::decode(&f.payload[1..]).unwrap();
+    assert_eq!((a.t2_tick, a.t3_tick), (99_000, 99_500), "T2 from its own frame, T3 from the commit tick");
+
+    // Overlong frames drop the delimiter's marker with the frame and never leave it for the next valid frame.
+    for _ in 0..(MAX_WIRE + 4) {
+        pc.link.feed(0x55, pc.now, None);
+    }
+    pc.link.feed(0, pc.now, Some(123_000));
+    let mut out = Wire(Vec::new());
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| 124_000, &mut out);
+    assert!(out.0.is_empty(), "an overlong frame is dropped whole");
+    assert!(pc.link.ready());
+    let (st, ans) = pc.ask_at(msg::TIME_SYNC, &[], Some(200_000), 200_100);
+    assert_eq!(st, Status::Ok as u8);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert_eq!((a.t2_tick, a.t3_tick), (200_000, 200_100), "overflow delimiter's marker is not reused");
+}
+
+/// FR-4/FR-6/§6.3: `TIME_SET` absolute/correction modes apply at T2; invalid modes, out-of-range targets,
+/// correction without a clock and missing T2 do not change the clock; success returns applied UTC/source/age.
+#[test]
+fn time_set_absolute_correction_and_validation() {
+    use ferrite_core::link::time::{self, SetAnswer, SetRequest};
+    use ferrite_core::utc::ClockOwner;
+    let mut pc = Pc::new(true);
+    // Correction while the clock is unset: BadArg.
+    let corr = SetRequest::Correction(-250).encode();
+    let (st, _) = pc.ask_at(msg::TIME_SET, &corr, Some(30_000), 30_020);
+    assert_eq!(st, Status::BadArg as u8);
+    assert_eq!(pc.app.clock_owner(), ClockOwner::Unset);
+
+    // Absolute target applied at T2, reported with real source/age and extrapolated at T3.
+    let target = 1_793_700_000_123u64;
+    let t2 = 30_000u64;
+    let t3 = 30_060u64;
+    let req = SetRequest::Absolute(target).encode();
+    let (st, ans) = pc.ask_at(msg::TIME_SET, &req, Some(t2), t3);
+    assert_eq!(st, Status::Ok as u8);
+    let a = SetAnswer::decode(&ans).unwrap();
+    assert_eq!(a, SetAnswer { utc_ms: target, source: 2, gps_age_ms: None });
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::ManualOverride, 2));
+    assert_eq!(pc.app.utc_at(t2), Some(target));
+    assert_eq!(pc.app.utc_at(t3), Some(target + 30), "T3 extrapolates from the T2 anchor");
+
+    // Correction is relative to the unified UTC at T2 (compensating queued delay), not to the old anchor.
+    let t2b = 31_000u64;
+    let base_at_t2 = target + (t2b - t2) / 2;
+    let wanted = base_at_t2 - 250;
+    let req = SetRequest::Correction(-250).encode();
+    let (st, ans) = pc.ask_at(msg::TIME_SET, &req, Some(t2b), t2b + 20);
+    assert_eq!(st, Status::Ok as u8);
+    let a = SetAnswer::decode(&ans).unwrap();
+    assert_eq!(a.utc_ms, wanted);
+    assert_eq!((a.source, a.gps_age_ms), (2, None));
+    assert_eq!(pc.app.utc_at(t2b), Some(wanted));
+
+    // Invalid mode, bad length, target outside 2020-2099, correction overflow/out of range: BadArg, unchanged.
+    let before = pc.app.clock_snapshot_at(t2b + 100);
+    let mut bad = req;
+    bad[0] = 2;
+    assert_eq!(pc.ask_at(msg::TIME_SET, &bad, Some(t2b + 40), t2b + 60).0, Status::BadArg as u8);
+    assert_eq!(pc.ask_at(msg::TIME_SET, &req[..8], Some(t2b + 40), t2b + 60).0, Status::BadArg as u8);
+    for bad_ms in [time::MIN_MS - 1, time::MAX_MS] {
+        assert_eq!(pc.ask_at(msg::TIME_SET, &SetRequest::Absolute(bad_ms).encode(), Some(t2b + 40), t2b + 60).0, Status::BadArg as u8);
+    }
+    assert_eq!(pc.ask_at(msg::TIME_SET, &SetRequest::Correction(i64::MIN).encode(), Some(t2b + 40), t2b + 60).0, Status::BadArg as u8);
+    // Missing T2: explicit failure, no clock change.
+    let (st, _) = pc.ask_at(msg::TIME_SET, &req, None, t2b + 60);
+    assert_eq!(st, Status::Invalid as u8);
+    assert_eq!(pc.app.clock_snapshot_at(t2b + 100), before, "failed settings changed nothing");
+}
+
+/// FR-5/FR-7: a fresh GPS report refuses `TIME_SET` with `GpsLocked` and a non-truncated `gps_age_ms`; a
+/// late-old manual event is `Invalid` and cannot overwrite a newer manual or GPS state.
+#[test]
+fn time_set_gps_locked_age_and_stale_event() {
+    use ferrite_core::link::time::{self, SetRequest};
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    let gps_tick = 10_000u64;
+    let base = 1_793_542_000_000u64;
+    pc.app.set_tick(gps_tick);
+    assert!(pc.app.gps_time_sample(GpsTimeSample { utc_ms: base, tick: gps_tick }));
+    let before = pc.app.clock_snapshot_at(gps_tick + 200);
+    let t2 = gps_tick + 200; // 100 ms after the RMC receive tick
+    let req = SetRequest::Absolute(1_793_700_000_000).encode();
+    let (st, ans) = pc.ask_at(msg::TIME_SET, &req, Some(t2), t2 + 20);
+    assert_eq!(st, Status::GpsLocked as u8);
+    assert_eq!(ans.len(), 8, "GpsLocked keeps its gps_age payload (not truncated)");
+    assert_eq!(time::decode_locked_age(&ans), Some(Some(100)));
+    assert_eq!(pc.app.clock_snapshot_at(gps_tick + 200), before, "protected TIME_SET changed nothing");
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::GpsOwned, 1));
+
+    // A newer manual event (outside protection) wins; a late event with an older T2 is Invalid and ignored.
+    let new_t2 = gps_tick + 12_000;
+    let target = 1_793_700_000_000u64;
+    let (st, _) = pc.ask_at(msg::TIME_SET, &SetRequest::Absolute(target).encode(), Some(new_t2), new_t2 + 20);
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(pc.app.clock_owner(), ClockOwner::ManualOverride);
+    let after = pc.app.clock_snapshot_at(new_t2 + 200);
+    let old = SetRequest::Absolute(1_793_800_000_000).encode();
+    let (st, ans) = pc.ask_at(msg::TIME_SET, &old, Some(new_t2 - 100), new_t2 + 20);
+    assert_eq!(st, Status::Invalid as u8, "late-old manual event is stale");
+    assert!(ans.is_empty());
+    assert_eq!(pc.app.clock_snapshot_at(new_t2 + 200), after);
+    // Old CLOCK safely ignores the stale event too (Ok unchanged).
+    let old_s = (1_793_800_000u32).to_le_bytes();
+    let (st, ans) = pc.ask_at(msg::CLOCK, &old_s, Some(new_t2 - 100), new_t2 + 20);
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(ans[4], 2, "still manual");
+    assert_eq!(pc.app.clock_snapshot_at(new_t2 + 200), after);
+}
+
+/// FR-5: a remote `KEY` short MENU on the Clock editor goes through App's normal guarded key path and records
+/// the same deferred confirm seam as a local key (no direct apply when firmware owns the gate).
+#[test]
+fn remote_key_clock_confirm_uses_guarded_deferred_seam() {
+    use crate::remote::code_of;
+    use crate::screens::text::{self, TextFor};
+    use ferrite_core::keys::Key;
+    use ferrite_core::link::key as k;
+    use ferrite_core::utc::ClockOwner;
+    let mut pc = Pc::new(true);
+    text::open(&mut pc.app, TextFor::Clock, &pc.st);
+    pc.app.text = ferrite_ui::text::Buf::from(b"202610081430");
+    text::set_clock_confirm_deferred(&mut pc.app, true);
+    let menu = code_of(Key::Menu).unwrap();
+    let (st, ans) = pc.ask(msg::KEY, &[menu, k::SHORT]);
+    assert_eq!(st, Status::Ok as u8, "{ans:?}");
+    assert_eq!(pc.app.clock_owner(), ClockOwner::Unset, "remote confirm must wait for the gate");
+    assert!(text::clock_confirm_pending(&pc.app), "guarded confirm recorded for the gate seam");
+    let local = crate::gpsdata::parse_clock(b"202610081430").unwrap();
+    let utc = crate::gpsdata::local_to_utc(local, pc.app.set.tz);
+    assert_eq!(text::clock_confirm_utc(&pc.app), Some(u64::from(utc) * 1000));
+    assert!(matches!(pc.app.screen(), Screen::Text(t) if t.to == TextFor::Clock), "editor kept");
+    assert!(text::take_clock_confirm(&mut pc.app), "firmware takes the same confirm once");
+    assert!(!text::take_clock_confirm(&mut pc.app));
+    // Also verify the remote press is refused while the screen is locked (guards share the same path).
+    text::open(&mut pc.app, TextFor::Clock, &pc.st);
+    pc.app.text = ferrite_ui::text::Buf::from(b"202610081430");
+    pc.app.lock_keys(false);
+    let (st, _) = pc.ask(msg::KEY, &[menu, k::SHORT]);
+    assert_eq!(st, Status::Ok as u8);
+    assert!(!text::clock_confirm_pending(&pc.app), "locked remote MENU is refused before the screen");
+}
+
+/// FR-5: a manual frame's hook runs once with its original T2 (not a newer tick) and the setting applies once;
+/// a later poll never calls the hook again, and a read-only `CLOCK` never calls it at all.
+#[test]
+fn gps_gate_ready_time_set_uses_original_t2_once() {
+    use ferrite_core::link::time::{SetAnswer, SetRequest};
+    use ferrite_core::utc::ClockOwner;
+    let mut pc = Pc::new(true);
+    let t2 = 80_000u64;
+    let target = 1_793_700_000_000u64;
+    let req = SetRequest::Absolute(target).encode();
+    pc.seq = pc.seq.wrapping_add(1);
+    let seq = pc.seq;
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::TIME_SET, seq, &req, &mut w).unwrap();
+    for &c in &w[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(t2) } else { None });
+    }
+    let mut out = Wire(Vec::new());
+    let mut calls = 0;
+    let mut hook = |_: &mut App, t: u64| {
+        calls += 1;
+        assert_eq!(t, t2, "the hook sees the frame's original receive tick");
+    };
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| t2 + 2_000, &mut hook, &mut out);
+    assert_eq!(calls, 1);
+    let k = out.0.iter().position(|&b| b == 0).expect("one set answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::TIME_SET | wire::ANSWER, seq, Status::Ok as u8));
+    let a = SetAnswer::decode(&f.payload[1..]).unwrap();
+    assert_eq!(a, SetAnswer { utc_ms: target, source: 2, gps_age_ms: None });
+    assert_eq!(pc.app.utc_at(t2), Some(target), "anchored at original T2, not commit tick");
+    assert_eq!(pc.app.utc_at(t2 + 2_000), Some(target + 1_000));
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::ManualOverride, 2));
+    assert!(pc.link.ready());
+    // Consumed once: no second application or answer on later polls.
+    let before = pc.app.clock_snapshot_at(t2);
+    out.0.clear();
+    let mut never = |_: &mut App, _: u64| panic!("hook called after the frame was answered");
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| t2 + 2_000, &mut never, &mut out);
+    assert!(out.0.is_empty());
+    assert_eq!(pc.app.clock_snapshot_at(t2), before);
+
+    // An empty CLOCK is read-only: the hook is never called even with a T2 marker.
+    let seq2 = seq.wrapping_add(1);
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::CLOCK, seq2, &[], &mut w).unwrap();
+    for &c in &w[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(t2) } else { None });
+    }
+    out.0.clear();
+    let mut never = |_: &mut App, _: u64| panic!("read-only CLOCK reached the manual hook");
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| t2 + 2_000, &mut never, &mut out);
+    let k = out.0.iter().position(|&b| b == 0).expect("clock read answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::CLOCK | wire::ANSWER, seq2, Status::Ok as u8));
+    assert_eq!((pc.app.clock_owner(), pc.app.clock_source()), (ClockOwner::ManualOverride, 2));
+}
+
+/// FR-5: only an authorised, CRC-good manual request reaches the GPS hook; bad CRC and unauthorised frames
+/// keep their normal errors and never touch the clock.
+#[test]
+fn bad_crc_and_unauthorised_frames_never_reach_the_manual_hook() {
+    use ferrite_core::link::time::SetRequest;
+    use ferrite_core::utc::ClockOwner;
+    let req = SetRequest::Absolute(1_793_700_000_000).encode();
+    let feed = |link: &mut Session, ty: u8, seq: u8, payload: &[u8], t2: u64| {
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(ty, seq, payload, &mut w).unwrap();
+        for &c in &w[..n] {
+            link.feed(c, 1000, if c == 0 { Some(t2) } else { None });
+        }
+    };
+    // Bad CRC: the parse refuses it before the hook, and answers BadFrame.
+    let mut pc = Pc::new(true);
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::TIME_SET, 21, &req, &mut w).unwrap();
+    let mut bad = w;
+    let mut idx = n - 2;
+    while bad[idx] ^ 0x01 == 0 {
+        idx -= 1;
+    }
+    bad[idx] ^= 0x01; // same COBS shape/type/seq, bad CRC
+    for &c in &bad[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(50_000) } else { None });
+    }
+    let mut out = Wire(Vec::new());
+    let mut called = false;
+    let mut hook = |_: &mut App, _: u64| {
+        called = true;
+    };
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| 50_040, &mut hook, &mut out);
+    assert!(!called, "bad CRC must not consult the manual hook");
+    let k = out.0.iter().position(|&b| b == 0).expect("bad frame answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::TIME_SET | wire::ANSWER, 21, Status::BadFrame as u8));
+    assert_eq!(pc.app.clock_owner(), ClockOwner::Unset);
+
+    // Unauthorised Bluetooth frame: normal NotAuthorised, no hook.
+    let mut bt = Pc::new(false);
+    (bt.app.set.pin, bt.app.set.pin_len, bt.app.set.pin_mode) = (1234, 4, 1);
+    feed(&mut bt.link, msg::TIME_SET, 22, &req, 60_000);
+    let mut out = Wire(Vec::new());
+    let mut hook = |_: &mut App, _: u64| panic!("unauthorised frame reached the manual hook");
+    bt.link.poll_with_gps(&mut bt.app, &bt.st, &bt.dev, &LiveAll::default(), bt.now, &|| 60_040, &mut hook, &mut out);
+    let k = out.0.iter().position(|&b| b == 0).expect("auth answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::TIME_SET | wire::ANSWER, 22, Status::NotAuthorised as u8));
+    assert_eq!(bt.app.clock_owner(), ClockOwner::Unset);
+
+    // An authorised CRC-good frame with an invalid payload does reach the hook once, and keeps its BadArg.
+    let mut pc = Pc::new(true);
+    let mut invalid = req;
+    invalid[0] = 2;
+    feed(&mut pc.link, msg::TIME_SET, 23, &invalid, 70_000);
+    let mut out = Wire(Vec::new());
+    let mut calls = 0;
+    let mut hook = |_: &mut App, _: u64| {
+        calls += 1;
+    };
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| 70_040, &mut hook, &mut out);
+    assert_eq!(calls, 1, "an authorised CRC-good manual frame reaches the hook once");
+    let k = out.0.iter().position(|&b| b == 0).expect("badarg answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::TIME_SET | wire::ANSWER, 23, Status::BadArg as u8));
+    assert_eq!(pc.app.clock_owner(), ClockOwner::Unset);
+
+    feed(&mut pc.link, msg::CLOCK, 24, &0u32.to_le_bytes(), 71_000);
+    let mut out = Wire(Vec::new());
+    let mut hook = |_: &mut App, _: u64| {};
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| 71_040, &mut hook, &mut out);
+    let k = out.0.iter().position(|&b| b == 0).expect("badarg clock answer");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::CLOCK | wire::ANSWER, 24, Status::BadArg as u8));
+    assert_eq!(pc.app.clock_owner(), ClockOwner::Unset);
+}
+
+/// FR-5: the manual hook is not consulted while the port has no room for the answer or the store is busy;
+/// the frame waits untouched and the hook runs once when the path is ready.
+#[test]
+fn manual_hook_waits_for_output_room_and_idle_store() {
+    use crate::chan::ChannelStore;
+    use crate::data::Data;
+    use crate::chan::{ChanWrite, Channel, Name, ZoneId};
+    use core::cell::Cell;
+    use ferrite_core::link::time::SetRequest;
+    struct Full;
+    impl Sink for Full {
+        fn room(&self) -> usize {
+            0
+        }
+        fn put(&mut self, _: &[u8]) {}
+    }
+    struct BusyData(Cell<bool>);
+    impl Data for BusyData {
+        fn busy(&self) -> bool {
+            self.0.get()
+        }
+    }
+    struct BusyStore {
+        s: Sample,
+        d: BusyData,
+    }
+    impl ChannelStore for BusyStore {
+        fn zones(&self) -> ZoneId {
+            self.s.zones()
+        }
+        fn zone_name(&self, z: ZoneId) -> Option<Name> {
+            self.s.zone_name(z)
+        }
+        fn zone_len(&self, z: ZoneId) -> u16 {
+            self.s.zone_len(z)
+        }
+        fn zone_at(&self, z: ZoneId, i: u16) -> Option<Channel> {
+            self.s.zone_at(z, i)
+        }
+        fn count(&self) -> u16 {
+            self.s.count()
+        }
+        fn data(&self) -> &dyn Data {
+            &self.d
+        }
+        fn queue_write(&self, w: ChanWrite) -> bool {
+            self.s.queue_write(w)
+        }
+    }
+    let req = SetRequest::Absolute(1_793_700_000_000).encode();
+    let mut pc = Pc::new(true);
+    pc.seq = pc.seq.wrapping_add(1);
+    let seq = pc.seq;
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::TIME_SET, seq, &req, &mut w).unwrap();
+    for &c in &w[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(80_000) } else { None });
+    }
+    // Full output: no answer and no hook call while no room.
+    let mut full = Full;
+    let mut out = Wire(Vec::new());
+    let calls = core::cell::Cell::new(0u32);
+    let mut hook = |_: &mut App, _: u64| {
+        calls.set(calls.get() + 1);
+    };
+    pc.link.poll_with_gps(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| 80_040, &mut hook, &mut full);
+    assert_eq!((calls.get(), out.0.len()), (0, 0));
+    assert!(pc.link.have && !pc.link.ready(), "frame still waiting under full output");
+    // Busy store: still no hook call, frame preserved.
+    let busy = BusyStore { s: Sample::new(), d: BusyData(Cell::new(true)) };
+    pc.link.poll_with_gps(&mut pc.app, &busy, &pc.dev, &LiveAll::default(), pc.now, &|| 80_040, &mut hook, &mut out);
+    assert_eq!((calls.get(), out.0.len()), (0, 0));
+    assert!(pc.link.have && !pc.link.ready(), "frame still waiting while store busy");
+    // Ready path: the hook runs once and the frame is answered.
+    busy.d.0.set(false);
+    pc.link.poll_with_gps(&mut pc.app, &busy, &pc.dev, &LiveAll::default(), pc.now, &|| 80_040, &mut hook, &mut out);
+    assert_eq!(calls.get(), 1);
+    let k = out.0.iter().position(|&b| b == 0).expect("set answer after room");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!((f.ty, f.seq, f.payload[0]), (msg::TIME_SET | wire::ANSWER, seq, Status::Ok as u8));
+}
+
+// ---- FR-11/T10: link manual owner reconciliation and remote KEY through the production gate ----
+
+fn clock_round_div(n: i128, d: i128) -> i128 {
+    let half = d / 2;
+    if n >= 0 { (n + half) / d } else { -((-n + half) / d) }
+}
+
+/// Link `TIME_SET` accepted outside protection resets the trim companion; the protected refusal and an
+/// ignored old 4-byte `CLOCK` leave the UtcClock and companion bit-for-bit unchanged.
+#[test]
+fn link_manual_reconcile_resets_trim_and_ignored_old_clock_is_bitwise_noop() {
+    use ferrite_core::discipline::GpsDiscipline;
+    use ferrite_core::link::time::SetRequest;
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    let mut disc = GpsDiscipline::new();
+    let base = 1_800_000_000_000u64;
+    let t0 = 10_000u64;
+    let (mut utc, mut acc) = (base, 0i128);
+    let mut last = t0;
+    for _ in 1..=120u64 {
+        utc += 1_000;
+        acc += 2_000_000 + 2 * 20;
+        last = t0 + clock_round_div(acc, 1_000) as u64;
+        pc.app.set_tick(last);
+        assert!(pc.app.gps_time_disciplined(&mut disc, GpsTimeSample { utc_ms: utc, tick: last }, true));
+    }
+    assert_ne!(disc, GpsDiscipline::new(), "trim converged before link events");
+    let clock_before = pc.app.clock;
+    let disc_before = disc;
+
+    // Protected TIME_SET (100 ms old): GpsLocked, then owner reconciliation leaves both bitwise unchanged.
+    let t2 = last + 200;
+    let req = SetRequest::Absolute(1_800_100_000_000).encode();
+    let (st, _) = pc.ask_at(msg::TIME_SET, &req, Some(t2), t2 + 40);
+    assert_eq!(st, Status::GpsLocked as u8);
+    let (st, ans) = pc.ask_at(msg::CLOCK, &1_800_000_100u32.to_le_bytes(), Some(t2), t2 + 40);
+    assert_eq!((st, ans[4]), (Status::Ok as u8, 1), "protected old CLOCK answers Ok, source unchanged");
+    pc.app.reconcile_gps_owner(&mut disc);
+    assert_eq!(pc.app.clock, clock_before, "protected link events leave UtcClock bitwise unchanged");
+    assert_eq!(disc, disc_before, "protected link events leave companion bitwise unchanged");
+
+    // Accepted TIME_SET outside the 5 s window enters ManualOverride and resets trim/filter.
+    let t2 = last + 12_000;
+    let target = 1_800_500_000_000u64;
+    let req = SetRequest::Absolute(target).encode();
+    let (st, _) = pc.ask_at(msg::TIME_SET, &req, Some(t2), t2 + 40);
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(pc.app.clock_owner(), ClockOwner::ManualOverride);
+    pc.app.reconcile_gps_owner(&mut disc);
+    assert_eq!(disc, GpsDiscipline::new(), "accepted Link manual resets the trim companion");
+    assert_eq!(pc.app.utc_at(t2), Some(target));
+    assert_eq!(pc.app.utc_at(t2 + 2_000), Some(target + 1_000), "manual output has no trim slope");
+}
+
+struct LinkGateHost {
+    sample: Option<ferrite_core::utc::GpsTimeSample>,
+}
+
+impl crate::gpsui::GpsUiHost for LinkGateHost {
+    fn recover(&mut self) -> bool {
+        false
+    }
+    fn sample(&mut self) -> Option<ferrite_core::utc::GpsTimeSample> {
+        self.sample.take()
+    }
+}
+
+/// A remote `KEY` confirming the Clock editor runs through the same production gate seam; once accepted
+/// it resets the companion on the App's one UtcClock.
+#[test]
+fn remote_key_clock_confirm_through_gate_resets_trim() {
+    use crate::gpsui::GpsUiGate;
+    use crate::remote::code_of;
+    use crate::screens::text::{self, TextFor};
+    use ferrite_core::discipline::GpsDiscipline;
+    use ferrite_core::keys::Key;
+    use ferrite_core::link::key as k;
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    let mut gate = GpsUiGate::new();
+    let mut host = LinkGateHost { sample: None };
+    let live = LiveAll::default();
+    let data = crate::data::NoData;
+    let base = 1_800_000_000_000u64;
+    let t0 = 10_000u64;
+    let (mut utc, mut acc) = (base, 0i128);
+    let mut last = t0;
+    for _ in 1..=120u64 {
+        utc += 1_000;
+        acc += 2_000_000 + 2 * 20;
+        last = t0 + clock_round_div(acc, 1_000) as u64;
+        host.sample = Some(GpsTimeSample { utc_ms: utc, tick: last });
+        gate.pass(&mut pc.app, &mut host, &live, &data);
+    }
+    assert_eq!(pc.app.clock_owner(), ClockOwner::GpsOwned);
+    assert_ne!(*gate.discipline(), GpsDiscipline::new());
+
+    text::open(&mut pc.app, TextFor::Clock, &pc.st);
+    pc.app.text = ferrite_ui::text::Buf::from(b"202610081430");
+    text::set_clock_confirm_deferred(&mut pc.app, true);
+    let menu = code_of(Key::Menu).unwrap();
+    let (st, _) = pc.ask(msg::KEY, &[menu, k::SHORT]);
+    assert_eq!(st, Status::Ok as u8);
+    assert!(text::clock_confirm_pending(&pc.app), "remote KEY recorded the guarded confirm");
+
+    let local = crate::gpsdata::parse_clock(b"202610081430").unwrap();
+    let tz_zero = crate::settings::TIME_ZONES.iter().position(|&q| q == 0).unwrap() as u8;
+    pc.app.set.tz = tz_zero;
+    let want = u64::from(crate::gpsdata::local_to_utc(local, tz_zero)) * 1000;
+    let confirm_tick = last + 12_000; // beyond the 5 s GPS window
+    pc.app.set_tick(confirm_tick);
+    assert!(gate.take_clock_confirm(&mut pc.app, &mut host));
+    assert_eq!(pc.app.clock_owner(), ClockOwner::ManualOverride);
+    assert_eq!(*gate.discipline(), GpsDiscipline::new(), "remote KEY accepted manual resets trim");
+    assert_eq!(pc.app.utc_at(confirm_tick), Some(want));
+    assert_eq!(pc.app.utc_at(confirm_tick + 2_000), Some(want + 1_000));
+}
+
+/// Legacy 4-byte `CLOCK` accepted outside the 5 s protection window enters ManualOverride and invalidates
+/// trim exactly like the new protocol; the ignored protected old CLOCK never does.
+#[test]
+fn link_accepted_old_clock_outside_protection_resets_trim() {
+    use ferrite_core::discipline::GpsDiscipline;
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let mut pc = Pc::new(true);
+    let mut disc = GpsDiscipline::new();
+    let base = 1_800_000_000_000u64;
+    let t0 = 10_000u64;
+    let (mut utc, mut acc) = (base, 0i128);
+    let mut last = t0;
+    for _ in 1..=120u64 {
+        utc += 1_000;
+        acc += 2_000_000 + 2 * 20;
+        last = t0 + clock_round_div(acc, 1_000) as u64;
+        pc.app.set_tick(last);
+        assert!(pc.app.gps_time_disciplined(&mut disc, GpsTimeSample { utc_ms: utc, tick: last }, true));
+    }
+    assert_ne!(disc, GpsDiscipline::new(), "trim converged");
+    let t2 = last + 12_000;
+    let target = 1_800_500_000u32;
+    let (st, ans) = pc.ask_at(msg::CLOCK, &target.to_le_bytes(), Some(t2), t2 + 40);
+    assert_eq!(st, Status::Ok as u8);
+    assert_eq!(ans[4], 2, "manual source");
+    assert_eq!(pc.app.clock_owner(), ClockOwner::ManualOverride);
+    pc.app.reconcile_gps_owner(&mut disc);
+    assert_eq!(disc, GpsDiscipline::new(), "accepted old CLOCK invalidates trim");
+    assert_eq!(pc.app.utc_at(t2), Some(u64::from(target) * 1000));
+    assert_eq!(pc.app.utc_at(t2 + 2_000), Some(u64::from(target) * 1000 + 1_000), "1:1 manual output");
 }

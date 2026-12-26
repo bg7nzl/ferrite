@@ -2,11 +2,9 @@
 //! of DAC1 (APRS-1, APRS-14; roadmap 2f, 5b, 5c). Runs on its own interrupt executor, above the Radio task's (decision 357).
 //!
 //! - **Receive:** while a decoder runs, the capture runs ([`hal::audio`]); each 8 ms half goes through
-//!   [`Decim`] to the slot. An AFSK frame with a good CRC goes to the UI task's APRS task through [`APRS_RX`], a
-//!   page to the UI task through [`PAGES`].
-//! - **One slot, two wanting it (DEC-18):** the APRS task asks for AFSK, the UI task for the pager decoder; APRS
-//!   comes first (APRS mode gives it slot C), the pagers get the slot whenever APRS doesn't want it. Background
-//!   jobs on watched slots (roadmap 6f) will share it more finely.
+//!   [`Decim`] to the slot. An AFSK frame with a good CRC goes to the UI task's APRS task through [`APRS_RX`].
+//! - **One slot (DEC-18):** the APRS task asks for AFSK; APRS mode gives it slot C. Background jobs on watched
+//!   slots (roadmap 6f) will share it more finely.
 //! - **Transmit:** the UI task keys slot C, then hands a frame to [`AFSK_TX`]; it is played from TX delay's
 //!   flags to the end (the flags cover the key-up), PC12 high meanwhile, and [`AFSK_DONE`] says it's out so the
 //!   UI task unkeys. Receiving pauses while it plays.
@@ -17,16 +15,17 @@
 
 use crate::chan::DSP;
 use crate::hal::{adc, audio, clock};
-use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use ferrite_app::aprs_live::FRAME_MAX;
 use ferrite_core::audio::{afsk_tx_at, burst_bits, to_dac, uafsk, Decim, TxBits, BLOCK_DAC, BLOCK_IN, BLOCK_OUT, BURST_MAX};
-use ferrite_core::decoders::{Claim, Decoder, Found, Page};
-use ferrite_core::msg::{DecoderKind, DspCmd};
+use ferrite_core::decoders::{Claim, DecoderPool, Found};
+use ferrite_core::msg::{DecoderKind, DspCmd, FtxDspCfg, FtxMode};
+use ferrite_core::slot::{SlotOwner, SlotStatus};
 
 /// An AX.25 frame without its FCS, as the demodulator gives it and the modulator takes it.
 #[derive(Clone, Copy)]
@@ -82,11 +81,8 @@ pub static AFSK_DONE: Signal<M, bool> = Signal::new();
 pub static TXTEST: Signal<M, Option<(ferrite_core::txtest::Gen, ferrite_core::txeq::Eq)>> = Signal::new();
 /// One capture half, ms (the blocks [`audio::ADC_HALF`] marks: 8 ms, decision 358).
 const HALF_MS: u32 = BLOCK_IN as u32 * 1_000 / ferrite_core::audio::ADC_HZ;
-/// SSTV-2: received rows for the UI task, a ring of four (it takes each within a few ms; rows come 75 ms apart at
-/// the soonest), and the events naming them (`ferrite_core::sstv::Event`).
-pub static SSTV_ROWS: embassy_sync::blocking_mutex::Mutex<M, RefCell<[[u16; ferrite_core::sstv::WIDTH]; 4]>> =
-    embassy_sync::blocking_mutex::Mutex::new(RefCell::new([[0; ferrite_core::sstv::WIDTH]; 4]));
-pub static SSTV_EV: Channel<M, ferrite_core::sstv::Event, 8> = Channel::new();
+/// SSTV-2: events naming received rows in [`SLOT`]'s four-row ring, with the slot epoch that produced them.
+pub static SSTV_EV: Channel<M, (ferrite_core::sstv::Event, u32), 8> = Channel::new();
 /// SSTV-5: a picture to send on the transmission the UI task just keyed; stop it (SSTV-5.4); its end (true: all of
 /// it); and the frame being sent.
 pub static SSTV_TX: Signal<M, ferrite_core::sstv::Send> = Signal::new();
@@ -94,6 +90,7 @@ pub static SSTV_STOP: AtomicBool = AtomicBool::new(false);
 pub static SSTV_DONE: Signal<M, bool> = Signal::new();
 pub static SSTV_FRAME: AtomicU32 = AtomicU32::new(0);
 /// ACARS-11: a frame's bytes after SOH (up to its CRC) and how many.
+#[cfg(feature = "acars")]
 #[derive(Clone, Copy)]
 pub struct AcarsFrame {
     pub len: u8,
@@ -101,9 +98,226 @@ pub struct AcarsFrame {
 }
 
 /// ACARS-11: frames heard, to the UI task: two deep (476 B; bursts come a few seconds apart at the most).
+#[cfg(feature = "acars")]
 pub static ACARS_RX: Channel<M, AcarsFrame, 2> = Channel::new();
-/// Pages heard, to the UI task (DEC-7): two deep, 144 B.
-pub static PAGES: Channel<M, Page, 2> = Channel::new();
+/// Streaming FT4/FT8 candidates, to the UI task (LDPC runs there). Four deep: one `scan()` emits every track
+/// that finishes on the same hop, and the UI task cannot run inside the DSP task's callback, so a queue
+/// shallower than such a burst drops the rest of it (the widest burst in ten recorded 20 m slots was four,
+/// measured 2026-12-26). A full queue drops the candidate; [`FTX_CAND_DROPS`] counts those. 208 B a candidate.
+pub static FTX_CANDS: Channel<M, ferrite_core::esftx::Candidate, 4> = Channel::new();
+/// Candidates dropped because [`FTX_CANDS`] was full.
+pub static FTX_CAND_DROPS: AtomicU32 = AtomicU32::new(0);
+/// Candidates dropped because their capture id did not resolve to an applied capture.
+pub static FTX_CAND_UNKNOWN_CAPTURE: AtomicU32 = AtomicU32::new(0);
+
+/// Who owns an NRRW capture: the DSP task feeds it, the UI task runs `decode_step`, then the DSP
+/// resets it for the next slot. Stream never leaves [`NRRW_DSP`].
+pub const NRRW_DSP: u8 = 0;
+pub const NRRW_UI: u8 = 1;
+pub const NRRW_DONE: u8 = 2;
+pub static NRRW_STATE: AtomicU8 = AtomicU8::new(NRRW_DSP);
+/// Set near the end of an NRRW slot so the UI task can decode before the next boundary.
+pub static NRRW_TRIGGER: AtomicBool = AtomicBool::new(false);
+/// The capture `seq` carried by [`NRRW_TRIGGER`]. A trigger left over at a slot boundary must not
+/// hand off the next capture before it has any samples.
+pub static NRRW_TRIG_SEQ: AtomicU8 = AtomicU8::new(0);
+/// Wakes the DSP task to restart the capture after the UI task finishes NRRW decode.
+static NRRW_RESUME: Signal<M, ()> = Signal::new();
+/// The capture is paused for NRRW decode (and until the UI governor drops from TOP).
+static NRRW_PAUSED: AtomicBool = AtomicBool::new(false);
+/// The UI finished the NRRW decode and the clock is safe to restart the capture.
+static NRRW_RESUME_REQ: AtomicBool = AtomicBool::new(false);
+
+/// True while the UI task is decoding an NRRW capture (the capture is paused and TOP is allowed).
+pub fn nrrw_decoding() -> bool {
+    NRRW_STATE.load(Acquire) == NRRW_UI
+}
+
+fn nrrw_paused() -> bool {
+    NRRW_PAUSED.load(Acquire)
+}
+
+/// The UI task finished NRRW decode; the UI's governor restarts the DSP task once the clock is back
+/// at the build's speed (PWR-26.4).
+pub fn nrrw_decode_done() {
+    NRRW_STATE.store(NRRW_DONE, Release);
+    NRRW_RESUME_REQ.store(true, Release);
+    clock::TOP_KEPT.store(false, Relaxed);
+}
+
+/// True from [`nrrw_decode_done`] until the DSP task is told to resume.
+pub fn nrrw_decode_pending() -> bool {
+    NRRW_RESUME_REQ.load(Acquire)
+}
+
+/// Let the DSP task reset the narrow receiver and restart the capture.
+pub fn nrrw_resume() {
+    NRRW_RESUME.signal(());
+}
+
+struct SlotCell(UnsafeCell<DecoderPool>);
+// SAFETY: the DSP task feeds the slot while `NRRW_STATE != NRRW_UI`. The UI task borrows the
+// narrow receiver only while `NRRW_STATE == NRRW_UI`. Stream LDPC runs on candidates copied
+// into [`FTX_CANDS`].
+unsafe impl Sync for SlotCell {}
+static SLOT: SlotCell = SlotCell(UnsafeCell::new(DecoderPool::new()));
+/// Published owner and epoch of [`SLOT`]. DSP writes it after a completed switch; other tasks only read.
+static SLOT_STATUS: SlotStatus = SlotStatus::new();
+/// Set while DSP is closing caches and rewriting [`SLOT`]. Tail readers treat the tail as closed.
+static SLOT_SWITCHING: AtomicBool = AtomicBool::new(false);
+/// UI task is inside a pass that may hold slot-tail or SSTV-row references. DSP waits to switch.
+static SLOT_UI: AtomicBool = AtomicBool::new(false);
+/// Wakes the DSP task when a blocked slot switch can run again.
+static SLOT_RETRY: Signal<M, ()> = Signal::new();
+/// DSP left a switch pending because the UI pass or `pic_hold` was busy.
+static SLOT_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Current slot owner and epoch, for callbacks that must drop stale work.
+pub fn slot_mark() -> ferrite_core::slot::SlotMark {
+    SLOT_STATUS.mark()
+}
+
+/// Epoch of the SSTV line last written into the slot ring. A later switch makes old `Line` events stale.
+static SSTV_LINE_EPOCH: AtomicU32 = AtomicU32::new(0);
+/// Epoch captured when the UI task took an NRRW decode borrow.
+static NRRW_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+fn slot_owner(sstv: bool, acars: bool, ftx: Option<FtxDspCfg>, aprs: DecoderKind) -> SlotOwner {
+    if sstv {
+        SlotOwner::Sstv
+    } else if acars {
+        SlotOwner::Acars
+    } else if ftx.is_some() {
+        SlotOwner::Ftx
+    } else if aprs == DecoderKind::Afsk {
+        SlotOwner::Afsk
+    } else if aprs == DecoderKind::Dsc {
+        SlotOwner::Dsc
+    } else {
+        SlotOwner::None
+    }
+}
+
+/// Display-only coarse spectrum for NRRW. Only the DSP task touches it.
+struct CoarseCell(UnsafeCell<ferrite_core::wfcoarse::CoarseFft>);
+// SAFETY: only the DSP task accesses it (the interrupt executor has one task).
+unsafe impl Sync for CoarseCell {}
+static COARSE: CoarseCell = CoarseCell(UnsafeCell::new(ferrite_core::wfcoarse::CoarseFft::new()));
+
+/// Borrows [`SLOT`] for the DSP task. A finished NRRW decode is reset here before the next push.
+fn slot_if_owned() -> Option<&'static mut DecoderPool> {
+    match NRRW_STATE.load(Acquire) {
+        NRRW_UI => None,
+        NRRW_DONE => {
+            // SAFETY: the UI task stored `NRRW_DONE` with Release after dropping its borrow.
+            let slot = unsafe { &mut *SLOT.0.get() };
+            resume_nrrw(slot);
+            Some(slot)
+        }
+        _ => {
+            // SAFETY: `NRRW_DSP`: the UI task does not borrow the receiver.
+            Some(unsafe { &mut *SLOT.0.get() })
+        }
+    }
+}
+
+/// Once per slot, after NRRW decode: open the next capture. Not on the every-block path.
+#[inline(never)]
+fn resume_nrrw(slot: &mut DecoderPool) {
+    slot.ftx_resume_narrow();
+    NRRW_STATE.store(NRRW_DSP, Release);
+}
+
+/// The NRRW receiver while the UI task owns [`SLOT`].
+pub fn ftx_narrow_slot() -> Option<&'static mut ferrite_core::esftx::NarrowReceiver> {
+    if NRRW_STATE.load(Acquire) != NRRW_UI {
+        return None;
+    }
+    let mark = slot_mark();
+    if mark.owner != SlotOwner::Ftx || mark.epoch != NRRW_EPOCH.load(Acquire) {
+        return None;
+    }
+    // SAFETY: `NRRW_UI` means the DSP task is not in `slot_if_owned`.
+    unsafe { &mut *SLOT.0.get() }.ftx_narrow_mut()
+}
+
+/// True while the last SSTV line still belongs to the current slot epoch.
+pub fn sstv_line_live() -> bool {
+    let mark = slot_mark();
+    mark.owner == SlotOwner::Sstv && mark.epoch == SSTV_LINE_EPOCH.load(Acquire)
+}
+
+/// The decoder-slot tail after the non-FT8 arm. APRS lists live here while FT8 is not installed.
+pub fn slot_tail_ptr() -> *mut u8 {
+    // SAFETY: `SLOT` is a static. The tail is used only while FT8 does not own the pool.
+    unsafe { DecoderPool::tail_ptr(SLOT.0.get()) }
+}
+
+/// True while the slot tail is not the FT8 receiver.
+pub fn slot_tail_open() -> bool {
+    if SLOT_SWITCHING.load(Acquire) {
+        return false;
+    }
+    // SAFETY: `SLOT` is a static. `state` is atomic; a switch publishes `SLOT_SWITCHING` first.
+    unsafe { (*SLOT.0.get()).tail_open() }
+}
+
+/// UI pass that may touch the slot tail or SSTV rows.
+pub fn slot_ui_enter() {
+    SLOT_UI.store(true, Release);
+}
+
+/// UI pass finished; a blocked slot switch may run.
+pub fn slot_ui_leave() {
+    SLOT_UI.store(false, Release);
+    if SLOT_BLOCKED.swap(false, Acquire) {
+        slot_retry();
+    }
+}
+
+/// Ask the DSP task to retry a slot switch after `pic_hold` or the UI pass ends.
+pub fn slot_retry() {
+    SLOT_RETRY.signal(());
+}
+
+fn slot_block() {
+    SLOT_BLOCKED.store(true, Release);
+}
+
+fn slot_ui_busy() -> bool {
+    SLOT_UI.load(Acquire)
+}
+
+fn begin_slot_switch() {
+    SLOT_SWITCHING.store(true, Release);
+    crate::store::close_slot_tails();
+    crate::store::set_pic_rows_open(false);
+    SLOT_STATUS.close();
+}
+
+fn end_slot_switch(owner: SlotOwner) {
+    SLOT_STATUS.open(owner);
+    SLOT_SWITCHING.store(false, Release);
+}
+
+/// The flash-row ring inside [`SLOT`]. Valid as a pointer for the life of the pool; the bytes are
+/// the SSTV store's only while [`DecoderPool::pic_rows_open`].
+pub fn pic_rows_ptr() -> *mut [[u8; ferrite_core::sstv::ROW_LEN]; 4] {
+    // SAFETY: `SLOT` is a static. The store writes a ring slot only while that slot is not being read.
+    unsafe { DecoderPool::pic_rows_ptr(SLOT.0.get()) }
+}
+
+/// Reads SSTV row `i & 3` out of [`SLOT`]'s shared non-FT8 arm.
+pub fn sstv_row_read(i: u8) -> [u16; ferrite_core::sstv::WIDTH] {
+    critical_section::with(|_| {
+        let mark = slot_mark();
+        if mark.owner != SlotOwner::Sstv || mark.epoch != SSTV_LINE_EPOCH.load(Acquire) {
+            return [0; ferrite_core::sstv::WIDTH];
+        }
+        unsafe { DecoderPool::read_sstv_row(SLOT.0.get(), i) }
+    })
+}
+
 /// LINK-13.4: blocks made; dropped (the queue below full: the cable's ring had no room for 128 ms); and the times
 /// a block waited (the ring full, or a thread-mode writer mid-frame). The readback's `audio` line.
 pub static AUDIO_MADE: AtomicU32 = AtomicU32::new(0);
@@ -343,6 +557,12 @@ pub static CAPTURE_MAX_MS: AtomicU32 = AtomicU32::new(0);
 /// squelch, and the demodulator hearing 1200-baud data (each start of its carrier detect). With the squelch's
 /// opens (SQL-19.4), a packet lost shows where: no open, no capture, nothing heard, or heard but not framed.
 pub static CAPTURES: AtomicU32 = AtomicU32::new(0);
+/// APRS-56.7 (ferrite#566): captures found dead (running, but no half for [`CAPTURE_DEAD_MS`]) and started again.
+/// A shared register written back stale (ADC1's CTRL2, the APB clock enables) left the capture running with no
+/// samples, and APRS deaf until a restart; `hal::modify_shared` closes that, and this catches whatever else does it.
+pub static CAPTURE_RESTARTS: AtomicU32 = AtomicU32::new(0);
+/// A capture announces a half every 8 ms; none for this long and it's dead.
+pub const CAPTURE_DEAD_MS: u64 = 100;
 pub static HEARD: AtomicU32 = AtomicU32::new(0);
 /// APRS-56.4: the longest a capture half waited for the DSP task after its interrupt, and the longest the task
 /// spent on one, us since power-on: a half is 8 ms, so their sum over that loses audio (`late`).
@@ -356,19 +576,55 @@ pub static SQ_LAG_MS: AtomicU32 = AtomicU32::new(0);
 pub static TICK_PERIOD_MS: AtomicU32 = AtomicU32::new(0);
 pub static FIRST_DATA_MS: AtomicU32 = AtomicU32::new(0);
 
-/// Decoder samples through the slot's decoder: what it finds to the APRS task, the pager's to the UI task, and the
-/// demodulator's carrier detect counted (APRS-56.4). `level`: the miss log's peak; `since_cap`: decoder samples since
+/// Low-resolution 0–3000 Hz background while NRRW is installed. The high-resolution rows from
+/// the narrow receiver own the decode window, so those columns are left for them. During decode
+/// the high-resolution path is stopped and the coarse frame fills the whole row.
+fn ftx_coarse(cfg: FtxDspCfg, block: &[i16]) {
+    if cfg.mode != FtxMode::Narrow {
+        return;
+    }
+    let decoding = NRRW_STATE.load(Acquire) == NRRW_UI;
+    // SAFETY: only the DSP task touches `COARSE`.
+    let coarse = unsafe { &mut *COARSE.0.get() };
+    if let Some(bins) = coarse.push_24k(block) {
+        let skip = if decoding {
+            None
+        } else {
+            Some(ferrite_core::wfdisp::window_cols(true, cfg.center_hz))
+        };
+        crate::tasks::ftxwf::on_coarse(&bins, skip);
+    }
+}
+
+/// Decoder samples through the slot's decoder: what it finds to the APRS task and the demodulator's carrier
+/// detect counted (APRS-56.4). `level`: the miss log's peak; `since_cap`: decoder samples since
 /// the capture began, until data is first heard. Out of line: the live path, the backlog and the drain share it.
 #[inline(never)]
-fn feed(slot: &mut Decoder, x: &[i16], level: u16, heard: &mut bool, since_cap: &mut Option<u32>) {
-    slot.push(x, |f| match f {
-        Found::Frame(b) => frame_found(b),
-        Found::Fx25(b) => fx25_found(b),
-        Found::Miss(m) => miss_found(m, level),
-        Found::Call(_) => {} // DSC: roadmap 6c
-        Found::SstvStart(_) | Found::SstvLine(..) | Found::SstvEnd(_) => sstv_found(f),
-        Found::Acars(b) => acars_found(b),
-    });
+fn feed(x: &[i16], level: u16, heard: &mut bool, since_cap: &mut Option<u32>) {
+    let Some(slot) = slot_if_owned() else { return };
+    if NRRW_TRIGGER.swap(false, Acquire) && slot.ftx_seq() == Some(NRRW_TRIG_SEQ.load(Acquire)) {
+        slot.ftx_hand_off();
+    }
+    if !slot.ftx_wants_decode() {
+        slot.push(
+            x,
+            |f| match f {
+                Found::Frame(b) => frame_found(b),
+                Found::Fx25(b) => fx25_found(b),
+                Found::Miss(m) => miss_found(m, level),
+                Found::Call(_) => {} // DSC: roadmap 6c
+                Found::SstvStart(_) | Found::SstvLine(..) | Found::SstvEnd(_) => sstv_found(f),
+                #[cfg(feature = "acars")]
+                Found::Acars(b) => acars_found(b),
+            },
+            ftx_cand_found,
+        );
+    }
+    if slot.ftx_wants_decode() && NRRW_STATE.load(Relaxed) == NRRW_DSP {
+        NRRW_EPOCH.store(slot_mark().epoch, Release);
+        NRRW_STATE.store(NRRW_UI, Release);
+        crate::chan::TERM_WAKE.signal(());
+    }
     let at = since_cap.map(|s| s * 1_000 / ferrite_core::decoders::RATE_HZ);
     if let Some(s) = since_cap {
         *s += x.len() as u32;
@@ -382,6 +638,94 @@ fn feed(slot: &mut Decoder, x: &[i16], level: u16, heard: &mut bool, since_cap: 
         }
     }
     *heard = busy;
+}
+
+fn ftx_cand_found(cand: &ferrite_core::esftx::Candidate) {
+    if FTX_CANDS.try_send(*cand).is_ok() {
+        crate::chan::TERM_WAKE.signal(());
+    } else {
+        FTX_CAND_DROPS.fetch_add(1, Relaxed);
+    }
+}
+
+/// True when this request would leave `POOL_OTHER`, reinstall it, or otherwise reuse `pic_rows`.
+fn pic_rows_reused(slot: &DecoderPool, sstv: bool, acars: bool, ftx: Option<FtxDspCfg>, aprs: DecoderKind) -> bool {
+    let want_ftx = !sstv && !acars && ftx.is_some();
+    if want_ftx {
+        return !slot.is_ftx();
+    }
+    if slot.is_ftx() {
+        return true;
+    }
+    #[cfg(feature = "acars")]
+    let claim = if sstv { Claim::Sstv } else if acars { Claim::Acars } else { Claim::None };
+    #[cfg(not(feature = "acars"))]
+    let claim = if sstv { Claim::Sstv } else { Claim::None };
+    if claim == Claim::None && aprs == DecoderKind::Off {
+        return slot.pic_rows_open();
+    }
+    // Entering `POOL_OTHER` from Off zeroes the flash-row ring.
+    !slot.pic_rows_open()
+}
+
+/// Syncs [`SLOT`] with the requested decoders once the UI task is not borrowing the waterfall.
+#[inline]
+fn sync_slot(sstv: bool, acars: bool, ftx: Option<FtxDspCfg>, ftx_dirty: &mut bool, aprs: DecoderKind, running: &mut DecoderKind, applied_ftx: &mut Option<FtxDspCfg>) -> bool {
+    let Some(slot) = slot_if_owned() else { return false };
+    // Flash rows live in the non-FT8 arm. Do not reuse that memory while a row is still being written.
+    let pic_hold = crate::store::pic_rows_busy();
+    let owner = slot_owner(sstv, acars, ftx, aprs);
+    if !sstv && !acars {
+        if let Some(cfg) = ftx {
+            if *ftx_dirty || !slot.is_ftx() {
+                let reinstall = cfg.resets_receiver(*applied_ftx) || SLOT_STATUS.owner() != SlotOwner::Ftx;
+                if !slot.is_ftx() || reinstall {
+                    if (!slot.is_ftx() && pic_hold) || slot_ui_busy() {
+                        slot_block();
+                        return false;
+                    }
+                    begin_slot_switch();
+                }
+                slot.set_ftx(cfg);
+                crate::store::set_pic_rows_open(false);
+                *applied_ftx = Some(cfg);
+                if reinstall || SLOT_SWITCHING.load(Acquire) {
+                    end_slot_switch(SlotOwner::Ftx);
+                }
+            }
+            *ftx_dirty = false;
+            *running = DecoderKind::Off;
+            return true;
+        }
+    }
+    *ftx_dirty = false;
+    *applied_ftx = None;
+    #[cfg(feature = "acars")]
+    let claim = if sstv { Claim::Sstv } else if acars { Claim::Acars } else { Claim::None };
+    #[cfg(not(feature = "acars"))]
+    let claim = if sstv { Claim::Sstv } else { Claim::None };
+    let want_kind = if claim == Claim::None { aprs } else { DecoderKind::Off };
+    let pool_change = slot.is_ftx()
+        || slot.claim() != claim
+        || (claim == Claim::None && aprs != *running)
+        || (claim == Claim::None && aprs == DecoderKind::Off && slot.pic_rows_open());
+    let owner_change = SLOT_STATUS.owner() != owner;
+    if pool_change || owner_change {
+        if (pic_hold && pic_rows_reused(slot, sstv, acars, ftx, aprs)) || slot_ui_busy() {
+            slot_block();
+            return false;
+        }
+        begin_slot_switch();
+        if slot.is_ftx() || slot.claim() != claim || (claim == Claim::None && (aprs != *running || slot.pic_rows_open() && aprs == DecoderKind::Off)) {
+            slot.set(claim, want_kind);
+            *running = want_kind;
+        }
+        crate::store::set_pic_rows_open(slot.pic_rows_open());
+        end_slot_switch(owner);
+        return true;
+    }
+    crate::store::set_pic_rows_open(slot.pic_rows_open());
+    true
 }
 
 /// What the decoder found, to the task that takes it, each in a frame of its own (ferrite#73): built inline, the
@@ -412,6 +756,7 @@ fn miss_found(m: &uafsk::Miss, level: u16) {
     let _ = APRS_RX.try_send(Heard::Miss(*m, level)); // only for the log: a full queue skips it
 }
 
+#[cfg(feature = "acars")]
 #[inline(never)]
 fn acars_found(b: &[u8]) {
     FRAMES.fetch_add(1, Relaxed);
@@ -428,17 +773,19 @@ fn acars_found(b: &[u8]) {
 fn sstv_found(f: Found) {
     use ferrite_core::sstv::Event;
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let epoch = slot_mark().epoch;
     let ev = match f {
         Found::SstvStart(vis) => Event::Start(vis),
         Found::SstvEnd(whole) => Event::End(whole),
         Found::SstvLine(y, px) => {
             let i = NEXT.fetch_add(1, Relaxed) % 4;
-            SSTV_ROWS.lock(|r| r.borrow_mut()[i as usize] = *px);
+            SSTV_LINE_EPOCH.store(epoch, Release);
+            critical_section::with(|_| unsafe { DecoderPool::write_sstv_row(SLOT.0.get(), i as usize, px) });
             Event::Line(y, i as u8)
         }
         _ => return,
     };
-    if SSTV_EV.try_send(ev).is_err() {
+    if SSTV_EV.try_send((ev, epoch)).is_err() {
         DROPPED.fetch_add(1, Relaxed);
     }
 }
@@ -449,14 +796,21 @@ pub static WORK_MAX_US: AtomicU32 = AtomicU32::new(0);
 
 #[embassy_executor::task]
 pub async fn task() {
-    // The slot lives in this task's future, which is a static: one decoder's memory, whichever is running.
-    let mut slot = Decoder::Off;
+    super::ftxwf::init();
     let mut dec = Decim::new();
     let mut capturing = false;
     // What each side asks for, and what runs (DEC-18).
     let (mut aprs, mut running) = (DecoderKind::Off, DecoderKind::Off);
-    // SSTV-1, ACARS-11: the SSTV or ACARS screen has the slot while it's open
+    // SSTV-1, ACARS-11, FT8: the open screen has [`SLOT`] while it's up.
+    #[cfg(feature = "acars")]
     let (mut sstv, mut acars) = (false, false);
+    #[cfg(not(feature = "acars"))]
+    let mut sstv = false;
+    #[cfg(not(feature = "acars"))]
+    let acars = false;
+    let mut ftx: Option<FtxDspCfg> = None;
+    let mut applied_ftx: Option<FtxDspCfg> = None;
+    let (mut ftx_dirty, mut slot_dirty) = (false, false);
     // LINK-13.4: receive audio for the PC, coded from the same samples the decoder gets (the `AUDIO` mode: 0 none, 1
     // µ-law, 2 or 3 the bench's raw stream, LINK-13.9). LINK-13.8: the listening stream's gain is its own, ahead of its
     // coder only (the decoders take the samples as they are).
@@ -476,17 +830,75 @@ pub async fn task() {
     let mut heard = false; // APRS-56.4: the demodulator's carrier detect at the last block
     let mut since_cap: Option<u32> = None; // APRS-56.4: decoder samples since the capture began, until data is heard
     loop {
+        if slot_dirty && sync_slot(sstv, acars, ftx, &mut ftx_dirty, aprs, &mut running, &mut applied_ftx) {
+            slot_dirty = false;
+        }
         // TERM-33's signal only in a `tx` bench build: the others never wait on it, nor carry its generators.
         #[cfg(all(feature = "tx", feature = "bench"))]
         let test = TXTEST.wait();
         #[cfg(not(all(feature = "tx", feature = "bench")))]
         let test = core::future::pending::<Option<core::convert::Infallible>>();
-        match select4(DSP.receive(), audio::ADC_HALF.wait(), select(AFSK_TX.wait(), SSTV_TX.wait()), test).await {
-            Either4::First(DspCmd::SstvForce(vis)) => slot.sstv_force(vis, sstv_found),
-            Either4::First(cmd @ (DspCmd::Decoder(_) | DspCmd::Audio(_) | DspCmd::Meter(_) | DspCmd::Squelch(_) | DspCmd::Sstv(_) | DspCmd::Acars(_))) => {
+        // APRS-56.7: while capturing, a half or, after CAPTURE_DEAD_MS without one, None (the capture is dead).
+        // NRRW's UI/DONE states, a pause or a legal stop disarm it; a running tail and a slot switch that has
+        // not stopped the capture stay armed.
+        let armed = capturing
+            && audio::CAPTURING.load(Acquire)
+            && !nrrw_paused()
+            && NRRW_STATE.load(Acquire) == NRRW_DSP;
+        let half = async {
+            if !armed {
+                return Some(audio::ADC_HALF.wait().await);
+            }
+            match select(audio::ADC_HALF.wait(), embassy_time::Timer::after_millis(CAPTURE_DEAD_MS)).await {
+                Either::First(h) => Some(h),
+                Either::Second(()) => None,
+            }
+        };
+        match select(SLOT_RETRY.wait(), select(NRRW_RESUME.wait(), select4(DSP.receive(), half, select(AFSK_TX.wait(), SSTV_TX.wait()), test))).await {
+            Either::First(()) => continue,
+            Either::Second(Either::First(())) => {
+                // NRRW decode finished: restart the capture now that the UI governor has put the clock
+                // back at the build's speed (or at TOP where something else still wants it).
+                if NRRW_RESUME_REQ.swap(false, Acquire) && nrrw_paused() {
+                    let claimed = sstv || acars || ftx.is_some();
+                    let kind = aprs;
+                    let want = claimed || kind != DecoderKind::Off && (kind != DecoderKind::Afsk || sq || tail != 0) || listen != 0 || meter_on;
+                    NRRW_PAUSED.store(false, Release);
+                    // Reset the narrow capture and leave NRRW_DONE even if nothing wants audio now, so
+                    // the next FTX command (or a screen change) is not held back by the handoff state.
+                    if NRRW_STATE.load(Acquire) == NRRW_DONE {
+                        let _ = slot_if_owned();
+                    }
+                    if want && !capturing {
+                        clock::for_audio().await; // PWR-26.4: the speed first, never under a running capture
+                        adc::init();
+                        dec = decim(listen);
+                        audio::ADC_HALF.reset();
+                        audio::capture_start();
+                        capturing = true;
+                    }
+                }
+            }
+            Either::Second(Either::Second(ev)) => match ev {
+            Either4::First(DspCmd::SstvForce(vis)) => {
+                if slot_mark().owner == SlotOwner::Sstv {
+                    if let Some(slot) = slot_if_owned() {
+                        slot.sstv_force(vis, sstv_found);
+                    }
+                }
+            }
+            Either4::First(cmd @ (DspCmd::Decoder(_) | DspCmd::Audio(_) | DspCmd::Meter(_) | DspCmd::Squelch(_) | DspCmd::Sstv(_) | DspCmd::Acars(_) | DspCmd::Ftx(_))) => {
                 match cmd {
                     DspCmd::Sstv(on) => sstv = on,
+                    #[cfg(feature = "acars")]
                     DspCmd::Acars(on) => acars = on,
+                    DspCmd::Ftx(cfg) => {
+                        ftx = cfg;
+                        ftx_dirty = cfg.is_some();
+                        // A new mode, centre or slot: drop any partial coarse frame.
+                        // SAFETY: only the DSP task touches `COARSE`.
+                        unsafe { (*COARSE.0.get()).reset() };
+                    }
                     DspCmd::Decoder(k) => aprs = k,
                     DspCmd::Audio(mode) => {
                         if mode != listen {
@@ -513,27 +925,21 @@ pub async fn task() {
                     }
                     _ => {}
                 }
-                let kind = aprs; // DEC-18: AFSK or nothing (DEC-23: the pager is the Radio task's, on the chip's modem)
-                // SSTV-1: SSTV's decoder in the slot while its screen is open; the others back after
-                // (`running` says Off meanwhile, so the decoder wanted is made again when SSTV lets go)
-                // (`Decoder::set`: never built here, or this poll's frame holds a whole decoder)
-                // ACARS-11: likewise ACARS's (SSTV first: the two screens are never open together)
-                let claim = if sstv { Claim::Sstv } else if acars { Claim::Acars } else { Claim::None };
-                if claim != slot.claim() {
-                    slot.set(claim, DecoderKind::Off);
-                    running = DecoderKind::Off;
-                }
-                if claim == Claim::None && kind != running {
-                    running = kind;
-                    slot.set(Claim::None, kind);
-                }
-                // PWR-26.9: AFSK only while the APRS slot's squelch is open, and its tail; the pager decoder always
-                let want = claim != Claim::None || kind != DecoderKind::Off && (kind != DecoderKind::Afsk || sq || tail != 0) || listen != 0 || meter_on;
-                if want && !capturing {
+                let kind = aprs; // DEC-18: AFSK or nothing
+                slot_dirty = !sync_slot(sstv, acars, ftx, &mut ftx_dirty, kind, &mut running, &mut applied_ftx);
+                let claimed = sstv || acars || ftx.is_some();
+                // PWR-26.9: AFSK only while the APRS slot's squelch is open, and its tail; the screen decoders always
+                let want = claimed || kind != DecoderKind::Off && (kind != DecoderKind::Afsk || sq || tail != 0) || listen != 0 || meter_on;
+                if !want && nrrw_paused() {
+                    NRRW_PAUSED.store(false, Release);
+                    NRRW_RESUME_REQ.store(false, Release);
+                    capturing = false;
+                } else if want && !capturing && !nrrw_paused() {
                     clock::for_audio().await; // PWR-26.4: the speed first, never under a running capture
                     adc::init();
                     dec = decim(listen);
                     audio::capture_start();
+                    capturing = true;
                     if running == DecoderKind::Afsk {
                         CAPTURES.fetch_add(1, Relaxed);
                         since_cap = Some(0);
@@ -547,11 +953,22 @@ pub async fn task() {
                     }
                 } else if !want && capturing {
                     audio::capture_stop();
+                    capturing = false;
                 }
-                capturing = want;
             }
             Either4::First(DspCmd::Beep { .. }) => {} // beeps are the BK4829's (SND-11)
-            Either4::Second(half) => {
+            Either4::Second(None) => {
+                // APRS-56.7: running with no samples: started again from scratch, and counted once per event.
+                audio::capture_stop();
+                clock::for_audio().await;
+                adc::init();
+                dec = decim(listen);
+                audio::ADC_HALF.reset();
+                audio::capture_start();
+                capturing = true;
+                CAPTURE_RESTARTS.fetch_add(1, Relaxed);
+            }
+            Either4::Second(Some(half)) => {
                 // APRS-56.4: the half's wake and work times, bench builds only (decision 363)
                 #[cfg(feature = "bench")]
                 let (t0, mhz) = (crate::hal::time::cycles(), crate::hal::clock::mhz().max(1));
@@ -638,7 +1055,18 @@ pub async fn task() {
                     #[cfg(feature = "bench")]
                     Stream::Raw(r) => r.chunk(&out[..n]),
                 }
-                feed(&mut slot, &out[..n], lvl.0.max(lvl.1), &mut heard, &mut since_cap);
+                if let Some(cfg) = ftx {
+                    ftx_coarse(cfg, &out[..n]);
+                }
+                feed(&out[..n], lvl.0.max(lvl.1), &mut heard, &mut since_cap);
+                // NRRW decode switches to TOP, which needs no audio running (PWR-26.4): pause the
+                // capture until the UI task is done with the capture.
+                if nrrw_decoding() && capturing {
+                    audio::capture_stop();
+                    audio::ADC_HALF.reset();
+                    NRRW_PAUSED.store(true, Release);
+                    capturing = false;
+                }
                 #[cfg(feature = "bench")]
                 WORK_MAX_US.fetch_max(crate::hal::time::cycles().wrapping_sub(t0) / mhz, Relaxed);
             }
@@ -695,6 +1123,7 @@ pub async fn task() {
                 AFSK_DONE.signal(true);
                 crate::chan::TERM_WAKE.signal(()); // the UI task's APRS unkeys now, not at its next 20 ms pass
             }
+            }
         }
     }
 }
@@ -743,21 +1172,33 @@ struct FlashPic {
     /// (Robot 36's 240 from the middle of 256).
     lines: u16,
     skip: u16,
+    /// The stored pixels' format and, for a picture to send, its palette.
+    pixels: u8,
+    palette: [u8; ferrite_core::sstv::PALETTE_LEN],
     rows: [[u8; ferrite_core::sstv::ROW_LEN]; 4],
     tag: [u16; 4],
 }
 
 impl FlashPic {
+    #[inline(never)]
     fn new(s: &ferrite_core::sstv::Send, mode: &usstv::Mode) -> FlashPic {
-        use ferrite_core::sstv::{slot_addr, Header, HEADER_LEN, LINES, TEST_CARD};
+        use ferrite_core::sstv::{palette_addr, slot_addr, Header, HEADER_LEN, LINES, PALETTE_LEN, PIXEL_INDEXED, PIXEL_RGB332, TEST_CARD};
         let mut lines = LINES as u16;
+        let mut pixels = PIXEL_RGB332;
+        let mut palette = [0xFFu8; PALETTE_LEN];
         if s.src != TEST_CARD {
             let mut h = [0xFFu8; HEADER_LEN];
-            lines = (crate::store::part_read(slot_addr(s.src), &mut h)).then(|| Header::decode(&h)).flatten().and_then(|h| h.lines).unwrap_or(LINES as u16).max(1);
+            if let Some(h) = crate::store::part_read(slot_addr(s.src), &mut h).then(|| Header::decode(&h)).flatten() {
+                lines = h.lines.unwrap_or(LINES as u16).max(1);
+                pixels = h.pixels;
+                if pixels == PIXEL_INDEXED {
+                    crate::store::part_read(palette_addr(s.src), &mut palette);
+                }
+            }
         }
         // SSTV-5.3: the picture's own middle (a 256-line one sent in Robot 36 loses 8 at each end; a 240-line one none).
         let skip = lines.saturating_sub(mode.lines) / 2;
-        FlashPic { src: s.src, call: s.call, lines, skip, rows: [[0x80; ferrite_core::sstv::ROW_LEN]; 4], tag: [u16::MAX; 4] }
+        FlashPic { src: s.src, call: s.call, lines, skip, pixels, palette, rows: [[0x80; ferrite_core::sstv::ROW_LEN]; 4], tag: [u16::MAX; 4] }
     }
 
     fn row_of(&self, y: usize) -> u16 {
@@ -799,7 +1240,15 @@ impl usstv::Picture for FlashPic {
         }
         let r = self.row_of(y);
         match self.tag.iter().position(|&t| t == r) {
-            Some(k) => usstv::color::from565(u16::from_le_bytes([self.rows[k][2 * x], self.rows[k][2 * x + 1]])),
+            Some(k) => {
+                let px = self.rows[k][x];
+                let v = match self.pixels {
+                    ferrite_core::sstv::PIXEL_INDEXED => ferrite_core::sstv::palette_rgb565(&self.palette, px).unwrap_or(0),
+                    ferrite_core::sstv::PIXEL_RGB332 => ferrite_core::sstv::rgb332_to_rgb565(px),
+                    _ => 0,
+                };
+                usstv::color::from565(v)
+            }
             None => (128, 128, 128), // not read in time: grey
         }
     }

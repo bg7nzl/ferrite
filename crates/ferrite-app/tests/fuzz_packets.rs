@@ -459,7 +459,7 @@ fn fuzz_aprs_clock() {
                 assert!(live.stations() <= ferrite_app::aprs::HEARD_MAX);
                 assert!(live.notices() as usize <= ferrite_app::aprs_live::NOTICES);
                 assert!(live.beacons_sent() as usize <= ferrite_app::aprs_live::SENT_MAX);
-                let t = live.traffic();
+                let t = live.traffic().expect("host traffic");
                 assert!(t.used() as usize <= ferrite_app::aprs_traffic::TRAFFIC_BYTES);
                 for i in 0..t.len() {
                     assert!(t.get(i).is_some(), "Traffic entry {i} of {} missing", t.len());

@@ -73,7 +73,7 @@ fn quotes_balanced(l: &str) -> bool {
 #[test]
 fn every_destination_reads_back() {
     let mut t = T::new();
-    for dest in ALL.into_iter().chain(MENU0.map(|(_, d)| d)) {
+    for dest in ALL.into_iter().chain(MENU0.iter().map(|(_, d)| *d)) {
         t.hold(Key::Exit);
         t.app.open(dest);
         t.wait(200);
@@ -122,6 +122,25 @@ fn state_and_bar_words() {
         status_line(&t.app, &t.live, &mut st);
         let st = String::from_utf8_lossy(st.as_bytes()).into_owned();
         assert!(st.contains(&std::format!(" mode={word}")), "{st}");
+    }
+}
+
+/// SAFE-8.5: a switch given up shows `clock_stuck=` by its local step name in the readback, and only when set.
+#[test]
+fn clock_stuck_readback() {
+    let t = T::new();
+    let bar = |stuck: u8| {
+        let dev = Device {
+            mcu: ferrite_core::msg::McuClock { mhz: 24, switches: 1, held_us: 0, why: 0, stuck },
+            ..Default::default()
+        };
+        let v = ui_dev(&t, &dev);
+        find(&v, "bar").to_owned()
+    };
+    assert!(!bar(0).contains("clock_stuck"), "no clock_stuck at rest: {}", bar(0));
+    for (stuck, name) in [(11, "clock.tick"), (12, "clock.autostep"), (13, "clock.crystal"), (20, "clock.autostepoff"), (250, "?")] {
+        let b = bar(stuck);
+        assert!(b.contains(&std::format!(" clock_stuck={name}")), "{stuck}: {b}");
     }
 }
 
@@ -225,7 +244,7 @@ fn setup_pages_read_back() {
         heads.push(find(&v, "setup page=").to_owned());
         t.tap(Key::Menu);
     }
-    assert_eq!(heads[0], r#"setup page=1 of=8 head="Welcome to Ferrite""#);
+    assert_eq!(heads[0], r#"setup page=1 of=8 head="Welcome to Cementite""#);
     assert_eq!(heads[1], r#"setup page=2 of=8 head="Your callsign""#);
     assert_eq!(heads[7], r#"setup page=8 of=8 head="All set""#);
     assert_eq!(id(t.app.screen()), "Home", "OK on the last page starts the radio");
@@ -408,7 +427,7 @@ fn state_names_the_theme() {
 #[test]
 fn gps_position_with_a_fix() {
     let s = Sample::new();
-    let mut app = App::new(crate::tests::set(), crate::tests::alert());
+    let mut app = App::new(crate::tests::set());
     app.open(Dest::GpsPosition);
     let dev = Device { gps: GpsState::Fix, sats: 9, ..Default::default() };
     let live = LiveAll::default();
@@ -424,6 +443,29 @@ fn gps_position_with_a_fix() {
     assert_eq!(find(&v, "near "), r#"near "" "None: # marks one here""#);
 }
 
+/// GPS-15 / FR-10: the Position UTC tile reads the unified UTC clock, never the fix report's legacy `utc_s`.
+#[test]
+fn gps_position_utc_tile_reads_the_unified_clock() {
+    let s = Sample::new();
+    let fix = s.fix().expect("sample fix");
+    assert_eq!(fix.utc_s, 18 * 3600 + 32 * 60 + 5, "the sample fix's legacy time differs from our clock");
+    let mut app = App::new(crate::tests::set());
+    app.open(Dest::GpsPosition);
+    let dev = Device { gps: GpsState::Fix, sats: 9, ..Default::default() };
+    let live = LiveAll::default();
+    app.tick(1_000, &live, &s);
+    let want = (1 * 3600 + 23 * 60 + 45) * 1000u64;
+    assert_eq!(app.manual_clock_now(want), ferrite_core::utc::ManualOutcome::Applied);
+    let v = ui_store(&app, &s, &dev, &live);
+    let utc = v.iter().find(|l| l.starts_with("row 0 \"UTC\"")).expect("UTC tile");
+    assert!(utc.ends_with("\"01:23 Z\""), "{utc}");
+    // With no unified clock the tile does not resurrect the fix report's time.
+    app.sat_clock(None, false, None);
+    let v = ui_store(&app, &s, &dev, &live);
+    let utc = v.iter().find(|l| l.starts_with("row 0 \"UTC\"")).expect("UTC tile");
+    assert!(utc.ends_with("\"--:-- Z\""), "{utc}");
+}
+
 /// APRS-40 (LINK-19): compose with no recipient shows the contact book under the To field; a service address
 /// names its format.
 #[test]
@@ -431,7 +473,7 @@ fn compose_book_and_service() {
     use crate::data::{Draft, Op};
     let s = Sample::new();
     s.call.set(Some(ferrite_ui::text::Buf::from(&b"VA7FER"[..])));
-    let mut app = App::new(crate::tests::set(), crate::tests::alert());
+    let mut app = App::new(crate::tests::set());
     app.open(Dest::Compose);
     let dev = Device::default();
     let live = LiveAll::default();
@@ -497,4 +539,20 @@ fn value_editor_says_why_greyed() {
     t.open(Dest::Value(crate::slot::Item::Step));
     let v = find(&ui(&t), "value ").to_owned();
     assert!(v.ends_with(" grey=\"VFO only\""), "{v}");
+}
+
+/// APRS-56.7: capture restarts show in every build, without printing all-zero bench fields; zero says nothing.
+#[test]
+fn capture_restarts_in_decode_readback() {
+    let t = T::new();
+    let mut dev = Device::default();
+    dev.decode[18] = 3;
+    let v = ui_dev(&t, &dev);
+    assert_eq!(find(&v, "decode"), "decode frames=0 missed=0 noise=0 fx25_failed=0 dropped=0 capture_restarts=3");
+    dev.decode[18] = 0;
+    let v = ui_dev(&t, &dev);
+    assert!(!v.iter().any(|l| l.starts_with("decode")), "{v:#?}");
+    dev.decode[0] = 1;
+    let v = ui_dev(&t, &dev);
+    assert_eq!(find(&v, "decode"), "decode frames=1 missed=0 noise=0 fx25_failed=0 dropped=0");
 }

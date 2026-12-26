@@ -1,9 +1,8 @@
 //! Renders of group D's screens (system and modes) into `target/sim/`: setup's eight pages, the Extend TX
-//! warning, the PIN, About and its pages, the key test, the link screens, FM broadcast, HF mode, the alert and
-//! the menu's groups. Each is reached the way the radio reaches it (keys, or the hook the firmware calls).
+//! warning, the PIN, About and its pages, the key test, the link screens, FM broadcast, HF mode and the menu's
+//! groups. Each is reached the way the radio reaches it (keys, or the hook the firmware calls).
 
 use ferrite_sim::fake;
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::screens::nav::Dest;
 use ferrite_app::App;
 use ferrite_core::keys::Key;
@@ -186,16 +185,11 @@ pub fn run(scale: u32) {
     s.dev.battery_mv = mv;
     leave(&mut s);
 
-    // A8, A13, A14, A15: the fixed position (a latitude half typed), SAME location codes (one being typed),
-    // the DTMF dialer with digits, and the memories.
+    // A8, A14, A15: the fixed position (a latitude half typed), the DTMF dialer with digits, and the memories.
     s.home();
     s.menu0(&[6, 9]);
     s.keys(&[D(4), D(5), D(2), D(5)]);
     s.save("position-entry");
-    s.home();
-    s.menu0(&[4, 5, 2]);
-    s.keys(&[Key::Down, Key::Menu, D(0), D(5), D(3)]);
-    s.save("location-codes");
     s.home();
     s.menu0(&[8, 5, 1]);
     s.keys(&[D(1), D(2), D(3), Key::Hash]);
@@ -236,14 +230,4 @@ pub fn run(scale: u32) {
     s.keys(&[D(0), D(0)]); // the full menu from HF options, then Status: HF keeps running underneath
     s.save("status-hf");
     s.home();
-
-    // A weather alert as in the Alert mock-up.
-    let mut a = AlertInfo::NONE;
-    a.event.set(b"Severe thunderstorm warning");
-    a.areas.set("Ottawa \u{b7} Gatineau".as_bytes());
-    a.from.set(b"Env. Canada");
-    (a.issued, a.until, a.slot, a.freq) = (14 * 60 + 28, 15 * 60 + 15, 2, 16_255_000);
-    s.app.raise_alert(&a);
-    s.run(100);
-    s.save("alert");
 }

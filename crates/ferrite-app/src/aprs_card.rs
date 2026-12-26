@@ -20,9 +20,6 @@ use crate::App;
 use ferrite_ui::text::Buf;
 use ufmt::uwrite;
 
-/// DEC-20.1: the small card's line width with no power at its right (home's `211 - 8`), in pixels.
-pub const PAGER_LINE_W: i32 = 203;
-
 /// One station row of the large card (APRS-17.2.2): call, age, and at the right the distance and bearing ("2.4 km
 /// NE") or "via digi" or nothing.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -141,7 +138,7 @@ impl App {
     /// APRS-17.2: the card's counts, since power-on and in the last hour ([`since_boot`], [`in_hour`]), and the
     /// newest station heard since power-on; the readback's `heard=` and `hour=` too.
     pub fn heard_counts(&self, data: &dyn Data) -> (u16, u16, Option<Station>) {
-        let up_s = self.now / 1000;
+        let up_s = self.now() / 1000;
         let (mut boot, mut hour) = (0u16, 0u16);
         // PWR-26.13: from RAM: the counts and the newest call and age need none of the stored details
         for s in (0..data.stations()).filter_map(|i| data.station_ram(i)) {
@@ -156,9 +153,6 @@ impl App {
     pub fn aprs_priority(&self) -> Option<(&'static str, bool)> {
         self.aprs_shared()?;
         let ab = self.settings().aprs_share != 0;
-        if self.pager_on() && !ab {
-            return Some(("Pager first", false)); // DEC-20.1: C's own name for it
-        }
         Some((crate::settings::APRS_SHARE[ab as usize], ab))
     }
 
@@ -215,15 +209,6 @@ impl App {
                 let (sent, heard) = data.kiss_counts();
                 let _ = uwrite!(line, "Sent {} \u{b7} Heard {}", sent, heard);
             }
-            Holder::Pager => {
-                // DEC-20.1: the pages since power-on; the newest one (its text only on the large card: the store)
-                if self.pages_boot == 0 {
-                    right.set(b"No pages yet");
-                } else {
-                    let _ = uwrite!(right, "{} page{}", self.pages_boot, if self.pages_boot == 1 { "" } else { "s" });
-                }
-                self.page_line(data, large, &mut line);
-            }
             Holder::Beacon => {
                 right = soon;
                 (countdown, right_warn) = (timed, next_warn);
@@ -247,10 +232,10 @@ impl App {
         }
         // The large card's rows (APRS-17.2.2 – APRS-17.2.5).
         let nofix = fix.is_none();
-        let up_s = self.now / 1000;
+        let up_s = self.now() / 1000;
         let mut rows = [Row::default(); 3];
         let mut rows_n = 0u8;
-        let rows_of = if large && holder != Holder::Pager { data.stations().min(3) } else { 0 };
+        let rows_of = if large { data.stations().min(3) } else { 0 };
         for s in (0..rows_of).filter_map(|i| data.station(i)).take_while(|s| since_boot(s, up_s)) {
             let r = &mut rows[rows_n as usize];
             r.call = s.call;
@@ -268,7 +253,7 @@ impl App {
         }
         // APRS-17.2.4: unread messages, the newest one's sender
         let (mut unread, mut unread_from) = (0u16, Buf::<10>::new());
-        let msgs_of = if large && holder != Holder::Pager { data.messages().min(32) } else { 0 };
+        let msgs_of = if large { data.messages().min(32) } else { 0 };
         for m in (0..msgs_of).filter_map(|i| data.message(i)).filter(|m| m.inbound && m.state == MsgState::Unread) {
             if unread == 0 {
                 unread_from = m.peer;
@@ -277,7 +262,7 @@ impl App {
         }
         // APRS-17.2.3: our last beacon this power-on and who repeated it
         let mut fate = Buf::<40>::new();
-        let mut fate_warn = large && data.beacon_sent(0).filter(|_| data.beacons_sent() > 0).is_some_and(|b| fate_text(&b, &mut fate));
+        let fate_warn = large && data.beacon_sent(0).filter(|_| data.beacons_sent() > 0).is_some_and(|b| fate_text(&b, &mut fate));
         let mut bottom_warn = st.waiting;
         let mut fix_note = nofix;
         if holder == Holder::Kiss {
@@ -287,27 +272,7 @@ impl App {
             bottom.set(b"Beacon: no fix");
             (bottom_warn, fix_note) = (true, false);
         }
-        let mut power = ["LOW", "MID", "HIGH"][self.aprs_cfg().power as usize % 3];
-        if holder == Holder::Pager {
-            // DEC-20.1: nothing is sent, so no power; the bottom line is the capcode filter, the badge's pages
-            power = "";
-            (bottom_warn, fix_note) = (false, false);
-            bottom.clear();
-            match self.set.pocsag_cap {
-                0 if self.set.pocsag_named => bottom.set(b"Named capcodes"), // DEC-24.2
-                0 => bottom.set(b"Every capcode"),
-                c => {
-                    let _ = uwrite!(bottom, "Capcode {}", c);
-                }
-            }
-            (unread, unread_from) = (self.pages_unread as u16, Buf::new());
-            // DEC-20.1: the large card's third row counts the pages hidden (DEC-4.2, DEC-4.3)
-            fate.clear();
-            fate_warn = false;
-            if self.pages_hidden > 0 {
-                let _ = uwrite!(fate, "{} hidden: empty or repeats", self.pages_hidden);
-            }
-        }
+        let power = ["LOW", "MID", "HIGH"][self.aprs_cfg().power as usize % 3];
         let next_timed = timed || next.as_bytes() == b"soon";
         Some(AprsCard {
             holder,
@@ -333,42 +298,6 @@ impl App {
             nofix,
             fix_note,
         })
-    }
-
-    /// DEC-20.1: the pager card's line: the newest page's capcode and age, and on the large card its text. The small
-    /// card adds the pages hidden (" · 12 hidden") where it fits; before any page shown, "Listening · 12 hidden".
-    fn page_line(&self, data: &dyn Data, large: bool, line: &mut Buf<48>) {
-        let hidden = if large { 0 } else { self.pages_hidden };
-        if self.pages_boot == 0 {
-            if hidden == 0 {
-                line.set(b"Listening for pages");
-            } else {
-                let _ = uwrite!(line, "Listening \u{b7} {} hidden", hidden);
-            }
-            return;
-        }
-        let (cap, at) = self.last_page;
-        let mut a = Buf::<12>::new();
-        age_text(self.now.wrapping_sub(at) / 1000, &mut a);
-        // DEC-24.1: a named capcode's name in its place
-        let _ = if self.last_page_name.is_empty() {
-            uwrite!(line, "{} \u{b7} {}", cap, Txt(a.as_bytes()))
-        } else {
-            uwrite!(line, "{} \u{b7} {}", Txt(self.last_page_name.as_bytes()), Txt(a.as_bytes()))
-        };
-        if hidden > 0 {
-            let mut l = *line;
-            let _ = uwrite!(l, " \u{b7} {} hidden", hidden);
-            if ferrite_ui::gfx::text4_width(l.as_bytes(), &ferrite_ui::assets::UI_12) <= PAGER_LINE_W {
-                *line = l;
-            }
-        }
-        if large {
-            let n = data.events().min(64);
-            if let Some(e) = (0..n).filter_map(|i| data.event(i)).find(|e| e.src == crate::data::Src::Pocsag && e.id == cap && !e.is_part()) {
-                let _ = uwrite!(line, ": {}", Txt(e.text.as_bytes()));
-            }
-        }
     }
 
     /// APRS-17.10: "Nothing since power-on" while the heard list holds only stations from before it, else "Nothing

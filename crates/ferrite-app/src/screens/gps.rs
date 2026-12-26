@@ -336,10 +336,13 @@ fn tile_value(app: &App, f: Fix, dev: &Device, what: u8) -> Buf<40> {
             Some(m) => hhmm(m as u32 * 60, h12, &mut v),
             None => v.set(b"--:--"),
         },
-        _ => {
-            hhmm(f.utc_s, false, &mut v);
-            v.push(b" Z");
-        }
+        _ => match app.utc_ms_now() {
+            Some(ms) => {
+                hhmm((ms / 1000 % 86_400) as u32, false, &mut v);
+                v.push(b" Z");
+            }
+            None => v.set(b"--:-- Z"),
+        },
     }
     v
 }

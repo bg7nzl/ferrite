@@ -5,11 +5,9 @@
 //! - `bk rxaf`: REG_2B bits 10:8 written after every FM tune (`tune_finish`), so the override outlives watch hops,
 //!   Battery Save's wakes and every retune; a key-up's `flat`/`data` restore puts REG_2B back as it found it and the
 //!   unkey's retune writes the override again.
-//! - `fsk rx`: the modem set up on the chip that has the active slot, again whenever that chip retunes or wakes
-//!   (as SAME's, which stands aside meanwhile, as does the pager); it takes the chip from a decoder on the owner
-//!   table (TX-49.3: DTMF detection's off, or SAME's or the pager's modem), and gives it back at `fsk off`. Each
-//!   tick reads the flags: a sync starts a frame, FIFO almost full gives 4 words, done the rest, the chip's CRC
-//!   verdict, and receive on again.
+//! - `fsk rx`: the modem set up on the chip that has the active slot, again whenever that chip retunes or wakes; it
+//!   takes the chip on the owner table (TX-49.3), and gives it back at `fsk off`. Each tick reads the flags: a sync
+//!   starts a frame, FIFO almost full gives 4 words, done the rest, the chip's CRC verdict, and receive on again.
 //! - `fsk tx`: armed for the next PTT key-up (a data key-up, as `txtest`), only with Dry TX on; the keyed chip goes
 //!   to tone transmit and sends the frames back to back, the next loaded at each transmit-done flag (the keyed
 //!   tick), then holds the silent carrier until the release.
@@ -129,7 +127,7 @@ impl Radio {
     }
 
     /// The run ended: a receiving chip's modem off and its slot retuned as normal (a sending one stops sending,
-    /// keyed until the release); SAME and the pager set their modems up again where they want them.
+    /// keyed until the release).
     fn fsk_stop(&mut self) {
         let Some(run) = self.fsk.take() else { return };
         if let Some(n) = run.chip.filter(|&n| self.has(n)) {
@@ -148,14 +146,9 @@ impl Radio {
                 }
             }
         }
-        (self.same.chip, self.same.at) = (None, None);
-        if let Some(n) = self.own.chip_of(Use::Same) {
-            self.own.again(n, Use::Same);
-        }
-        self.pager_after_fsk();
     }
 
-    /// TERM-43 `fsk rx`, each tick in SAME's place: set up on the active slot's chip after any retune, then its flags.
+    /// TERM-43 `fsk rx`, each tick: set up on the active slot's chip after any retune, then its flags.
     pub(super) fn fsk_tick(&mut self) {
         let Some(mut run) = self.fsk.take() else { return };
         if run.tx.is_none() {

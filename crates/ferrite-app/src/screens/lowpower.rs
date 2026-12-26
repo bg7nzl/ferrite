@@ -142,7 +142,7 @@ pub(crate) fn render(app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelSt
     // RX: the S-meter's text and 8 blocks; TX: the time keyed; else Quiet and empty blocks.
     let rssi = live.slots[a as usize].rssi;
     let lit = if rx { ((w::meter_level(rssi) as u32 * BLOCKS as u32).div_ceil(w::METER_SEGS as u32)) as i32 } else { 0 };
-    let secs = if keyed { app.now.wrapping_sub(app.radio.t0) / 1000 } else { 0 };
+    let secs = if keyed { app.now().wrapping_sub(app.radio.t0) / 1000 } else { 0 };
     // the S text as well as the blocks: S7 and S8 can light the same blocks
     let st = if rx { w::s_text(rssi) } else { Buf::new() };
     if app.dirty(R_SUB, Mix::new().h(&keyed).h(&rx).h(&lit).h(&secs).b(st.as_bytes()).get()) || drew {
@@ -176,7 +176,7 @@ pub(crate) fn render(app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelSt
     let mut heard = Buf::<32>::new();
     let (slot, _, to, peak) = app.last_rx;
     if slot == a && to != 0 && !rx && !keyed {
-        let ago = app.now.wrapping_sub(to) / 1000;
+        let ago = app.now().wrapping_sub(to) / 1000;
         let (n, unit) = match ago {
             0..=59 => (ago, " s"),
             60..=3599 => (ago / 60, " min"),

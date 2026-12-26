@@ -378,3 +378,32 @@ fn agc_override_by_mode() {
     assert_eq!(w[2], vec![0x28, 0, 0], "FM AGC on");
     assert_eq!(w[5], vec![0x48, 1, 12], "AM_AGC_OVERRIDE, fixed index 12");
 }
+
+/// HF-19 (decision 351): the patch is the driver's to track, not the mode's. On black (build bbf98b6) the SSB patch
+/// streamed, then AM, chip 1 (28.4 MHz, the SI4732 powered down) and back to USB at 28.4 ran with no load. Every
+/// power-up or power-down clears it; only a whole patch after an SSB power-up sets it.
+#[test]
+fn patch_gone_with_every_power_up() {
+    let mut si = Si4732::new(chip(0, 0, None), ADDR);
+    let mut d = MockDelay::default();
+    assert!(!si.patched(), "new: no patch");
+    si.power_up_start(Mode::Ssb).unwrap();
+    assert!(!si.patched(), "up in SSB, the patch not sent yet");
+    si.patch_done();
+    assert!(si.patched(), "SSB with the patch in");
+    // SSB to AM (HF-19: a change to AM powers the chip up again without it)
+    si.power_down(&mut d).unwrap();
+    si.power_up_start(Mode::Am).unwrap();
+    assert!(!si.patched(), "AM: no patch");
+    si.patch_done();
+    assert!(!si.patched(), "a patch can't be marked in AM");
+    // chip 1 (the SI4732 down), then back to USB on it: a load
+    si.power_down(&mut d).unwrap();
+    assert!(!si.patched());
+    si.power_up_start(Mode::Ssb).unwrap();
+    assert!(!si.patched(), "back on a sideband: the patch to stream again");
+    // a power-up in SSB straight over SSB (no power-down first) clears it too
+    si.patch_done();
+    si.power_up_start(Mode::Ssb).unwrap();
+    assert!(!si.patched());
+}

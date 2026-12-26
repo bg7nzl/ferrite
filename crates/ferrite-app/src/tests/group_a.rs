@@ -32,7 +32,7 @@ impl T {
 /// frequency and settings, and the active slot, watch and Battery Save, must all reach the Radio task.
 #[test]
 fn start_up_sends_every_slot_whole() {
-    let mut app = App::new(crate::tests::set(), crate::tests::alert());
+    let mut app = App::new(crate::tests::set());
     let mut v = Vec::new();
     while let Some(c) = app.pop_cmd() {
         v.push(c);
@@ -461,7 +461,7 @@ fn text_entry_callsign_and_save_name() {
     assert_eq!(t.app.callsign(), b"A7", "the callsign is untouched");
 }
 
-/// VFO-9, CHAN-22, KEY-23: hold 9 saves the VFO as a channel at the first free number; below 64 MHz it can't.
+/// VFO-9, CHAN-22, KEY-23, CHAN-26.4: hold 9 saves the VFO as a channel at the first free number; a 6 m repeater too.
 #[test]
 fn save_as_channel() {
     let mut t = T::new();
@@ -480,13 +480,16 @@ fn save_as_channel() {
     let [ChanWrite::Put { ch, from: None }] = w[..] else { panic!("{w:?}") };
     assert_eq!((ch.num, ch.rx, ch.name(), ch.zone), (2, mhz(146) + 52_000, &b"P"[..], 0));
     assert!(!t.app.slot(0).on_channel(), "stays on the VFO");
-    // 6 m: refused
-    t.digits("52*525");
-    t.tap(Key::Menu);
+    // 6 m (CHAN-26.4): saved too, with the VFO's shift (1 MHz down, VFO-26.1)
+    t.app.slots[0].vfo = mhz(53) + 15_000;
+    t.app.slots[0].cfg.offset = -100_000;
     t.hold(Key::Digit(9));
+    assert!(matches!(t.app.screen(), Screen::Save(_)), "{:?}", t.app.screen());
     t.tap(Key::Up);
     t.tap(Key::Menu);
-    assert!(t.writes().is_empty());
+    let w = t.writes();
+    let [ChanWrite::Put { ch, .. }] = w[..] else { panic!("{w:?}") };
+    assert_eq!((ch.rx, ch.cfg.tx_of(ch.rx)), (mhz(53) + 15_000, mhz(52) + 15_000));
 }
 
 /// MENU-10: Add repeater asks frequency, shift and tone, and ends in the channel editor.
@@ -907,6 +910,98 @@ fn frequency_redrawn_in_place_matches_a_full_redraw() {
 }
 
 
+/// HOME-11: a nested banded name clips to its own rectangle when a whole card redraws: a scrolled v3 name leaves
+/// nothing in the card's margins that the later per-region frames never repaint.
+#[test]
+fn scrolled_v3_name_card_redraw_matches_fresh_redraw() {
+    use crate::chan::{Channel, ChannelStore, Name, ZoneId};
+    use ferrite_core::name::{GlyphRef, NameRef};
+
+    struct V3Store {
+        ch: Channel,
+        glyphs: Vec<GlyphRef>,
+    }
+    impl ChannelStore for V3Store {
+        fn zones(&self) -> ZoneId {
+            1
+        }
+        fn zone_name(&self, z: ZoneId) -> Option<Name> {
+            (z == 0).then(|| Name::from(b"Local".as_slice()))
+        }
+        fn zone_len(&self, z: ZoneId) -> u16 {
+            (z == 0) as u16
+        }
+        fn zone_at(&self, z: ZoneId, i: u16) -> Option<Channel> {
+            (z == 0 && i == 0).then_some(self.ch)
+        }
+        fn count(&self) -> u16 {
+            1
+        }
+        fn name_valid(&self, r: &NameRef) -> bool {
+            r.crc == 0xABCD
+        }
+        fn name_glyph(&self, r: &NameRef, i: u16, out: &mut GlyphRef) -> bool {
+            if i >= r.glyphs {
+                return false;
+            }
+            match self.glyphs.get(i as usize) {
+                Some(g) => {
+                    *out = *g;
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+    let r = NameRef { off: 32, raw_len: 20, glyphs: 20, flags: 0, crc: 0xABCD };
+    let glyph = GlyphRef { id: b'W' as u16, adv26: 15, adv22: 12, adv12: 7, flags: GlyphRef::BUILTIN };
+    let st = V3Store {
+        ch: Channel { num: 0, zone: 0, rx: 14_652_000, name: r.to_bytes(), cfg: Default::default(), flags: 0, tones: 0 },
+        glyphs: std::vec![glyph; 20],
+    };
+    assert!(crate::name_draw::width(&st.ch, &st, ferrite_core::name::SIZE_26) > 211, "picks 22 px");
+    assert!(crate::name_draw::width(&st.ch, &st, ferrite_core::name::SIZE_22) > 211, "scrolls at 22 px");
+    let mut t = T::new();
+    t.app.set_channel(0, 0, 0, &st);
+    let dev = Device { clock_min: Some(14 * 60 + 32), gps: GpsState::Fix, battery_pct: 80, ..Default::default() };
+    let tap = |t: &mut T| {
+        t.app.key_down(Key::Slot, t.t, &st);
+        t.app.tick(t.t + 100, &t.live, &st);
+        t.app.key_up(Key::Slot, t.t + 100, &st);
+        t.t += 150;
+        t.app.tick(t.t, &t.live, &st);
+    };
+    let wait = |t: &mut T, ms: u32| {
+        let end = t.t + ms;
+        while t.t < end {
+            t.t += 100;
+            t.app.tick(t.t, &t.live, &st);
+        }
+    };
+    let mut fb = FrameBuffer::new();
+    wait(&mut t, 100);
+    t.app.render(&mut fb, &t.live, &dev, &st);
+    wait(&mut t, 1400);
+    assert!(t.app.now() > 2100, "shift > 0");
+    for _ in 0..3 {
+        tap(&mut t);
+        t.app.render(&mut fb, &t.live, &dev, &st);
+    }
+    assert_eq!(t.app.active(), 0, "back on A, the big card");
+    for _ in 0..3 {
+        wait(&mut t, 200);
+        t.app.render(&mut fb, &t.live, &dev, &st);
+    }
+    let mut want = FrameBuffer::new();
+    t.app.redraw_all();
+    t.app.render(&mut want, &t.live, &dev, &st);
+    for y in 0..320 {
+        for x in 0..240 {
+            assert_eq!(fb.at(x, y), want.at(x, y), "stale pixel at {x},{y}");
+        }
+    }
+}
+
 /// HOME-11: home's redraws stay cheap on the radio's bus (each pixel written costs bus time): a slot change writes
 /// at most 1.7 screens' worth, a V/M change half a screen. Oct 12, 2026: 3.2 screens (five passes over the cards)
 /// took about 470 ms on the radio.
@@ -975,4 +1070,464 @@ fn vfo_fm_kept_across_slot_switch() {
     t.tap(Key::VfoMem);
     t.tap(Key::VfoMem);
     assert_eq!(mode(&t), (0, false), "still FM after V/M twice");
+}
+
+
+mod chanutf {
+    use super::super::*;
+
+
+    use crate::chan::{Channel, ChannelStore, Name, ZoneId};
+    use crate::screens::activity::Hit;
+    use crate::screens::browse::{Browse, Mode, PICKER};
+    use crate::screens::chedit::ChEdit;
+    use crate::screens::lists::Cursor;
+    use crate::screens::scan::Scan;
+    use crate::screens::shared::GAP;
+    use ferrite_core::name::{GlyphBuf, GlyphRef, NameRef, SIZE_12, SIZE_22, SIZE_26};
+    use ferrite_ui::assets::UI_12;
+    use ferrite_ui::gfx::{text4_width, BLUE_FG, SURFACE};
+
+    /// A v3 name whose glyphs are all built-in `W`s, with an optional packed last glyph.
+    struct NameStore {
+        chans: Vec<Channel>,
+        glyphs: Vec<GlyphRef>,
+        packed_last: bool,
+        /// `name_valid` calls per channel (identified by its pointer's `off`).
+        valid_reads: Vec<std::cell::Cell<u32>>,
+        /// Store reads (`zone_len`/`zone_at`/`zone_name`), to see whether a frame was gated.
+        store_reads: std::cell::Cell<u32>,
+    }
+
+    impl NameStore {
+        fn new(chans: Vec<Channel>, n: u16, packed_last: bool) -> Self {
+            let mut glyphs = Vec::new();
+            for i in 0..n {
+                if packed_last && i + 1 == n {
+                    glyphs.push(GlyphRef { id: 1, adv26: 16, adv22: 13, adv12: 7, flags: 0 });
+                } else {
+                    glyphs.push(GlyphRef { id: 'W' as u16, adv26: 16, adv22: 13, adv12: 7, flags: GlyphRef::BUILTIN });
+                }
+            }
+            let valid_reads = chans.iter().map(|_| std::cell::Cell::new(0)).collect();
+            NameStore { chans, glyphs, packed_last, valid_reads, store_reads: std::cell::Cell::new(0) }
+        }
+
+        fn channel_index(&self, r: &NameRef) -> Option<usize> {
+            self.chans.iter().position(|c| NameRef::from_bytes(&c.name).is_some_and(|cr| cr.off == r.off))
+        }
+    }
+
+    impl ChannelStore for NameStore {
+        fn zones(&self) -> ZoneId {
+            1
+        }
+        fn zone_name(&self, z: ZoneId) -> Option<Name> {
+            self.store_reads.set(self.store_reads.get() + 1);
+            (z == 0).then(|| Name::from(b"Local".as_slice()))
+        }
+        fn zone_len(&self, z: ZoneId) -> u16 {
+            self.store_reads.set(self.store_reads.get() + 1);
+            if z == 0 {
+                self.chans.len() as u16
+            } else {
+                0
+            }
+        }
+        fn zone_at(&self, z: ZoneId, i: u16) -> Option<Channel> {
+            self.store_reads.set(self.store_reads.get() + 1);
+            if z == 0 {
+                self.chans.get(i as usize).copied()
+            } else {
+                None
+            }
+        }
+        fn count(&self) -> u16 {
+            self.chans.len() as u16
+        }
+        fn name_valid(&self, r: &NameRef) -> bool {
+            if let Some(i) = self.channel_index(r) {
+                let c = &self.valid_reads[i];
+                c.set(c.get() + 1);
+            }
+            r.crc == 0xABCD
+        }
+        fn name_glyph(&self, r: &NameRef, i: u16, out: &mut GlyphRef) -> bool {
+            if i >= r.glyphs {
+                return false;
+            }
+            match self.glyphs.get(i as usize) {
+                Some(g) => {
+                    *out = *g;
+                    true
+                }
+                None => false,
+            }
+        }
+        fn glyph(&self, id: u16, _size: u8, out: &mut GlyphBuf) -> bool {
+            if !self.packed_last || id != 1 {
+                return false;
+            }
+            *out = GlyphBuf::new();
+            out.w = 2;
+            out.h = 1;
+            out.len = 1;
+            out.bits[0] = 0x41;
+            true
+        }
+    }
+
+    fn channel_with_glyphs(num: u16, zone: ZoneId, rx: u32, n: u16) -> Channel {
+        let r = NameRef { off: 32 + num as u32 * 16, raw_len: n, glyphs: n, flags: 0, crc: 0xABCD };
+        Channel { num, zone, rx, name: r.to_bytes(), cfg: Default::default(), flags: 0, tones: 0 }
+    }
+
+    fn dev() -> Device {
+        Device { clock_min: Some(14 * 60 + 32), gps: GpsState::Fix, battery_pct: 80, ..Default::default() }
+    }
+
+    /// One frame at `now`: does the tick the platform does, then the render.
+    fn app_frame(t: &mut T, fb: &mut FrameBuffer, st: &impl ChannelStore, now: u32) {
+        t.t = now;
+        t.app.tick(now, &t.live, st);
+        t.app.render(fb, &t.live, &dev(), st);
+    }
+
+    fn diff(fb: &FrameBuffer, before: &[u16], x0: i32, x1: i32, y0: i32, y1: i32) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if fb.at(x, y) != before[(y * 240 + x) as usize] {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn snapshot(fb: &FrameBuffer) -> Vec<u16> {
+        fb.px.clone()
+    }
+
+    /// CHANUTF-5: a name that fits does not scroll: its offset stays 0 and two consecutive frames do not redraw
+    /// the name's region.
+    #[test]
+    fn chanutf_5_fitting_name_does_not_scroll() {
+        let mut t = T::new();
+        t.tap(Key::VfoMem); // slot A on "Calling", which fits at 26 px
+        let mut fb = FrameBuffer::new();
+        t.wait(100);
+        t.render(&mut fb);
+        let name_rows = (25 + 29)..(25 + 60); // big card A's name band
+        let before = snapshot(&fb);
+        fb.writes.iter_mut().for_each(|w| *w = 0);
+        t.wait(1500);
+        t.render(&mut fb);
+        for y in name_rows.clone() {
+            for x in 15..226 {
+                assert_eq!(fb.writes[(y * 240 + x) as usize], 0, "fitting name redrew at {x},{y}");
+                assert_eq!(fb.at(x, y), before[(y * 240 + x) as usize], "fitting name moved at {x},{y}");
+            }
+        }
+    }
+
+    /// CHANUTF-6: a long name scrolls at 22 px on the big card, its last glyph comes into view, and the loop seam
+    /// moves by no more than an ordinary frame step.
+    #[test]
+    fn chanutf_6_big_card_scrolls_tail_and_seamless_loop() {
+        let n = 20;
+        let st = NameStore::new(std::vec![channel_with_glyphs(0, 0, 14_652_000, n)], n, true);
+        let ch = st.chans[0];
+        assert!(crate::name_draw::width(&ch, &st, SIZE_26) > 211, "26 px does not fit");
+        let total = crate::name_draw::width(&ch, &st, SIZE_22);
+        assert!(total > 211, "22 px does not fit either: {total}");
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        let mut fb = FrameBuffer::new();
+        let start = 1000;
+        app_frame(&mut t, &mut fb, &st, start);
+        // At the hold the packed last glyph is at x 223..224, row 77 (baseline); (213, 77) is background.
+        assert_eq!(fb.at(213, 77), SURFACE, "hold: before the tail reaches the box");
+        let period = total + GAP;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = 700 + period_ms;
+        // Ordinary 16 ms frame steps in the travel: the name starts at the box's left edge and moves left;
+        // the max change is one glyph step at full box width.
+        let base = start + 700;
+        app_frame(&mut t, &mut fb, &st, base);
+        let mut before = snapshot(&fb);
+        let mut ordinary = 0;
+        for k in 1..=60 {
+            app_frame(&mut t, &mut fb, &st, base + k * 16);
+            ordinary = ordinary.max(diff(&fb, &before, 15, 226, 54, 85));
+            before = snapshot(&fb);
+        }
+        assert!(ordinary > 0, "ordinary frames move the name");
+        // Across the seam: the frame just before the cycle ends, then the cycle's first frame (16 ms later).
+        app_frame(&mut t, &mut fb, &st, start + cycle - 16);
+        before = snapshot(&fb);
+        app_frame(&mut t, &mut fb, &st, start + cycle);
+        let seam = diff(&fb, &before, 15, 226, 54, 85);
+        assert!(seam <= ordinary, "seam changed {seam} px, ordinary frame step {ordinary} px");
+        // The tail comes into view: shift = total - 211 = 49 at the next cycle's
+        // start + cycle + 700 + 1634 (floor(1634 * 30 / 1000) = 49).
+        app_frame(&mut t, &mut fb, &st, start + cycle + 700 + 1634);
+        assert_ne!(fb.at(213, 77), SURFACE, "scrolled: the last glyph is visible");
+        assert_ne!(fb.at(214, 77), SURFACE, "scrolled: the last glyph is visible");
+    }
+
+    /// CHANUTF-10: only the current card or selected row scrolls; side cards, toasts and scan hits stay truncated.
+    #[test]
+    fn chanutf_10_only_current_card_or_row_scrolls() {
+        // Home: A's big card scrolls; B's side card stays put (truncated, no scroll).
+        let n = 17;
+        let st = NameStore::new(
+            std::vec![channel_with_glyphs(0, 0, 14_652_000, n), channel_with_glyphs(1, 0, 44_600_000, n)],
+            n,
+            true,
+        );
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        t.app.set_channel(1, 0, 1, &st);
+        let mut fb = FrameBuffer::new();
+        let start = 1000;
+        app_frame(&mut t, &mut fb, &st, start);
+        let big_before = snapshot(&fb);
+        let side_rows = 155 + 25..155 + 49; // slot B's compact name band
+        app_frame(&mut t, &mut fb, &st, start + 700 + 1000);
+        assert!(diff(&fb, &big_before, 15, 226, 54, 85) > 0, "the big card scrolls");
+        assert_eq!(diff(&fb, &big_before, 15, 165, side_rows.start, side_rows.end), 0, "the side card stays truncated");
+
+        // Toast: a long body is cut to the bar, not scrolled.
+        let now = start + 700 + 1000;
+        t.app.show_toast(b"Channel", b"WWWWWWWWWWWWWWWWWWWWWWWWWWW", false);
+        app_frame(&mut t, &mut fb, &st, now + 10);
+        let toast_before = snapshot(&fb);
+        assert!(count_px(&fb, 300, 320, |c| c != BG) > 20, "the toast drew");
+        app_frame(&mut t, &mut fb, &st, now + 510);
+        assert_eq!(diff(&fb, &toast_before, 0, 240, 300, 320), 0, "the toast does not scroll");
+
+        // Scan hit list: a v3 hit shows the truncated `?` inline, not a scrolling name.
+        let st1 = NameStore::new(std::vec![channel_with_glyphs(0, 0, 14_652_000, n)], n, true);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st1);
+        let now = 2000;
+        t.app.tick(now, &t.live, &st1);
+        t.app.radio.hits[0] = Hit::new(st1.chans[0].rx, now, -80);
+        t.app.screen = Screen::Scan(Scan { slot: 0, list: true, sel: 0 });
+        let mut fb = FrameBuffer::new();
+        t.app.render(&mut fb, &t.live, &dev(), &st1);
+        assert!(count_px(&fb, 41, 64, |c| c != BG) > 0, "the hit row drew");
+        let hit_before = snapshot(&fb);
+        app_frame(&mut t, &mut fb, &st1, now + 800);
+        assert_eq!(diff(&fb, &hit_before, 0, 240, 41, 64), 0, "the scan hit row does not scroll");
+
+        // Channel browser: the selected row scrolls at 12 px; its truncated title is not static.
+        let n = 40;
+        let chans: Vec<Channel> = (0..12u16).map(|i| channel_with_glyphs(i, 0, 14_652_000 + i as u32 * 25_000, n)).collect();
+        let st2 = NameStore::new(chans, n, false);
+        let ch = st2.chans[0];
+        assert_eq!(crate::name_draw::width(&ch, &st2, SIZE_12), 40 * 7);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st2);
+        t.app.screen = Screen::Browse(Browse { view: 0, zone: 0, cur: Cursor { sel: 0, top: 0 }, mode: Mode::List });
+        let mut fb = FrameBuffer::new();
+        let start = 1000;
+        app_frame(&mut t, &mut fb, &st2, start);
+        let row_before = snapshot(&fb);
+        fb.writes.iter_mut().for_each(|w| *w = 0);
+        app_frame(&mut t, &mut fb, &st2, start + 700 + 1000);
+        assert!(diff(&fb, &row_before, 0, 240, 41, 41 + 32) > 0, "the selected row scrolls");
+        // The selected row redraws its own cue segment; the full cue bar below it and every other row stay
+        // untouched (no whole-cue redraw, no other row redraw).
+        let sel_end = 41 + 32;
+        let page_end = 41 + 8 * 32;
+        let mut cue_below = 0;
+        let mut other_rows = 0;
+        for y in sel_end..page_end {
+            for x in 0..240 {
+                let w = fb.writes[(y * 240 + x) as usize];
+                if x >= 236 {
+                    cue_below += w;
+                }
+                other_rows += w;
+            }
+        }
+        assert_eq!(cue_below, 0, "the cue bar below the selected row is not redrawn");
+        assert_eq!(other_rows, 0, "other rows are not redrawn");
+    }
+
+    /// CHANUTF-10: the scroll-row flag is decided afresh each frame; leaving the scrolling row for PICKER or an
+    /// empty view clears it, and a still empty view is gated (no store reads).
+    #[test]
+    fn chanutf_scroll_row_flag_clears_on_empty_view() {
+        let n = 40;
+        let st = NameStore::new(std::vec![channel_with_glyphs(0, 0, 14_652_000, n)], n, false);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        t.app.screen = Screen::Browse(Browse { view: 0, zone: 0, cur: Cursor { sel: 0, top: 0 }, mode: Mode::List });
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 1000);
+        assert_ne!(t.app.bits & crate::SCROLL_ROW, 0, "a selected wide row sets the flag");
+        app_frame(&mut t, &mut fb, &st, 1016);
+        assert_ne!(t.app.bits & crate::SCROLL_ROW, 0, "the next frame keeps it while scrolling");
+        t.app.screen = Screen::Browse(Browse { view: PICKER, zone: 0, cur: Cursor::default(), mode: Mode::List });
+        app_frame(&mut t, &mut fb, &st, 1032);
+        assert_eq!(t.app.bits & crate::SCROLL_ROW, 0, "PICKER clears the flag");
+        t.app.screen = Screen::Browse(Browse { view: 0, zone: 1, cur: Cursor::default(), mode: Mode::List });
+        app_frame(&mut t, &mut fb, &st, 1048);
+        assert_eq!(t.app.bits & crate::SCROLL_ROW, 0, "an empty view leaves the flag clear");
+        st.store_reads.set(0);
+        app_frame(&mut t, &mut fb, &st, 1064);
+        assert_eq!(st.store_reads.get(), 0, "a still empty view is gated: no store reads");
+    }
+
+    /// CHANUTF: the firmware asks whether a name was scrolling in the last frame to bring the UI frame interval
+    /// back to 50 ms: a fitting name is not scrolling, a wide big-card name is, and another screen clears it.
+    #[test]
+    fn chanutf_name_scrolling_flag_follows_the_frame() {
+        let mut t = T::new();
+        t.tap(Key::VfoMem); // slot A on "Calling", which fits at 26 px
+        let mut fb = FrameBuffer::new();
+        t.render(&mut fb);
+        assert!(!t.app.name_scrolling(), "a fitting name is not scrolling");
+
+        let n = 20;
+        let st = NameStore::new(std::vec![channel_with_glyphs(0, 0, 14_652_000, n)], n, true);
+        let ch = st.chans[0];
+        assert!(crate::name_draw::width(&ch, &st, SIZE_22) > 211, "the name scrolls at 22 px");
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 1000);
+        assert!(t.app.name_scrolling(), "a wide big-card name is scrolling");
+        app_frame(&mut t, &mut fb, &st, 1016);
+        assert!(t.app.name_scrolling(), "the next frame keeps it scrolling");
+        t.app.open(crate::screens::nav::Dest::Advanced);
+        app_frame(&mut t, &mut fb, &st, 1032);
+        assert!(!t.app.name_scrolling(), "a screen that does not scroll clears it");
+        app_frame(&mut t, &mut fb, &st, 1048);
+        assert!(!t.app.name_scrolling(), "and stays clear");
+    }
+
+    /// CHANUTF-10: on HomeC's three equal cards only the active card measures its name; a side card just draws
+    /// its v3 name (one `name_valid` read, not two).
+    #[test]
+    fn chanutf_homec_side_cards_read_the_name_once_a_frame() {
+        let n = 20;
+        let st = NameStore::new(
+            std::vec![
+                channel_with_glyphs(0, 0, 14_652_000, n),
+                channel_with_glyphs(1, 0, 44_600_000, n),
+                channel_with_glyphs(2, 0, 14_694_000, n),
+            ],
+            n,
+            false,
+        );
+        let mut t = T::new();
+        for s in 0..3u8 {
+            t.app.set_channel(s, 0, s as u16, &st);
+        }
+        t.app.set_layout(2);
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 1000); // settle the screen
+        st.valid_reads.iter().for_each(|c| c.set(0));
+        t.app.drawn.hash.fill(0); // one ordinary frame that redraws all three cards
+        app_frame(&mut t, &mut fb, &st, 1016);
+        let reads: Vec<u32> = st.valid_reads.iter().map(|c| c.get()).collect();
+        assert_eq!(reads[0], 2, "the active card measures and draws its name: {reads:?}");
+        assert_eq!(reads[1], 1, "side card B only draws its name: {reads:?}");
+        assert_eq!(reads[2], 1, "side card C only draws its name: {reads:?}");
+    }
+
+    /// CHANUTF-5: ChEdit measures the name with the same width as the box it draws into (`field_box_channel`):
+    /// a name that fits the box does not scroll and its band does not redraw.
+    #[test]
+    fn chanutf_chedit_fitting_name_does_not_scroll() {
+        let vx = 7 + 14 + text4_width(b"Name", &UI_12);
+        let avail = 7 + 226 - vx - 4; // field_box_channel: x=7, w=226, cursor=false
+        let old_avail = 226 - vx - 4; // the 7 px narrow measurement
+        let target = avail - 3;
+        assert!(target > old_avail && target <= avail, "target {target} in ({old_avail}, {avail}]");
+        let n = 20u16;
+        let base = (target / n as i32) as u8;
+        let rem = (target % n as i32) as u16;
+        let glyphs: Vec<GlyphRef> = (0..n)
+            .map(|i| GlyphRef { id: 'W' as u16, adv26: 15, adv22: 12, adv12: base + (i < rem) as u8, flags: GlyphRef::BUILTIN })
+            .collect();
+        let ch = channel_with_glyphs(0, 0, 14_652_000, n);
+        let mut st = NameStore::new(std::vec![ch], n, false);
+        st.glyphs = glyphs;
+        assert_eq!(crate::name_draw::width(&st.chans[0], &st, SIZE_12), target);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        t.app.screen = Screen::ChEdit(ChEdit { cell: 1 });
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 1000);
+        let before = snapshot(&fb);
+        app_frame(&mut t, &mut fb, &st, 2000);
+        assert!(!t.app.name_scrolling(), "a name fitting the real box is not scrolling");
+        assert_eq!(diff(&fb, &before, vx, vx + avail, 46, 66), 0, "the fitting name moved in its box");
+    }
+
+    /// CHANUTF-10: a same-millisecond render while the selected Browse row scrolls keeps the scroll flag and
+    /// the moving state, and the next frame advances the name by at most 2 px.
+    #[test]
+    fn chanutf_browse_same_ms_reentry_keeps_scrolling() {
+        let n = 16u16;
+        let ch = channel_with_glyphs(0, 0, 14_652_000, n);
+        let mut st = NameStore::new(std::vec![ch], n, false);
+        st.packed_last = true;
+        // One ink pixel pair per 15 px: the title's ink columns measure the scroll offset.
+        st.glyphs = std::vec![GlyphRef { id: 1, adv26: 15, adv22: 13, adv12: 15, flags: 0 }; n as usize];
+        assert!(crate::name_draw::width(&st.chans[0], &st, SIZE_12) > 176);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        t.app.screen = Screen::Browse(Browse { view: 0, zone: 0, cur: Cursor { sel: 0, top: 0 }, mode: Mode::List });
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 900);
+        app_frame(&mut t, &mut fb, &st, 1000);
+        app_frame(&mut t, &mut fb, &st, 2700); // shift 30 after the 700 ms hold
+        assert_ne!(t.app.bits & crate::SCROLL_ROW, 0, "the selected row scrolls");
+        assert!(t.app.name_scrolling(), "the frame moved the name");
+        let before = snapshot(&fb);
+        // Same millisecond: render again, no tick or time advance.
+        t.app.render(&mut fb, &t.live, &dev(), &st);
+        assert_ne!(t.app.bits & crate::SCROLL_ROW, 0, "same-ms reentry lost SCROLL_ROW");
+        assert!(t.app.name_scrolling(), "same-ms reentry lost name_scrolling");
+        // Next frame 66 ms later: 1 px further along.
+        app_frame(&mut t, &mut fb, &st, 2766);
+        assert!(t.app.name_scrolling(), "still scrolling on the next frame");
+        let ink_cols = |buf: &[u16]| -> Vec<i32> {
+            (12..120).filter(|&x| buf[(58 * 240 + x) as usize] == BLUE_FG).collect()
+        };
+        let prev = ink_cols(&before);
+        let next = ink_cols(&fb.px);
+        assert!(!next.is_empty(), "the title has ink");
+        for x in next {
+            assert!(prev.iter().any(|&p| (x..=x + 2).contains(&p)), "column {x}: next frame progressed more than 2 px ({prev:?})");
+        }
+    }
+
+    /// CHANUTF-10: a scrolling Browse frame measures only the selected row's name; other rows do not read the
+    /// name record or walk its glyphs.
+    #[test]
+    fn chanutf_browse_scroll_frame_measures_only_selected_row() {
+        let n = 40u16;
+        let chans: Vec<Channel> =
+            (0..12u16).map(|i| channel_with_glyphs(i, 0, 14_652_000 + i as u32 * 25_000, n)).collect();
+        let st = NameStore::new(chans, n, false);
+        assert!(crate::name_draw::width(&st.chans[0], &st, SIZE_12) > 200);
+        let mut t = T::new();
+        t.app.set_channel(0, 0, 0, &st);
+        t.app.screen = Screen::Browse(Browse { view: 0, zone: 0, cur: Cursor { sel: 0, top: 0 }, mode: Mode::List });
+        let mut fb = FrameBuffer::new();
+        app_frame(&mut t, &mut fb, &st, 1000);
+        st.valid_reads.iter().for_each(|c| c.set(0));
+        app_frame(&mut t, &mut fb, &st, 2000);
+        let reads: Vec<u32> = st.valid_reads.iter().map(|c| c.get()).collect();
+        assert_eq!(reads[0], 2, "the selected row measures and draws its name: {reads:?}");
+        assert!(reads[1..8].iter().all(|&r| r == 0), "non-selected rows do not measure their names: {reads:?}");
+        assert_eq!(reads.iter().sum::<u32>(), 2, "only the selected row reads the name: {reads:?}");
+    }
 }

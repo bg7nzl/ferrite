@@ -42,14 +42,16 @@ pub enum Src {
     Selcall,
     /// Arriving at a waypoint (GPS-12): the waypoint's name, and "Arrived, N m" as the text.
     Gps,
+    /// FTX decode timing diagnostics.
+    Ftx,
 }
 
 impl Src {
     /// In the order the log stores them (a record's source byte): new sources go at the end.
-    pub const ALL: [Src; 8] = [Src::Aprs, Src::Pocsag, Src::Same, Src::Dsc, Src::Ais, Src::Dtmf, Src::Selcall, Src::Gps];
+    pub const ALL: [Src; 9] = [Src::Aprs, Src::Pocsag, Src::Same, Src::Dsc, Src::Ais, Src::Dtmf, Src::Selcall, Src::Gps, Src::Ftx];
 
     pub fn name(self) -> &'static str {
-        ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS"][self as usize]
+        ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS", "FTX"][self as usize]
     }
 }
 
@@ -65,6 +67,7 @@ impl Src {
 /// | AIS | MMSI | course (degrees), speed (0.1 kn) | vessel | |
 /// | DTMF | | | | the sequence |
 /// | Selcall | unit ID | | format | what it sent |
+/// | FTX | | | timing kind | decode timing diagnostic |
 /// An event's or message's `ago_s` when its time isn't known: stored before this power-on without a UTC clock,
 /// or read before the clock is UTC again (INBOX-6.1). Shown as "earlier", never as a guessed date.
 pub const AGO_UNKNOWN: u32 = u32::MAX;
@@ -89,8 +92,6 @@ pub struct Event {
 
 /// [`Event::part`]: a long page's first record, its text continued in later records (DEC-4.5).
 pub const PART_LONG: u8 = 0x80;
-/// A long page's whole text: four records' text fields, cut at [`ferrite_core::decoders::PAGE_TEXT`] (DEC-4.5).
-pub const PAGE_MAX: usize = ferrite_core::decoders::PAGE_TEXT;
 
 impl Event {
     /// A long page's later record (DEC-4.5): never a row of its own, never unread.
@@ -194,6 +195,8 @@ pub struct Notice {
 pub struct Beacon {
     /// One is due but needs the band relay in the other state (APRS-20): it waits for the active slot.
     pub waiting: bool,
+    /// GPS-33.1: one is due and waits for a fresh fix: the GPS is kept awake for it (`gpsdata::demand`).
+    pub fix_wait: bool,
     /// Seconds to the next timed beacon.
     pub next_s: Option<u32>,
     /// APRS-36: the digipeater last heard repeating one of our frames (empty: none since power-on).
@@ -455,8 +458,6 @@ pub enum Op {
     Dtmf(u8, Option<Dtmf>),
     /// DTMF memory i's name, up to 10 characters (DTMF-12); empty clears it.
     DtmfName(u8, Buf<10>),
-    /// DEC-24: pager name i (0-15) set, or cleared with None (LINK-75).
-    PagerName(u8, Option<crate::pager::PagerName>),
     /// ACARS-3.2: your own ACARS frequencies, the whole list (0 for none; each in [`crate::acars::OWN_RANGE`]).
     AcarsOwn([Freq10; crate::acars::OWN]),
     /// A waypoint typed as a grid square, at its centre, named with it (GPS-21).
@@ -481,6 +482,12 @@ pub enum Op {
     SatInfo(Option<ferrite_core::sat::wire::Info>),
     /// A satellite's choices kept by its catalogue number (the store's own, written 2 s after the last change).
     SatPrefs(u32, ferrite_core::sat::data::Prefs),
+    /// FT8 QSO record upserted in persistent SPI flash (`FTX_QSO`).
+    PutFtxQso(ferrite_core::ftx_qso::FtxQso),
+    /// The FT8 QSO log erased. The records written after it, in order, are the log.
+    ClearFtxQsos,
+    /// One FT8 QSO appended, as given, without merging an older record.
+    AppendFtxQso(ferrite_core::ftx_qso::FtxQso),
 }
 
 impl Op {
@@ -539,6 +546,86 @@ pub trait Data {
 
     /// ACARS (chapter 27b): the messages heard, in RAM (None: not kept here).
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
+        None
+    }
+
+    /// FT8 pure receive: decoded lines since power-on, in RAM (None: not kept here).
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        None
+    }
+    /// FT8MAP-2: the map's recent fields (None: not kept here).
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        None
+    }
+    /// FT8MAP-13: what the FT8 map last drew (None: not kept here).
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        None
+    }
+    /// The APRS map's one visit's state: snapshot, viewport and paged job (None: not kept here).
+    fn aprs_map(&self) -> Option<&crate::screens::aprs_map::MapSession> {
+        None
+    }
+    /// Persistent FT8 QSO records, newest first.
+    fn ftx_qsos(&self) -> u16 {
+        0
+    }
+    fn ftx_qso(&self, _i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        None
+    }
+    /// FT8MAP-17: a counter that moves only when the QSO log is cleared/reset, so the map can redraw a log
+    /// cleared and refilled between two frames (the count alone cannot tell).
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        0
+    }
+    /// FTX log records held in flash (`FTX_LOG`), newest first.
+    fn ftx_logs(&self) -> u16 {
+        0
+    }
+    /// FTX log record `i` (newest first), read from flash on demand.
+    fn ftx_log(&self, _i: u16) -> Option<ferrite_core::ftxlog::FtxLog> {
+        None
+    }
+    /// How many FTX log records the ring holds.
+    fn ftx_log_capacity(&self) -> u16 {
+        0
+    }
+    /// Submits one 43-byte FTX log job payload (`ferrite_core::ftxlog::JOB`): true when accepted for writing
+    /// (queued, or written at once); false when the queue is full. Never counts a lost record itself.
+    fn ftx_log_submit(&self, _job: [u8; ferrite_core::ftxlog::JOB]) -> bool {
+        false
+    }
+    /// Counts one FTX log record as lost (the queue refused it, or the record never reached the store).
+    fn ftx_log_lost_inc(&self) {}
+    /// FTX log records lost since power-on.
+    fn ftx_log_lost(&self) -> u32 {
+        0
+    }
+    /// Six-tuple `(call_worked, grid_worked)` across completed (`complete`) FTX QSO records.
+    fn ftx_worked(
+        &self,
+        my_call: &[u8],
+        my_grid4: Option<[u8; 4]>,
+        band: u8,
+        peer_call: &[u8],
+        peer_grid4: Option<[u8; 4]>,
+    ) -> (bool, bool) {
+        let (mut cw, mut gw) = (false, false);
+        for i in 0..self.ftx_qsos() {
+            if let Some(rec) = self.ftx_qso(i) {
+                let (c, g) = ferrite_core::ftx_qso::record_worked_flags(&rec, my_call, my_grid4, band, peer_call, peer_grid4);
+                cw |= c;
+                gw |= g;
+                if cw && (gw || peer_grid4.is_none()) {
+                    break;
+                }
+            }
+        }
+        (cw, gw)
+    }
+
+    /// The GPS position data the screens read (None: this store has no GPS task). UTC time itself is the
+    /// App's one `UtcClock` (`App::utc_at`); GpsData serves fix age/position/sky only.
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
         None
     }
 
@@ -703,14 +790,6 @@ pub trait Data {
     fn dtmf_name(&self, _i: u8) -> Buf<10> {
         Buf::new()
     }
-    /// DEC-24: pager name i (0-15), read from flash when asked (no RAM).
-    fn pager_name(&self, _i: u8) -> Option<crate::pager::PagerName> {
-        None
-    }
-    /// DEC-24.1: the name given to `capcode`, if any (the first of the pager names that has it).
-    fn pager_name_of(&self, capcode: u32) -> Option<Buf<{ crate::pager::NAME_MAX }>> {
-        (0..crate::pager::NAMES).filter_map(|i| self.pager_name(i)).find(|n| n.capcode == capcode).map(|n| n.name)
-    }
     /// ACARS-3.2: your own ACARS frequencies (0 for none), read from flash when asked: no RAM while unused.
     fn acars_own(&self) -> [Freq10; crate::acars::OWN] {
         [0; crate::acars::OWN]
@@ -787,6 +866,22 @@ pub trait Data {
     /// waits for an update, UPD-16).
     fn ssb_write(&self, _w: SsbWrite) -> bool {
         false
+    }
+
+    /// APRS map v2 §10: one `MAP_WRITE` step queued for the store's owner (false: no room, no flash here, the chip's
+    /// data waits for an update, or a raw write runs). Only the store writes the `MAP` region, never as an update.
+    fn map_write(&self, _w: ferrite_core::link::map::MapWrite) -> bool {
+        false
+    }
+
+    /// APRS map v2 §10: the store is writing the map image now.
+    fn map_writing(&self) -> bool {
+        false
+    }
+
+    /// APRS map v2 §10: the last map write's error ([`ferrite_core::link::map::ERR_NONE`] when none).
+    fn map_error(&self) -> u8 {
+        0
     }
 
     /// SSTV-4: an erase or program inside the picture slots, queued as the store's own write (no update, unlike

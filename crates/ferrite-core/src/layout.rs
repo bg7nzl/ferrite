@@ -1,19 +1,20 @@
-//! The SPI flash map, layout version 3 (decision 333; `docs/firmware-design.md`, "SPI flash layout"; the
-//! developer page `docs/dev/spi-flash.html`). The addresses are constants: no region table at runtime. A layout
-//! or record-format change is migrated by Ferrite Console during an update (LINK-59 – LINK-62): it reads the old
-//! layout's data over the link, keeps it on the PC, translates it, writes the new layout and stamps its version
-//! in the layout header last. A firmware that finds another layout's header leaves the data alone (UPD-16).
+//! The SPI flash map, layout version 4 (`docs/firmware-design.md`, "SPI flash layout"; the developer page
+//! `docs/dev/spi-flash.html`). The addresses are constants: no region table at runtime. A layout or record-format
+//! change is migrated by Ferrite Console during an update (LINK-59 – LINK-62): it reads the old layout's data over
+//! the link, keeps it on the PC, translates it, writes the new layout and stamps its version in the layout header
+//! last. A firmware that finds another layout's header leaves the data alone (UPD-16).
 //!
-//! Ferrite writes only inside [`WRITABLE`]: the data range less factory calibration, the bootloader's fonts and its
-//! update area, so none of them can be written by any bug above the flash driver (uradio `w25q`), which refuses everything
+//! Ferrite writes only inside [`WRITABLE`]: the data range less factory calibration and the bootloader's update
+//! area, so neither can be written by any bug above the flash driver (uradio `w25q`), which refuses everything
 //! else. The first 64 KB block holds calibration, so it is only ever erased a 4 KB sector at a time (INST-7: the
-//! driver has no block erase at all).
+//! driver has no block erase at all). Layout 4 gives the stock bootloader's fonts and the first two SSTV slots to
+//! [`MAP`]; the fonts come back from the install backup before the stock bootloader is used again.
 
 use core::ops::Range;
 
-/// The layout this firmware stores (decision 333). 2 was the fixed map of Oct 4, 2026 (its header at
-/// [`V2_HEADER`]); 1 was never released.
-pub const LAYOUT_VERSION: u16 = 3;
+/// The layout this firmware stores. 3 was the fixed map of decision 333; 2 was the fixed map of Oct 4, 2026 (its
+/// header at [`V2_HEADER`]); 1 was never released.
+pub const LAYOUT_VERSION: u16 = 4;
 
 /// The layout header: magic, layout version, the installer's bytes, CRC (ferrite-store `store`).
 pub const LAYOUT_HEADER: Range<u32> = 0x00_0000..0x00_1000;
@@ -30,11 +31,15 @@ pub const HF_STATE: Range<u32> = 0x00_5000..0x00_6000;
 pub const SATELLITES: Range<u32> = 0x00_6000..0x00_8000;
 /// The SI4732 SSB patch (15,832 B with its 64-byte header): imported from the owner's stock firmware, never shipped.
 pub const SSB_PATCH: Range<u32> = 0x00_8000..0x00_C000;
-/// The pager names (DEC-24, decision 514): 16 records of 32 B (ferrite-store `records`), from what was free
-/// (erased on every radio seen: stock left it blank).
+/// The pager names' old sector (DEC-24, decision 514): 16 records of 32 B, from what was free (erased on every
+/// radio seen: stock left it blank). The pager is gone: the first start after the upgrade erases the sector and
+/// leaves a 16-byte mark at its start (format and wipe erase it again, mark and all), and nothing reads it; the
+/// address stays so the layout does.
 pub const PAGER_NAMES: Range<u32> = 0x00_C000..0x00_D000;
-/// Free: room for the settings and records above to grow.
+/// Free: room for the settings and records above to grow. The first 16 bytes hold the name-pool maintenance mark.
 pub const CONFIG_FREE: Range<u32> = 0x00_D000..0x00_E000;
+/// The name-pool maintenance mark (CHANUTF): `FNM1`, state, generation, CRC-16; inside [`CONFIG_FREE`].
+pub const NAME_MARK: Range<u32> = 0x00_D000..0x00_D010;
 /// The migration mark (decision 339, LINK-62): while Console moves the chip's data raw, a mark here says the move
 /// isn't finished, so a restart at any point waits for Console (UPD-16) and never formats; the stamp clears it.
 /// Records of 16 bytes (ferrite-store `store`), a new one in the next erased place each move.
@@ -66,20 +71,28 @@ pub const DICTIONARY: Range<u32> = 0x0B_0000..0x0C_0000;
 /// The airline table (ACARS-6, decision 495): IATA code to ICAO code and name ([`crate::airlines`]), an SPI part in
 /// every update file (`airlines.bin`), refreshed by Console from data.ferritefw.dev. The first 32 KB of what was free.
 pub const AIRLINES: Range<u32> = 0x0C_0000..0x0C_8000;
-/// Free (what goes here is for a later decision).
-pub const FREE: Range<u32> = 0x0C_8000..0x0E_0000;
-/// The stock bootloader's fonts (decision 404): its update screen draws "UPDATE" and its messages with the GB2312
-/// glyphs from 0x0E0000 (75 bytes each, to 0x15BED0) and the ASCII ones at 0x15C000 (39 bytes each), read from here
-/// at every update (rt950pro_bootloader.bin 0x08002212, 0x08002232). Never written: not in [`WRITABLE`]. SSTV's
-/// first layout put pictures here and black's update screen lost its text (Nov 16, 2026).
-pub const BOOT_FONTS: Range<u32> = 0x0E_0000..0x15_D000;
-/// SSTV pictures (SSTV-4, decisions 403 and 404): four slots of 41 sectors ([`crate::sstv`]), and room to spare.
-pub const SSTV: Range<u32> = 0x15_D000..0x21_0000;
-/// Language packs: English plus one other at a time (planned).
-pub const LANGUAGES: Range<u32> = 0x21_0000..0x24_0000;
+/// FT8 QSO log: 4 sectors of 63 records × 64 B (252 records); each sector's last 64 bytes stay free for scratch.
+pub const FTX_QSO: Range<u32> = 0x0C_8000..0x0C_C000;
+/// The channel-name pool (CHANUTF): UTF-8 names and their shaped glyphs. The whole of what was free.
+pub const NAME_POOL: Range<u32> = 0x0C_C000..0x0E_0000;
+/// The tile map's data: 904 KiB (226 sectors), laid out by the map's own format. It takes what layout 3 kept for
+/// the stock bootloader's fonts (0x0E0000-0x15CFFF) and the front of its SSTV region. The fonts are the only thing
+/// here that is not ours: the install's whole-chip backup holds them, and the way back to stock puts them back
+/// before the stock bootloader's update screen is used.
+pub const MAP: Range<u32> = 0x0E_0000..0x1C_2000;
+/// SSTV pictures (SSTV-4): three slots of 21 sectors ([`crate::sstv`]), one to send and two received. They sit at
+/// the end of layout 3's four 41-sector slots, so the front of that region could become part of [`MAP`].
+pub const SSTV: Range<u32> = 0x1C_2000..0x20_1000;
+/// FTX world map (`ftx-map.bin`): the land masks and the Mercator row table, 39,811 bytes plus a 16-byte header,
+/// fixed at 10 sectors, after the picture slots. An SPI part in every update file, the same for every build.
+pub const FTX_MAP: Range<u32> = 0x20_1000..0x20_B000;
+/// Free: the rest of what was the SSTV region's room to spare, after the FTX world map.
+pub const FREE: Range<u32> = 0x20_B000..0x21_0000;
+/// FTX log: the whole of what was free between SSTV and the boot screens.
+pub const FTX_LOG: Range<u32> = 0x21_0000..0x24_0000;
 /// The boot animation and custom screens (planned).
 pub const SCREENS: Range<u32> = 0x24_0000..0x28_0000;
-/// Fonts at the bigger sizes (planned).
+/// The user glyph pack (CHANUTF): channel-name bitmaps at 26/22/12 px and their directory.
 pub const FONTS: Range<u32> = 0x28_0000..0x2C_0000;
 /// The event log (INBOX-6): a ring of 992 records of 128 B, 31 a sector.
 pub const EVENT_LOG: Range<u32> = 0x2C_0000..0x2E_0000;
@@ -90,8 +103,8 @@ pub const SCRATCH_RING: Range<u32> = 0x2E_0000..0x30_0000;
 /// The bootloader reflashes the MCU from here if it finds its header: never written.
 pub const UPDATE_AREA: Range<u32> = 0x30_0000..0x40_0000;
 
-/// Where layout 2 kept its header (in stock's old codeplug space): a valid one there, with no layout 3 header,
-/// means a radio updated from a layout 2 firmware, whose data waits for Console to move it (UPD-16).
+/// Where layout 2 kept its header (in stock's old codeplug space): a valid one there, with no current layout
+/// header, means a radio updated from a layout 2 firmware, whose data waits for Console to move it (UPD-16).
 pub const V2_HEADER: Range<u32> = 0x02_C000..0x02_D000;
 
 /// The layout `HELLO` and `INFO` say the chip's data is in (LINK-62) while it is half moved: a raw write was made
@@ -100,17 +113,16 @@ pub const V2_HEADER: Range<u32> = 0x02_C000..0x02_D000;
 pub const LAYOUT_MOVING: u16 = 255;
 
 /// Everything Ferrite may erase or program: the data range (the layout header to the end of the scratch ring)
-/// less calibration and the bootloader's fonts. The update area is past its end. The link's raw data writes
-/// (`DATA_WRITE`, LINK-60) and the way back to stock (`STOCK_RESTORE`) are held to the same ranges.
-pub static WRITABLE: [Range<u32>; 3] =
-    [LAYOUT_HEADER.start..CALIBRATION.start, CALIBRATION.end..BOOT_FONTS.start, BOOT_FONTS.end..UPDATE_AREA.start];
+/// less calibration. The update area is past its end. The link's raw data writes (`DATA_WRITE`, LINK-60) and the
+/// way back to stock (`STOCK_RESTORE`) are held to the same ranges.
+pub static WRITABLE: [Range<u32>; 2] = [LAYOUT_HEADER.start..CALIBRATION.start, CALIBRATION.end..UPDATE_AREA.start];
 
 /// The data range the link's raw data reads and writes stay inside (LINK-59): the chip below the update area.
 /// Calibration lies inside it, but `link::data::allowed` refuses it to both.
 pub const DATA: Range<u32> = 0..UPDATE_AREA.start;
 
 /// Every region in address order, with its name as the developer page and the build report show it.
-pub const REGIONS: [(&str, Range<u32>); 31] = [
+pub const REGIONS: [(&str, Range<u32>); 34] = [
     ("Layout header", LAYOUT_HEADER),
     ("Settings and slots", SETTINGS),
     ("User trims", TRIMS),
@@ -133,10 +145,13 @@ pub const REGIONS: [(&str, Range<u32>); 31] = [
     ("Packet mailbox (held)", MAILBOX),
     ("Dictionary", DICTIONARY),
     ("Airline table (ACARS)", AIRLINES),
-    ("Free", FREE),
-    ("Stock bootloader's fonts (kept)", BOOT_FONTS),
+    ("FTX QSO log", FTX_QSO),
+    ("Name pool", NAME_POOL),
+    ("Tile map", MAP),
     ("SSTV pictures", SSTV),
-    ("Language packs", LANGUAGES),
+    ("FTX world map", FTX_MAP),
+    ("Free: after the FTX map", FREE),
+    ("FTX log", FTX_LOG),
     ("Boot animation and screens", SCREENS),
     ("Fonts", FONTS),
     ("Event log", EVENT_LOG),
@@ -166,20 +181,21 @@ mod tests {
     }
 
     /// SAFE-5, UPD-7, decision 333: calibration and the update area are never writable; nothing else below the
-    /// update area is out of reach.
+    /// update area is out of reach. Layout 4 gives the whole map range, the stock bootloader's fonts included, to
+    /// the tile map.
     #[test]
     fn protected_ranges_are_not_writable() {
         for w in &WRITABLE {
-            for p in [CALIBRATION, BOOT_FONTS, UPDATE_AREA] {
+            for p in [CALIBRATION, UPDATE_AREA] {
                 assert!(!overlaps(w, &p), "{w:x?} overlaps {p:x?}");
             }
         }
         assert!(writable(0, 0x1000) && writable(0xE000, 0x1000) && writable(0x2F_F000, 0x1000));
         assert!(!writable(0xE000, 0x1001) && !writable(0xF000, 1) && !writable(0xFFFF, 2) && !writable(0x30_0000, 1));
         assert!(!writable(0x2F_FFFF, 2) && !writable(u32::MAX, 2), "no wrap");
-        // decision 404: the bootloader's fonts, its ASCII glyphs ("UPDATE") at 0x15C000 above all
-        assert!(!writable(0x0E_0000, 1) && !writable(0x15_C000, 0x1000) && !writable(0x0D_F000, 0x2000));
-        assert!(writable(0x0D_F000, 0x1000) && writable(0x15_D000, 0x1000));
+        // layout 4: the stock bootloader's fonts (0x0E0000-0x15CFFF) are the map's now, written like any data
+        assert!(writable(0x0E_0000, 1) && writable(0x15_C000, 0x1000) && writable(0x0D_F000, 0x2000));
+        assert!(writable(MAP.start, MAP.len() as u32) && writable(SSTV.start, SSTV.len() as u32));
     }
 
     /// Decision 333's table: the regions tile the chip from 0 to 4 MB in order, each on a sector boundary; the
@@ -193,7 +209,7 @@ mod tests {
         for (n, r) in &REGIONS {
             assert!(r.start % 4096 == 0 && r.end % 4096 == 0, "{n}: sector aligned");
         }
-        for r in [CHANNELS, HEARD, MESSAGES, WAYPOINTS, TEXT_PACK, MAILBOX, DICTIONARY, LANGUAGES, SCREENS, FONTS, EVENT_LOG, SCRATCH_RING, UPDATE_AREA] {
+        for r in [CHANNELS, HEARD, MESSAGES, WAYPOINTS, TEXT_PACK, MAILBOX, DICTIONARY, MAP, FTX_LOG, SCREENS, FONTS, EVENT_LOG, SCRATCH_RING, UPDATE_AREA] {
             assert_eq!(r.start % 0x1_0000, 0, "{r:x?}: on a 64 KB boundary");
         }
         assert_eq!(CALIBRATION, 0xF000..0x1_0000, "calibration stays at stock's address");
@@ -204,9 +220,14 @@ mod tests {
         assert_eq!((sectors(&CONTACTS) * 127, sectors(&WAYPOINTS) * 127), (1016, 2032));
         assert_eq!((sectors(&HEARD) * 31, sectors(&MESSAGES) * 31, sectors(&EVENT_LOG) * 31), (496, 496, 992));
         assert_eq!(sectors(&SCRATCH_RING), 32);
-        assert_eq!((SSB_PATCH.len(), LANGUAGES.len(), FREE.len()), (16 << 10, 192 << 10, 96 << 10));
+        assert_eq!((SSB_PATCH.len(), FTX_LOG.len(), FTX_QSO.len(), NAME_POOL.len()), (16 << 10, 192 << 10, 16 << 10, 80 << 10));
+        assert!(NAME_MARK.start >= CONFIG_FREE.start && NAME_MARK.end <= CONFIG_FREE.end, "the name mark sits in config free");
         assert_eq!((AIRLINES.start, AIRLINES.len()), (0x0C_0000, 32 << 10), "ACARS-6: 32 KB at the start of what was free");
-        assert!(sectors(&SSTV) >= 4 * 41, "SSTV-4: four pictures of 41 sectors");
+        assert_eq!((MAP.start, MAP.end, MAP.len()), (0x0E_0000, 0x1C_2000, 904 << 10), "the tile map: the old fonts and the front of the picture region");
+        assert_eq!((SSTV.start, SSTV.end, sectors(&SSTV)), (0x1C_2000, 0x20_1000, 3 * 21), "SSTV-4: one picture to send and two received");
+        assert_eq!((SSTV.end, FTX_MAP.start, FTX_MAP.end, FREE.end), (0x20_1000, 0x20_1000, 0x20_B000, 0x21_0000), "the world map follows the picture slots");
+        assert_eq!((FTX_MAP.len(), FREE.len()), (40 << 10, 20 << 10));
+        assert!(FTX_MAP.len() >= 39_811, "the map tables fit in the fixed map region");
         assert!(!overlaps(&V2_HEADER, &LAYOUT_HEADER) && CHANNELS.contains(&V2_HEADER.start), "layout 2's header sits where channels go now");
         assert_eq!(DATA.end, UPDATE_AREA.start);
     }

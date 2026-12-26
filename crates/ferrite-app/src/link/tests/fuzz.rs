@@ -12,12 +12,12 @@ use ferrite_fuzzkit::{mutate, Fuzz, Rng};
 use std::sync::OnceLock;
 use std::vec::Vec;
 
-const TYPES: [u8; 40] = [
+const TYPES: [u8; 44] = [
     msg::HELLO, msg::INFO, msg::AUTH, msg::READ, msg::WRITE, msg::DELETE, msg::BEGIN, msg::END, msg::USED, msg::READ_MANY,
     msg::WRITE_MANY, msg::STREAM, msg::STREAM_MORE, msg::LOG_READ, msg::SLOT, msg::BAUD, msg::REBOOT, msg::CMD, msg::MORE,
     msg::KEY, msg::UI, msg::STATE, msg::TUNE, msg::BEACON, msg::PHONE_POS, msg::SUBSCRIBE, msg::EVENT, msg::HEARD,
     msg::MSGS, msg::MSG_SEND, msg::MSG_STOP, msg::MSG_DELETE, msg::MSG_READ, msg::AUDIO, msg::STOCK_RESTORE, msg::DATA_READ,
-    msg::DATA_WRITE, msg::CLOCK, msg::SSB_WRITE, 0x7F,
+    msg::DATA_WRITE, msg::CLOCK, msg::SSB_WRITE, msg::MAP_INFO, msg::MAP_WRITE, msg::TIME_SYNC, msg::TIME_SET, 0x7F,
 ];
 
 /// Words a `CMD` (LINK-34) may carry.
@@ -39,7 +39,7 @@ impl Pc {
             if !self.link.ready() {
                 break; // a frame the session holds and never takes is a hang: the time limit says so
             }
-            self.link.feed(c, self.now);
+            self.link.feed(c, self.now, if c == 0 { Some(self.tick) } else { None });
         }
         for _ in 0..8 {
             self.step(&mut out);
@@ -60,7 +60,9 @@ impl Pc {
 
     fn step(&mut self, out: &mut Wire) {
         self.now += 10;
-        self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, out);
+        self.tick = self.tick.wrapping_add(20);
+        let tick = self.tick;
+        self.link.poll(&mut self.app, &self.st, &self.dev, &LiveAll::default(), self.now, &|| tick, out);
         while let Some(wr) = self.app.pop_write() {
             self.st.apply(wr);
         }
@@ -279,6 +281,38 @@ fn request(r: &mut Rng) -> (u8, Vec<u8>) {
                 }
             }
         }
+        msg::MAP_WRITE => {
+            // APRS map v2 §10: the image write's steps in any order, sizes and offsets at their edges
+            use ferrite_core::link::map;
+            match r.below(5) {
+                0 => {
+                    let mut p = std::vec![map::BEGIN, r.byte()];
+                    let total = if r.one_in(2) { 8192 } else { r.edge(4) };
+                    p.extend_from_slice(&total.to_le_bytes());
+                    p.extend_from_slice(&(r.below(1 << 16) as u32).to_le_bytes());
+                    p.extend_from_slice(&r.edge(4).to_le_bytes());
+                    p
+                }
+                1 => {
+                    let mut p = std::vec![map::PROGRAM];
+                    p.extend_from_slice(&r.edge(4).to_le_bytes());
+                    let n = if r.one_in(4) { r.below(80) } else { r.below(map::PROGRAM_MAX + 1) };
+                    let bytes = r.bytes(n);
+                    p.extend_from_slice(&bytes);
+                    p
+                }
+                2 => {
+                    let mut p = std::vec![map::FINISH];
+                    p.extend_from_slice(&r.bytes(64));
+                    p
+                }
+                3 => std::vec![map::ABORT],
+                _ => {
+                    let n = r.len(80);
+                    r.bytes(n)
+                }
+            }
+        }
         msg::SLOT | msg::TUNE => {
             let mut p = std::vec![r.below(4) as u8, if ty == msg::TUNE { r.below(20) as u8 } else { r.byte() }];
             let n = if ty == msg::TUNE { r.below(3) } else { r.len(24) };
@@ -451,6 +485,7 @@ fn fuzz_link_noise() {
 /// LINK-51's compressed requests (the PC-to-radio window): requests coded as a PC codes them, sometimes damaged
 /// (a coded byte changed, a count skipped, a frame cut), through the shared block into plain frames. Until the
 /// first damage every frame comes out as it went in; after it, nothing panics.
+#[cfg(feature = "lz")]
 #[test]
 fn fuzz_link_compressed() {
     use crate::link::z::{Zip, Z};
@@ -507,7 +542,7 @@ fn fuzz_link_compressed() {
                 }
                 let mut out = Vec::new();
                 for &b in &bytes {
-                    zip.take(b, &mut |c| out.push(c));
+                    zip.take(b, if b == 0 { Some(10_000) } else { None }, &mut |c, _| out.push(c));
                 }
                 if in_step && ty & 0x80 == 0 {
                     let f = out.split_mut(|&b| b == 0).find(|f| !f.is_empty()).expect("a frame out");

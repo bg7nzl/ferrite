@@ -22,6 +22,7 @@ use ferrite_core::link::{self as wire, msg, what, Ptt, Status, MAX_PAYLOAD, MAX_
 use crate::remote::RemoteEnd;
 use crate::term::cmd::{self, Done, DumpPos, Line, List};
 use ferrite_core::msg::LiveAll;
+use ferrite_core::utc::ManualOutcome;
 use crate::term::debug::{Job, Step};
 use ferrite_core::msg::{DebugAns, DebugReq, Device};
 use ferrite_core::VERSION;
@@ -82,6 +83,8 @@ pub struct Session {
     now: u32,
     /// A `WRITE_MANY` being applied (LINK-41).
     many: Option<Many>,
+    /// CHANUTF: this write session wrote `NAME_MARK` / `NAME_POOL` / `FONT_PACK`, so v3 channel pointers are allowed.
+    name_session: bool,
     /// A `STREAM` under way (LINK-50).
     stream: Option<Stream>,
     /// LINK-51: the shared compression block is free for this session (set by the ports before each poll), and
@@ -96,6 +99,12 @@ pub struct Session {
     audio_seq: u16,
     /// LINK-73: the SSB patch this session began writing (`SSB_WRITE` `BEGIN`): its length and hash, until `FINISH`.
     ssb: Option<ferrite_core::ssb::Patch>,
+    /// APRS map v2 §10: the map image this session began writing (`MAP_WRITE` `BEGIN`): its length and the next
+    /// offset, until `FINISH`, `ABORT` or the session ends.
+    map: Option<MapSession>,
+    /// FR-2: the ISR receive tick of the `0x00` that ended the frame being handled, kept only for a valid,
+    /// complete link frame (cleared for an empty sync, overflow or bad decode).
+    frame_t2: Option<u64>,
 }
 
 /// A `WRITE_MANY` under way (LINK-41): its records wait in `asm` (what's after the `what` byte), applied one a
@@ -118,6 +127,14 @@ struct Many {
     len: u8,
     at: u8,
     done: u8,
+}
+
+/// A map image write under way (APRS map v2 §10): its total length and the next image offset expected (64 after
+/// `BEGIN`, the header's place). The CRC `BEGIN` declared is the store's to check.
+#[derive(Clone, Copy, Debug)]
+struct MapSession {
+    total_len: u32,
+    off: u32,
 }
 
 /// What a terminal command run over the link still has to say (LINK-34): made a line at a time, as the terminal's
@@ -160,6 +177,7 @@ impl Session {
             run: Run::Off,
             now: 0,
             many: None,
+            name_session: false,
             stream: None,
             lz_free: false,
             lz: false,
@@ -167,6 +185,8 @@ impl Session {
             audio: 0,
             audio_seq: 0,
             ssb: None,
+            map: None,
+            frame_t2: None,
         }
     }
 
@@ -181,15 +201,18 @@ impl Session {
     /// (LINK-20). `max_baud` is the port's (Bluetooth: 0, its `BAUD` takes the module's two rates: LINK-15.1).
     pub fn set_port(&mut self, trusted: bool, max_baud: u32) {
         (self.rn, self.overflow, self.have) = (0, false, false);
+        self.frame_t2 = None;
         (self.trusted, self.pin_ok) = (trusted, false);
         (self.seen, self.baud, self.max_baud) = (false, None, max_baud);
         self.closed = Some(self.by);
         self.by = if trusted { crate::remote::BY_CABLE } else { crate::remote::BY_BT };
         self.run = Run::Off;
         self.many = None;
+        self.name_session = false;
         self.lz = false; // LINK-51: the shared block goes back
         self.audio = 0; // LINK-13.5: listening ends with the connection
         self.ssb = None; // LINK-73: a patch half sent is begun again
+        self.map = None; // APRS map v2 §10: a map image half sent is begun again
         self.unsubscribe(); // LINK-46: events end with the connection
     }
 
@@ -215,14 +238,17 @@ impl Session {
     }
 
     /// A byte from the port. A 0x00 ends a frame (an empty one is only a sync), and claims the port for the link
-    /// (TERM-2) as a whole frame does.
-    pub fn feed(&mut self, b: u8, now: u32) {
+    /// (TERM-2) as a whole frame does. `frame_t2` is the receive-interrupt tick of that 0x00 (FR-2); it is kept
+    /// only for a non-empty, non-overflow frame to be used once the frame decodes.
+    pub fn feed(&mut self, b: u8, now: u32, frame_t2: Option<u64>) {
         if b == 0 {
             (self.seen, self.last) = (true, now);
             if self.rn > 0 && !self.overflow {
                 self.have = true;
+                self.frame_t2 = frame_t2;
             } else {
                 self.rn = 0;
+                self.frame_t2 = None;
             }
             self.overflow = false;
             return;
@@ -231,7 +257,7 @@ impl Session {
             self.rx[self.rn as usize] = b;
             self.rn += 1;
         } else {
-            (self.overflow, self.rn) = (true, 0);
+            (self.overflow, self.rn, self.frame_t2) = (true, 0, None);
         }
     }
 
@@ -298,7 +324,18 @@ impl Session {
     }
 
     /// Handles the owner's answers, ends a quiet session, and answers a waiting frame when there is room.
-    pub fn poll<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, out: &mut dyn Sink) {
+    /// `tick` is the platform's real monotonic `u64` tick, sampled at the send-stack commit (FR-2 T3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, tick: &dyn Fn() -> u64, out: &mut dyn Sink) {
+        let mut none = |_: &mut App, _: u64| {};
+        self.poll_with_gps(app, store, dev, live, now, tick, &mut none, out);
+    }
+
+    /// [`Session::poll`] with the firmware's FR-5 hook for manual-clock frames: `gate(app, t2)` runs once for
+    /// an authorised `TIME_SET` / with-payload `CLOCK` frame at its original receive tick, before the frame is
+    /// handled, so the decision sees every GPS sample signalled at or before that tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_with_gps<S: ChannelStore, G: FnMut(&mut App, u64)>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, tick: &dyn Fn() -> u64, gate: &mut G, out: &mut dyn Sink) {
         self.now = now;
         // BACK on the progress screen (LINK-9) is ours only while a write session runs.
         if self.session && app.take_link_answer() == Some(LinkAnswer::Cancelled) {
@@ -339,21 +376,33 @@ impl Session {
             self.many_poll(app, store, now, out); // LINK-41: the frame was taken already; `have` holds the port
             return;
         }
-        let mut ans = [0u8; MAX_PAYLOAD];
         let n = self.rn as usize;
+        let mut ans = [0u8; MAX_PAYLOAD];
         let (ty, seq, len) = match wire::parse(&mut self.rx[..n]) {
             Err(e) => {
+                self.frame_t2 = None;
                 ans[0] = Status::BadFrame as u8;
                 (e.ty, e.seq, 1)
             }
             Ok(f) => {
                 let (ty, seq) = (f.ty, f.seq);
+                let frame_t2 = self.frame_t2.take();
                 let mut p = [0u8; MAX_PAYLOAD];
                 let pl = f.payload.len();
                 p[..pl].copy_from_slice(f.payload);
                 (self.last, self.seen) = (now, true);
-                if transfer(ty, &p[..pl]) && self.authorised(app) {
+                let auth = self.authorised(app);
+                if transfer(ty, &p[..pl]) && auth {
                     app.link_transfer(now); // DISP-30
+                }
+                // FR-5: a manual clock request is decided against every GPS sample signalled at or before its
+                // receive tick (GPS wins on equal ticks); a later sample waits for the next pass. Without a T2
+                // nothing is ordered here and the request is answered as it stands (TIME_SET `Invalid`, old
+                // CLOCK `Ok` without setting the clock).
+                if let Some(t2) = frame_t2 {
+                    if (ty == msg::TIME_SET || (ty == msg::CLOCK && pl > 0)) && auth {
+                        gate(app, t2);
+                    }
                 }
                 if ty == msg::STREAM {
                     // LINK-50: its first frame now; the rest as the port has room (the top of `poll`)
@@ -381,7 +430,7 @@ impl Session {
                     self.stream_frame(app, store, dev, live, out);
                     return;
                 }
-                let len = self.handle(app, store, dev, live, now, ty, &p[..pl], &mut ans);
+                let len = self.handle(app, store, dev, live, now, ty, &p[..pl], frame_t2, tick, &mut ans);
                 if ty == msg::STOCK_RESTORE && ans[0] == Status::Ok as u8 {
                     self.restore = Some(seq); // the caller answers (BACKUP-7)
                     (self.have, self.rn) = (false, 0);
@@ -496,7 +545,7 @@ impl Session {
 
     /// One request: its answer's payload into `a` (status first); the length.
     #[allow(clippy::too_many_arguments)]
-    fn handle<S: ChannelStore>(&mut self, app: &mut App, st: &S, dev: &Device, live: &LiveAll, now: u32, ty: u8, p: &[u8], a: &mut [u8; MAX_PAYLOAD]) -> usize {
+    fn handle<S: ChannelStore>(&mut self, app: &mut App, st: &S, dev: &Device, live: &LiveAll, now: u32, ty: u8, p: &[u8], frame_t2: Option<u64>, tick: &dyn Fn() -> u64, a: &mut [u8; MAX_PAYLOAD]) -> usize {
         let mut o = Out { a, n: 1 };
         let s = match ty {
             msg::HELLO => {
@@ -510,13 +559,13 @@ impl Session {
             // LINK-30: on Bluetooth with the PIN lock on, nothing else until AUTH.
             _ if !self.authorised(app) => Status::NotAuthorised,
             msg::INFO => info(app, st, dev, &mut o),
-            msg::READ => read(app, st.data().fix(), &|| st.data().acars_own(), p, &mut o),
+            msg::READ => read(app, st, st.data().fix(), &|| st.data().acars_own(), p, &mut o),
             msg::USED => used(st, p, &mut o),
             msg::READ_MANY => read_many(st, p, &mut o),
             msg::LOG_READ => log_read(st, p, &mut o),
             msg::WRITE | msg::DELETE | msg::BEGIN | msg::WRITE_MANY => match self.may_write(app) {
                 Status::Ok => match ty {
-                    msg::WRITE => self.write(app, &|op| st.data().request(op), &|| st.data().acars_own(), p, &mut o),
+                    msg::WRITE => self.write(app, &|op| st.data().request(op), &|| st.data().acars_own(), &|r| st.name_mark_write(r), p, &mut o),
                     msg::WRITE_MANY => self.write_many(p),
                     msg::DELETE => self.delete(app, st, p),
                     _ => self.begin(app, p),
@@ -545,7 +594,9 @@ impl Session {
                 app.update_checking = p.first() == Some(&ferrite_core::link::data::CRC); // UPD-16.2
                 data_read(st, p, &mut o)
             }
-            msg::CLOCK => clock(app, p, &mut o), // LINK-65
+            msg::CLOCK => clock(app, p, frame_t2, tick, &mut o), // LINK-65
+            msg::TIME_SYNC => time_sync(app, p, frame_t2, tick, &mut o), // FR-2
+            msg::TIME_SET => time_set(app, p, frame_t2, &mut o), // FR-4/FR-5
             // LINK-60: raw writes from the cable only, not while the other port writes
             msg::DATA_WRITE if self.by != crate::remote::BY_CABLE => Status::Refused,
             msg::DATA_WRITE if self.other_writing => Status::Busy,
@@ -566,6 +617,9 @@ impl Session {
             // LINK-8, LINK-73: either port (past AUTH above), not while the other port writes
             msg::SSB_WRITE if self.other_writing && p.first() != Some(&ferrite_core::link::ssb::CHECK) => Status::Busy,
             msg::SSB_WRITE => self.ssb_write(st, p, &mut o),
+            // APRS map v2 §10: the map image's status, and its own write path (the USB cable only)
+            msg::MAP_INFO => map_info(st, &mut o),
+            msg::MAP_WRITE => self.map_write(app, st, p, &mut o),
             msg::REBOOT if app.radio.keyed.is_some() || live.tx.keyed => Status::Busy, // LINK-24.3: a data key-up too
             msg::REBOOT => {
                 self.reboot = true;
@@ -644,7 +698,8 @@ impl Session {
             _ => Status::UnknownType,
         };
         o.a[0] = s as u8;
-        if s != Status::Ok && s != Status::Invalid {
+        // `Invalid` carries a reason text and `GpsLocked` carries `gps_age_ms`: both keep their payload.
+        if !matches!(s, Status::Ok | Status::Invalid | Status::GpsLocked) {
             o.n = 1; // a refusal carries no partial answer
         }
         o.n
@@ -770,11 +825,11 @@ impl Session {
                 }
                 let want = ferrite_core::ssb::Patch { len, sha: sha.try_into().unwrap() };
                 if want.sha != ferrite_core::ssb::KNOWN_SHA256 {
-                    o.put(b"ssb: not the stock patch Ferrite knows");
+                    o.put(b"ssb: not the stock patch Cementite knows");
                     return Status::Invalid;
                 }
                 if d.layout_found() != 0 {
-                    o.put(b"ssb: finish the update in Ferrite Console first");
+                    o.put(b"ssb: finish the update in Cementite Console first");
                     return Status::Invalid;
                 }
                 if d.ssb() == Some(want) {
@@ -812,10 +867,97 @@ impl Session {
         if d.ssb_write(w) { Status::Ok } else { Status::Busy }
     }
 
+    /// `MAP_WRITE` (APRS map v2 §10): the tile map's own write path, never `DATA_WRITE` or an update; the USB cable
+    /// only, never while the map view is up (it reads the flash) or while the chip's data waits for Console. The
+    /// store erases, programs and checks the image's CRC; this checks the request and keeps the session's offset,
+    /// running on from the header's 64 bytes.
+    fn map_write<S: ChannelStore>(&mut self, app: &App, st: &S, p: &[u8], o: &mut Out) -> Status {
+        use ferrite_core::link::map::MapWrite;
+        if self.by != crate::remote::BY_CABLE {
+            o.put(b"map: USB cable only");
+            return Status::Invalid;
+        }
+        if app.map_view() {
+            return Status::Busy;
+        }
+        if st.data().layout_found() != 0 {
+            o.put(b"map: finish the update in Ferrite Console first");
+            return Status::Invalid;
+        }
+        let w = match MapWrite::parse(p) {
+            Ok(w) => w,
+            Err(()) => return Status::BadArg,
+        };
+        let d = st.data();
+        match w {
+            MapWrite::Begin { version, total_len, generation, crc } => {
+                let v = u16::from(version);
+                if v != ferrite_core::tmap::image::VERSION {
+                    o.put(b"map: image format version");
+                    return Status::Invalid;
+                }
+                if total_len < 4096 || total_len > ferrite_core::layout::MAP.len() as u32 || total_len % 4 != 0 {
+                    return Status::BadArg;
+                }
+                if self.map.is_some() {
+                    return Status::Busy;
+                }
+                if d.map_writing() && !d.map_write(MapWrite::Abort) {
+                    return Status::Busy;
+                }
+                if !d.map_write(MapWrite::Begin { version, total_len, generation, crc }) {
+                    return Status::Busy;
+                }
+                self.map = Some(MapSession { total_len, off: 64 });
+                Status::Ok
+            }
+            MapWrite::Program { off, len, bytes } => {
+                let Some(mut s) = self.map else { return Status::BadArg };
+                if off != s.off || off as u64 + len as u64 > s.total_len as u64 {
+                    return Status::BadArg;
+                }
+                if !d.map_write(MapWrite::Program { off, len, bytes }) {
+                    self.map = None;
+                    return map_write_refused(d.map_error(), o);
+                }
+                s.off += len as u32;
+                self.map = Some(s);
+                Status::Ok
+            }
+            MapWrite::Finish { header } => {
+                let Some(s) = self.map else { return Status::BadArg };
+                if s.off != s.total_len {
+                    return Status::BadArg;
+                }
+                if !d.map_write(MapWrite::Finish { header }) {
+                    self.map = None;
+                    return map_write_refused(d.map_error(), o);
+                }
+                self.map = None;
+                Status::Ok
+            }
+            MapWrite::Abort => {
+                if !d.map_write(MapWrite::Abort) {
+                    return Status::Busy;
+                }
+                self.map = None;
+                Status::Ok
+            }
+        }
+    }
+
     fn hello<S: ChannelStore>(&mut self, app: &App, st: &S, dev: &Device, p: &[u8], o: &mut Out) -> Status {
         self.hellos = self.hellos.wrapping_add(1);
         // LINK-51: the first reserved byte's bit 0 asks for compression; granted while the shared block is free
-        self.lz = p.get(1).is_some_and(|b| b & 1 != 0) && self.lz_free;
+        #[cfg(feature = "lz")]
+        {
+            self.lz = p.get(1).is_some_and(|b| b & 1 != 0) && self.lz_free;
+        }
+        #[cfg(not(feature = "lz"))]
+        {
+            self.lz = false; // LINK-51: this build has no compression block
+            let _ = p;
+        }
         self.audio = 0; // LINK-13.5: listening ends with the session
         o.put(&[PROTOCOL, MAX_PAYLOAD as u8, self.authorised(app) as u8]);
         o.text(VERSION.as_bytes());
@@ -825,7 +967,10 @@ impl Session {
         let lz = if self.lz { caps::LZ } else { 0 };
         let audio = if self.by == crate::remote::BY_CABLE { caps::AUDIO } else { 0 };
         let cmds = if cfg!(feature = "line-cmds") { caps::LINE_CMDS } else { 0 };
-        o.put(&[lz | audio | cmds]);
+        let names = caps::CHAN_UTF8; // CHANUTF: v3 pointers, NAME_POOL / FONT_PACK / NAME_MARK
+        let map = caps::MAP; // APRS map v2 §10: MAP_INFO / MAP_WRITE
+        let time = caps::TIME_SYNC; // FR-2/FR-4: TIME_SYNC / TIME_SET
+        o.put(&[lz | audio | cmds | names | map | time]);
         layouts(st, o); // LINK-62
         o.put(&lists_gen(st).to_le_bytes()); // LINK-71
         Status::Ok
@@ -861,6 +1006,7 @@ impl Session {
     fn begin(&mut self, app: &mut App, p: &[u8]) -> Status {
         let Some(b) = p.get(..2) else { return Status::BadArg };
         (self.session, self.total, self.done) = (true, u16::from_le_bytes([b[0], b[1]]), 0);
+        self.name_session = false;
         app.link_write_progress();
         Status::Ok
     }
@@ -870,10 +1016,13 @@ impl Session {
             app.link_write_done();
         }
         (self.session, self.cancelled, self.asm_len) = (false, false, 0);
+        self.name_session = false;
     }
 
     /// `req` queues a store op, `own` reads your own ACARS frequencies (LINK-74).
-    fn write(&mut self, app: &mut App, req: &dyn Fn(Op) -> bool, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
+    fn write(&mut self, app: &mut App, req: &dyn Fn(Op) -> bool, own: &dyn Fn() -> [u32; crate::acars::OWN], mark: &dyn Fn(&[u8]) -> bool, p: &[u8], o: &mut Out) -> Status {
+        #[cfg(not(feature = "acars"))]
+        let _ = (req, own);
         if p.len() < 7 {
             return Status::BadArg;
         }
@@ -899,7 +1048,17 @@ impl Session {
             what::SETTINGS if idx == 0 => apply_settings(app, rec),
             what::APRS if idx == 0 => sub::aprs_apply(app, rec, o), // LINK-43
             what::RADIO if idx == 0 => radio_apply(app, rec), // LINK-66
+            #[cfg(feature = "acars")]
             what::ACARS_OWN if idx == 0 => acars_own_apply(app, req, own, rec, o), // LINK-74
+            what::FT8_CFG if idx == 0 => ftx_cfg_apply(app, rec, o),
+            what::NAME_MARK if idx == 0 && rec.len() == 16 => {
+                if mark(rec) {
+                    self.name_session = rec != [0u8; 16];
+                    Status::Ok
+                } else {
+                    Status::Busy
+                }
+            }
             _ => Status::Refused,
         };
         if s == Status::Ok && self.session {
@@ -913,7 +1072,7 @@ impl Session {
     /// assembled is dropped.
     fn write_many(&mut self, p: &[u8]) -> Status {
         let Some((&w, recs)) = p.split_first() else { return Status::BadArg };
-        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO) {
+        if !matches!(w, what::CHANNEL | what::ZONE | what::PRESET | what::CONTACT | what::POSITION | what::QUICK | what::WAYPOINT | what::DTMF | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO | what::NAME_POOL | what::FONT_PACK) {
             return Status::BadArg; // the settings are one record, larger than a frame: WRITE
         }
         let mut r = recs;
@@ -941,8 +1100,11 @@ impl Session {
         } else {
             let at = m.at as usize;
             let (idx, l) = (le16(&self.asm[at..]), self.asm[at + 2] as usize);
-            let s = apply(app, st, m.what, idx, &self.asm[at + 3..at + 3 + l], &mut o);
+            let s = apply(app, st, m.what, idx, &self.asm[at + 3..at + 3 + l], &mut o, self.name_session);
             if s == Status::Ok {
+                if matches!(m.what, what::NAME_POOL | what::FONT_PACK) {
+                    self.name_session = true; // CHANUTF: the session is writing the pool / pack
+                }
                 (m.done, m.at) = (m.done + 1, (at + 3 + l) as u8);
                 if self.session {
                     self.done = self.done.saturating_add(1);
@@ -1015,27 +1177,133 @@ fn le16(b: &[u8]) -> u16 {
 /// The earliest and latest clock `CLOCK` takes (2020 to 2099).
 const CLOCK_RANGE: core::ops::Range<u32> = 1_577_836_800..4_102_444_800;
 
-/// `CLOCK` (LINK-65, GPS-23, SAT-3): UTC seconds set the clock as 0 6 6 does by hand; the answer is the clock now
-/// and its source.
-fn clock(app: &mut App, p: &[u8], o: &mut Out) -> Status {
-    let (now, src) = match p {
-        [] => match app.sat_now() {
-            Some(t) => (t, if app.sat.by_gps { 1 } else { 2 }),
-            None => (0, 0),
-        },
-        [a, b, c, d] => {
-            let t = u32::from_le_bytes([*a, *b, *c, *d]);
-            if !CLOCK_RANGE.contains(&t) {
-                return Status::BadArg;
-            }
-            app.set_clock_by_hand(t);
-            (t, 2)
-        }
-        _ => return Status::BadArg,
+/// `CLOCK` (LINK-65, GPS-23, SAT-3): UTC seconds set the clock through the same manual event / GPS protection
+/// state machine as 0 6 6, applied at the frame's ISR receive tick T2 (FR-7, no housekeeping wait); the answer
+/// is the clock now and its real source (0 none, 1 GPS-owned, 2 manual). The old 4-byte path answers Ok even
+/// inside the GPS protection window and for a stale/late event, with the clock and source unchanged (FR-7).
+/// Range errors stay BadArg.
+fn clock(app: &mut App, p: &[u8], frame_t2: Option<u64>, tick: &dyn Fn() -> u64, o: &mut Out) -> Status {
+    let value = match clock_value(p) {
+        Ok(v) => v,
+        Err(s) => return s,
     };
-    o.put(&now.to_le_bytes());
-    o.put(&[src]);
+    if let Some(t) = value {
+        // A marker lost to overflow or a missing T2 must never borrow the current tick; the old client's
+        // request is safely ignored (Ok, unchanged) so its satellite write still goes on.
+        if let Some(t2) = frame_t2 {
+            let _ = app.manual_clock_at(u64::from(t) * 1000, t2);
+        }
+    }
+    clock_reply(app, tick(), o);
     Status::Ok
+}
+
+/// `CLOCK` payload validation without applying: empty reads; 4 bytes in range set; anything else BadArg.
+fn clock_value(p: &[u8]) -> Result<Option<u32>, Status> {
+    if let [a, b, c, d] = *p {
+        let t = u32::from_le_bytes([a, b, c, d]);
+        if !CLOCK_RANGE.contains(&t) {
+            return Err(Status::BadArg);
+        }
+        Ok(Some(t))
+    } else if p.is_empty() {
+        Ok(None)
+    } else {
+        Err(Status::BadArg)
+    }
+}
+
+/// The `CLOCK` read answer: UTC seconds now (u32, 0 unset) and the real source byte (0 none, 1 GPS, 2 manual).
+fn clock_reply(app: &App, tick: u64, o: &mut Out) {
+    let snap = app.clock_snapshot_at(tick);
+    let now_s = snap.utc_ms.map_or(0, |ms| (ms / 1000) as u32);
+    o.put(&now_s.to_le_bytes());
+    o.put(&[snap.source]);
+}
+
+/// `TIME_SYNC` (FR-2/§6.2): a read-only measurement at the frame's ISR receive tick T2 and the send-stack
+/// commit tick T3. T3 is sampled at the end of handling; UTC(T2) and UTC(T3) both come from the one `UtcClock`
+/// at those ticks. A missing T2 (overflow/lost marker) is an explicit `Invalid`, never replaced by a newer tick.
+#[inline(never)]
+fn time_sync(app: &mut App, p: &[u8], frame_t2: Option<u64>, tick: &dyn Fn() -> u64, o: &mut Out) -> Status {
+    if !p.is_empty() {
+        return Status::BadArg;
+    }
+    let Some(t2) = frame_t2 else {
+        return Status::Invalid;
+    };
+    let snap = app.clock_snapshot_at(t2);
+    // T3 is the complete answer's release to the send stack; no prediction and no second frame.
+    let t3 = tick();
+    let (utc_t2, utc_t3) = if snap.valid {
+        (snap.utc_ms.unwrap_or(0), app.utc_at(t3).unwrap_or(0))
+    } else {
+        (0, 0)
+    };
+    let ans = wire::time::SyncAnswer {
+        clock_valid: snap.valid,
+        source: snap.source,
+        protected: snap.protected,
+        gps_age_ms: snap.gps_age_ms,
+        t2_tick: t2,
+        t3_tick: t3,
+        utc_t2_ms: utc_t2,
+        utc_t3_ms: utc_t3,
+    };
+    o.put(&ans.encode());
+    Status::Ok
+}
+
+/// `TIME_SET` (FR-4/FR-5/§6.3): a manual setting applied atomically at T2. Both modes are explicit in the
+/// shared `SetRequest`: an absolute UTC target at T2, or a signed correction to the unified UTC(T2). Invalid
+/// mode/length, a correction while the clock is unset, or a target outside 2020-2099 is `BadArg`. A fresh GPS
+/// report answers `GpsLocked` with the current age (never truncated); a stale event answers `Invalid` and
+/// changes nothing; success returns the real applied UTC/source/age.
+#[inline(never)]
+fn time_set(app: &mut App, p: &[u8], frame_t2: Option<u64>, o: &mut Out) -> Status {
+    let (target, t2) = match time_set_target(app, p, frame_t2) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let outcome = app.manual_clock_at(target, t2);
+    if let ManualOutcome::Stale = outcome {
+        return Status::Invalid;
+    }
+    let snap = app.clock_snapshot_at(t2);
+    if let ManualOutcome::Applied = outcome {
+        let ans = wire::time::SetAnswer { utc_ms: snap.utc_ms.unwrap_or(0), source: snap.source, gps_age_ms: snap.gps_age_ms };
+        o.put(&ans.encode());
+        Status::Ok
+    } else {
+        o.put(&wire::time::locked_age(snap.gps_age_ms));
+        Status::GpsLocked
+    }
+}
+
+/// Decode/validate a `TIME_SET` request and compute its target at T2 (without applying).
+fn time_set_target(app: &App, p: &[u8], frame_t2: Option<u64>) -> Result<(u64, u64), Status> {
+    let Some(req) = wire::time::SetRequest::decode(p) else {
+        return Err(Status::BadArg);
+    };
+    let Some(t2) = frame_t2 else {
+        if let wire::time::SetRequest::Absolute(ms) = req {
+            if !wire::time::in_range(ms) {
+                return Err(Status::BadArg);
+            }
+        }
+        return Err(Status::Invalid);
+    };
+    let target = match req {
+        wire::time::SetRequest::Absolute(ms) => ms,
+        wire::time::SetRequest::Correction(delta) => match app.utc_at(t2).and_then(|b| b.checked_add_signed(delta)) {
+            Some(t) => t,
+            None => return Err(Status::BadArg),
+        },
+    };
+    if !wire::time::in_range(target) {
+        return Err(Status::BadArg);
+    }
+    Ok((target, t2))
 }
 
 fn request<S: ChannelStore>(st: &S, op: Op) -> Status {
@@ -1278,6 +1546,32 @@ fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+/// APRS map v2 §10: a refused `MAP_WRITE` step's answer, from the store's last map error: a CRC mismatch or a
+/// flash failure is `invalid` with its reason; anything else (or none) is `busy`.
+fn map_write_refused(error: u8, o: &mut Out) -> Status {
+    use ferrite_core::link::map::{ERR_CRC, ERR_FLASH};
+    match error {
+        ERR_CRC => {
+            o.put(b"map: image CRC mismatch");
+            Status::Invalid
+        }
+        ERR_FLASH => {
+            o.put(b"flash: a write failed");
+            Status::Invalid
+        }
+        _ => Status::Busy,
+    }
+}
+
+/// APRS map v2 §10: the map image's status record: its state, format version, tile count, generation, length and
+/// last write error, from the store's flash and write state.
+fn map_info<S: ChannelStore>(st: &S, o: &mut Out) -> Status {
+    let d = st.data();
+    let ans = wire::map::info(&mut |a, b| d.data_read(a, b), d.map_writing(), d.map_error());
+    o.put(&ans);
+    Status::Ok
+}
+
 /// `DATA_READ` (LINK-59): bytes or a CRC of the data range, never calibration or the update area; `busy` while the
 /// store still has writes to make (a read-back then shows them all).
 fn data_read<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> Status {
@@ -1323,11 +1617,13 @@ fn data_read<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> Status {
 }
 
 /// LINK-60 (decision 339): the layout header and the migration mark are the store's own (the begin and the stamp
-/// write them), never a raw write's.
+/// write them), the name pool/fonts/mark and the FTX log are the store's rings, never a raw write's.
 fn stores_own(addr: u32, len: u32) -> bool {
-    use ferrite_core::layout::{LAYOUT_HEADER, MIGRATE_MARK};
+    use ferrite_core::layout::{FONTS, FTX_LOG, LAYOUT_HEADER, MIGRATE_MARK, NAME_MARK, NAME_POOL};
     let end = addr as u64 + len as u64;
-    [LAYOUT_HEADER, MIGRATE_MARK].iter().any(|r| (addr as u64) < r.end as u64 && end > r.start as u64)
+    [LAYOUT_HEADER, MIGRATE_MARK, NAME_POOL, FONTS, NAME_MARK, FTX_LOG]
+        .iter()
+        .any(|r| (addr as u64) < r.end as u64 && end > r.start as u64)
 }
 
 /// `DATA_WRITE` (LINK-60): a sector erased, bytes programmed or the header stamped, queued for the store's owner
@@ -1364,7 +1660,7 @@ fn data_write<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> (Status, bool) 
         }
         [STAMP, v0, v1] => {
             if u16::from_le_bytes([*v0, *v1]) != ferrite_core::layout::LAYOUT_VERSION {
-                o.put(b"layout: this firmware stores layout 3");
+                o.put(b"layout: this firmware stores layout 4");
                 return (Status::Invalid, false);
             }
             DataWrite::Stamp
@@ -1472,6 +1768,45 @@ fn radio_apply(app: &mut App, rec: &[u8]) -> Status {
     Status::Ok
 }
 
+/// FT8 internal settings record (`what::FT8_CFG`): Grid, TX offset, Hold offset, Power, Modulation.
+fn ftx_cfg_record(app: &App, w: &mut Window) {
+    let c = ferrite_core::ftx_qso::FtxCfg {
+        grid: ferrite_core::ftx_qso::StrBuf::from_bytes(app.set.ftx_grid.as_bytes()),
+        tx_hz: app.set.ftx_tx_hz,
+        hold_tx: app.set.ftx_hold_tx,
+        power: app.set.ftx_power,
+        shape: app.set.ftx_shape.min(2),
+    };
+    w.put(&ferrite_core::ftx_qso::encode_cfg_link(&c));
+}
+
+/// FT8 internal settings written (`what::FT8_CFG`): checked as the radio's FT8 settings screen checks them. A
+/// record from before the shaping byte is still taken, and leaves the modulation alone.
+fn ftx_cfg_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
+    if rec.len() != ferrite_core::link::FT8_CFG_LEN && rec.len() != ferrite_core::ftx_qso::CFG_LINK_LEN_OLD {
+        return Status::BadArg;
+    }
+    let c = match ferrite_core::ftx_qso::decode_cfg_link(rec) {
+        Ok(c) => c,
+        Err(why) => {
+            o.put(why.as_bytes());
+            return Status::Invalid;
+        }
+    };
+    let mut g = crate::settings::Text::EMPTY;
+    for &b in c.grid.as_bytes() {
+        g.push(b);
+    }
+    app.set.ftx_grid = g;
+    app.set.ftx_tx_hz = c.tx_hz;
+    app.set.ftx_hold_tx = c.hold_tx;
+    app.set.ftx_power = c.power;
+    if rec.len() == ferrite_core::link::FT8_CFG_LEN {
+        app.set.ftx_shape = c.shape;
+    }
+    Status::Ok
+}
+
 /// Settings the link never changes (LINK-5): the region, Extend TX, the PIN, setup, the cable port (the link
 /// would lose its own port), the KISS port and the spare bytes. Dry TX (TX-48) isn't in the record at all. A written
 /// record keeps the radio's. The callsign is written, in capitals as on the radio (LINK-26, decision 77: as nicFW's
@@ -1542,6 +1877,7 @@ fn name_of<const N: usize>(b: &[u8]) -> Option<Buf<N>> {
 fn transfer(ty: u8, p: &[u8]) -> bool {
     match ty {
         msg::READ | msg::WRITE | msg::DELETE | msg::BEGIN | msg::USED | msg::READ_MANY | msg::WRITE_MANY | msg::LOG_READ | msg::HEARD | msg::MSGS | msg::STOCK_RESTORE | msg::DATA_READ | msg::DATA_WRITE | msg::SSB_WRITE => true,
+        msg::MAP_WRITE => p.first() == Some(&wire::map::PROGRAM), // APRS map v2 §10: the image's bytes are the transfer
         msg::STREAM => p.first().is_some_and(|&t| t != msg::UI),
         _ => false,
     }
@@ -1554,6 +1890,21 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             Some(c) => channel_save(&c, win),
             None => return Status::NotFound,
         },
+        // CHANUTF: the name pool (0) and glyph pack (1) as fixed 200-byte chunks, as written
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            let total = name_region_len(kind);
+            let start = idx as u32 * name_chunk_step();
+            if start >= total {
+                return Status::BadArg;
+            }
+            let n = (total - start).min(name_chunk_step()) as usize;
+            let mut b = [0u8; ferrite_core::name::NAME_CHUNK];
+            if !st.name_chunk_read(kind, idx, &mut b[..n]) {
+                return Status::NotFound;
+            }
+            win.put(&b[..n]);
+        }
         what::ZONE => match st.zone_name(idx).filter(|_| idx < st.zones()) {
             Some(n) => zone_save(n.as_bytes(), &st.data().zone_cfg(idx), win),
             None => return Status::NotFound,
@@ -1580,7 +1931,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
             }
             None => return Status::NotFound,
         },
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO | what::FTX_LOG => return lists::record(st, w, idx, win), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, FTX_LOG
         // LINK-71: a list sector's hash
         what::LIST_HASH => match st.sector_hash(idx).filter(|_| idx < what::LIST_SECTORS) {
             Some(h) => win.put(&h.to_le_bytes()),
@@ -1591,7 +1942,9 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
     Status::Ok
 }
 
-fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
+fn read<S: ChannelStore>(app: &App, st: &S, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
+    #[cfg(not(feature = "acars"))]
+    let _ = own;
     if p.len() < 6 {
         return Status::BadArg;
     }
@@ -1604,7 +1957,24 @@ fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate:
         what::APRS if idx == 0 => sub::aprs_record(app, &mut win), // LINK-43
         what::RADIO if idx == 0 => radio_record(app, fix, &mut win), // LINK-66
         // LINK-74: your own ACARS frequencies, from flash
+        #[cfg(feature = "acars")]
         what::ACARS_OWN if idx == 0 => own().iter().for_each(|f| win.put(&f.to_le_bytes())),
+        what::FT8_CFG if idx == 0 => ftx_cfg_record(app, &mut win),
+        // CHANUTF: the 16-byte name-pool maintenance mark (`FNM1`, or all 0xFF / zeroes when none is set)
+        what::NAME_MARK if idx == 0 => {
+            let mut m = [0xFFu8; 16];
+            let _ = st.name_mark_read(&mut m);
+            win.put(&m);
+        }
+        // FTX log status: held (u16), lost (u32), capacity (u16), 8 bytes little-endian
+        what::FTX_LOG if idx == 0 => {
+            let s = ferrite_core::ftxlog::LinkStatus {
+                held: st.data().ftx_logs(),
+                lost: st.data().ftx_log_lost(),
+                capacity: st.data().ftx_log_capacity(),
+            };
+            win.put(&ferrite_core::ftxlog::encode_status(&s));
+        }
         _ => return Status::BadArg,
     }
     let total = win.n;
@@ -1625,8 +1995,23 @@ fn indexes<S: ChannelStore>(st: &S, w: u8) -> Option<u16> {
         what::PRESET => Some(st.data().presets() as u16),
         what::CONTACT => Some(st.data().contacts()),
         what::LIST_HASH => Some(what::LIST_SECTORS), // LINK-71
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            Some(name_region_len(kind).div_ceil(name_chunk_step()) as u16)
+        }
         _ => lists::indexes(st, w),
     }
+}
+
+/// CHANUTF: the byte step of one `NAME_POOL` / `FONT_PACK` chunk.
+fn name_chunk_step() -> u32 {
+    ferrite_core::name::NAME_CHUNK as u32
+}
+
+/// CHANUTF: the length of a named region (`kind` 0 name pool, 1 glyph pack).
+fn name_region_len(kind: u8) -> u32 {
+    let r = if kind == 0 { ferrite_core::layout::NAME_POOL } else { ferrite_core::layout::FONTS };
+    r.end - r.start
 }
 
 /// Whether index `i` of `w` holds a record; a channel from the store's zone map (RAM on the radio), without
@@ -1638,7 +2023,11 @@ fn held<S: ChannelStore>(st: &S, w: u8, i: u16) -> bool {
         what::ZONE => st.zone_name(i).is_some(),
         what::CONTACT => i < st.data().contacts(),
         what::LIST_HASH => true,
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::held(st, w, i),
+        what::NAME_POOL | what::FONT_PACK => {
+            let kind = u8::from(w == what::FONT_PACK);
+            (i as u32) * name_chunk_step() < name_region_len(kind)
+        }
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO | what::FTX_LOG => lists::held(st, w, i),
         _ => st.data().preset(i as u8).is_some(),
     }
 }
@@ -1816,6 +2205,7 @@ fn apply_settings(app: &mut App, rec: &[u8]) -> Status {
     let old = *app.set;
     let mut new = old;
     new.load(&mut Rd { b: rec, n: 0 });
+    new.ftx_upgrade();
     new.sanitize();
     keep_protected(&mut new, &old);
     *app.set = new;
@@ -1828,6 +2218,7 @@ fn apply_settings(app: &mut App, rec: &[u8]) -> Status {
 
 /// LINK-74, ACARS-3.2: your own ACARS frequencies written: each in the airband or 0, else the whole record refused
 /// with the reason; queued for the store only when it changes, and the ACARS screen's pick follows at once.
+#[cfg(feature = "acars")]
 fn acars_own_apply(app: &mut App, req: &dyn Fn(Op) -> bool, cur: &dyn Fn() -> [u32; crate::acars::OWN], rec: &[u8], o: &mut Out) -> Status {
     use crate::acars::{OWN, OWN_RANGE};
     if rec.len() != ferrite_core::link::ACARS_OWN_LEN {
@@ -1849,12 +2240,33 @@ fn acars_own_apply(app: &mut App, req: &dyn Fn(Op) -> bool, cur: &dyn Fn() -> [u
 /// A channel, zone or preset written (`WRITE_MANY`): checked like the radio's own editors (LINK-5), then saved the
 /// same way.
 #[inline(never)] // one copy, not one in `many_step` (flash)
-fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o: &mut Out) -> Status {
+fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o: &mut Out, name_session: bool) -> Status {
     let invalid = |o: &mut Out, why: &[u8]| {
         o.put(why);
         Status::Invalid
     };
     match w {
+        // CHANUTF: the name pool and glyph pack go in fixed 200-byte chunks; index 0 erases the region first.
+        what::NAME_POOL => {
+            if rec.len() > ferrite_core::name::NAME_CHUNK {
+                return Status::BadArg;
+            }
+            if st.name_pool_write(idx, rec) {
+                Status::Ok
+            } else {
+                Status::Busy
+            }
+        }
+        what::FONT_PACK => {
+            if rec.len() > ferrite_core::name::NAME_CHUNK {
+                return Status::BadArg;
+            }
+            if st.font_pack_write(idx, rec) {
+                Status::Ok
+            } else {
+                Status::Busy
+            }
+        }
         what::CHANNEL if idx < MAX_CHANNELS && rec.is_empty() => {
             // LINK-41.2: a record of length 0 deletes the channel (none there: nothing to do)
             if crate::term::radio_channel(app) == Some(idx) {
@@ -1885,8 +2297,20 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             if r.n != rec.len() {
                 return Status::BadArg;
             }
-            let Some(nm) = name_of::<16>(&name) else { return invalid(o, "name: printable ASCII only".as_bytes()) };
-            c.set_name(nm.as_bytes());
+            let is_ref = if name[0] == ferrite_core::name::NAME_REF_TAG {
+                if ferrite_core::name::NameRef::from_bytes(&name).is_none() {
+                    return invalid(o, "name: bad name pointer".as_bytes());
+                }
+                if !name_session {
+                    return invalid(o, "name: v3 pointer outside a name session".as_bytes());
+                }
+                c.name = name;
+                true
+            } else {
+                let Some(nm) = name_of::<16>(&name) else { return invalid(o, "name: printable ASCII only".as_bytes()) };
+                c.set_name(nm.as_bytes());
+                false
+            };
             if c.zone != NO_ZONE && c.zone >= st.zones() {
                 return invalid(o, "zone: no such zone".as_bytes());
             }
@@ -1900,7 +2324,8 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             if !mode_ok || c.cfg.step as usize >= STEPS.len() {
                 return invalid(o, "mode or step out of range".as_bytes());
             }
-            if let Some(m) = out_of_range(&c, &name) {
+            let no_name = [0u8; 16];
+            if let Some(m) = out_of_range(&c, if is_ref { &no_name } else { &name }) {
                 return invalid(o, m.as_bytes());
             }
             if let Err(m) = crate::term::cmd::check(&c) {
@@ -2016,7 +2441,7 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             }
             request(st, Op::SaveContact(c))
         }
-        what::QUICK | what::WAYPOINT | what::DTMF | what::PAGER_NAME | what::PRESET_SKIPS | what::SAT | what::SAT_INFO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64, LINK-75
+        what::QUICK | what::WAYPOINT | what::DTMF | what::PRESET_SKIPS | what::SAT | what::SAT_INFO | what::FTX_QSO => lists::apply(st, w, idx, rec, o), // LINK-54 – LINK-56, LINK-58, LINK-63, LINK-64
         _ => Status::Refused, // nothing else is written over the link (LINK-3)
     }
 }
@@ -2024,6 +2449,10 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
 pub mod lists;
 pub mod state;
 mod sub;
+#[cfg(feature = "lz")]
+pub mod z;
+#[cfg(not(feature = "lz"))]
+#[path = "link/z_plain.rs"]
 pub mod z;
 /// LINK-43: the APRS record's length, for Ferrite Console (which reads its layout from this crate).
 pub use sub::{APRS_REC, APRS_REPLY_AT, APRS_RETRIES_AT, APRS_TEXT_AT};

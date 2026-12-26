@@ -42,3 +42,12 @@ fn wr8(a: u32, v: u8) {
 fn modify(a: u32, clear: u32, set: u32) {
     wr(a, rd(a) & !clear | set);
 }
+
+/// [`modify`] with interrupts held off between its read and its write: for a register that tasks at different
+/// priorities change (ADC1's CTRL2, the APB1 and APB2 clock enables, a UART's enable register). The DSP task
+/// (priority 6) preempts the Radio task (7) and the thread-mode tasks: a plain read-modify-write interrupted by
+/// the capture's start wrote the old value back, ADC1 on software triggers or TMR4 unclocked, and the capture
+/// never announced another half (APRS decoding stopped until a restart: the 0.9.12 known issue, APRS-56.7).
+fn modify_shared(a: u32, clear: u32, set: u32) {
+    critical_section::with(|_| modify(a, clear, set));
+}

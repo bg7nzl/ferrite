@@ -17,7 +17,7 @@ struct A {
 
 impl A {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         app.set.backlight = 0;
         while app.pop_cmd().is_some() {}
         let mut a = A { app, s: Sample::new(), t: 1000, live: LiveAll::default() };

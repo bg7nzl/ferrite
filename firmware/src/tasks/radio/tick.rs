@@ -78,7 +78,7 @@ impl Radio {
             let retune = c.trim() != self.sqcal.trim();
             self.sqcal = c;
             for n in 0..2u8 {
-                if let Some((s, f)) = self.tuned[n as usize] {
+                if let Some((s, f)) = self.tuned[n as usize].filter(|&(s, _)| s != ftx::FT8_TUNED) {
                     if retune && self.path.keyed().is_none() {
                         let w = self.sqcal.rx_word(f);
                         let mut bk = self.chip(n);
@@ -97,13 +97,6 @@ impl Radio {
         self.vox_poll();
         #[cfg(feature = "tx")]
         self.dial_step(); // DTMF-1: the dialled sequence's next step
-        #[cfg(feature = "tx")]
-        let xb = self.xb.is_some();
-        #[cfg(not(feature = "tx"))]
-        let xb = false;
-        if self.hf.is_some() || self.sat.is_some() || self.acars.is_some() || xb || self.scope.is_some() || self.counter.is_some() || self.tsearch.is_some() {
-            self.pager_park(); // DEC-23.1: the modem off while another mode has the chips
-        }
         if self.hf.is_some() {
             self.unread(0); // SQL-21: HF mode reads no slot
             // Keyed from HF mode (HF-23): the keyed tick as from home (TX-30 backstop, TX-31 duty limit, TX-32
@@ -126,12 +119,22 @@ impl Radio {
         }
         // Satellite mode owns both chips while its screen is open (SAT-1, SAT-14): no watch, scan or decoders.
         if self.sat.is_some() {
-            self.unread(0); // SQL-21: the downlink is no slot
+            if self.sat_zif {
+                self.unread(0); // SQL-21: the zero-IF downlink is no slot; its old squelch-closed path
+            } else {
+                self.unread_slots(0); // SQL-21: the downlink is no slot (its squelch to the DSP task: `sat_tick`, SAT-14.3)
+            }
             return self.sat_tick().await;
         }
         // ACARS-11: likewise ACARS, with the VHF chip while its screen is open.
+        #[cfg(feature = "acars")]
         if self.acars.is_some() {
             return self.acars_tick().await;
+        }
+        // FT8: the SI4732 or one BK4829 in zero-IF, watch and scans paused, capture always on.
+        if self.ftx.is_some() {
+            self.unread(0); // SQL-21: the dial is no slot, so the APRS squelch does not hold the capture
+            return self.ftx_tick().await;
         }
         // The crossband repeater owns both chips while it runs (XB-13: no watch, scan or Battery Save); local PTT
         // holds it (XB-14), and that transmission runs as any other.
@@ -332,26 +335,29 @@ impl Radio {
                 aprs_open |= if listening == Some(n) { sq[n as usize] || self.aprs_sq[n as usize].arming() } else { self.kept() & 1 << s != 0 && self.chip(n).status().squelch_open };
             }
         }
-        if aprs_open != self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(aprs_open)).is_ok() {
-            self.aprs_open_sent = aprs_open;
+        self.aprs_squelch(aprs_open);
+        // The bench's FSK modem test reads its flags on the listening chip.
+        #[cfg(feature = "bench")]
+        if self.fsk.is_some() {
+            self.fsk_tick();
         }
-        // SAME on a weather channel's chip (DEC-19), then DTMF on the others (DEC-6).
-        self.same_tick(now);
-        self.pager_tick(now); // DEC-23
-        self.dtmf_tick(now, &sq);
         // 2. Scans step while their slot has a chip, on the answer from that chip. Before the watch turn, so the
         // turn gives a step to the other band that band's chip in this tick (decision 166): after it, as until Oct
         // 15, 2026, the old band's chip was tuned to the new frequency for a tick and the right one a tick late,
         // so a 70 cm channel after a 2 m one had 10 ms less of its step, from a chip just woken.
         for i in 0..SLOTS {
-            if !self.scans[i].running() || !self.tuned.iter().any(|t| t.is_some_and(|(s, _)| s as usize == i)) {
+            // APRS-21.2.1 (ferrite#487): a stop on the APRS slot's frequency while that slot listens there has no chip
+            // (APRS-21.2): it steps on as a quiet one, C hearing what is there.
+            let deferred = self.deferred & 1 << i != 0;
+            if !self.scans[i].running() || !deferred && !self.tuned.iter().any(|t| t.is_some_and(|(s, _)| s as usize == i)) {
                 continue;
             }
+            let open = scan_open[i] && !deferred;
             let o = if self.chans.is_on(i) {
-                self.chans.tick(i, &mut self.scans[i], now, scan_open[i])
+                self.chans.tick(i, &mut self.scans[i], now, open)
             } else {
                 let r = Range { skipped: if self.preset_slot as usize == i { &self.preset_skips[..self.preset_n as usize] } else { &[] }, ..self.ranges[i] };
-                self.scans[i].tick(&r, now, scan_open[i])
+                self.scans[i].tick(&r, now, open)
             };
             if o.ended {
                 self.chans_end(i, o.hit.is_some()); // SCAN-28: ended on a hit (Resume "Stop"), it keeps the hit's
@@ -383,6 +389,7 @@ impl Radio {
         // WATCH-17.5: a chip whose own squelch bit reads open with stock's count running keeps its turn
         self.watcher.rising(rise);
         let out = self.watcher.turn(now, &cfg, sq, heard, keyed);
+        self.deferred = out.defer;
         self.live.dropped = out.dropped;
         // 2a. The tone hint (TSRCH-12, TSRCH-15): on the chip listening, for the slot the watch holds for audio.
         self.hint_tick(now, listening, &sq, &toned, out.audio);
@@ -522,11 +529,22 @@ impl Radio {
     /// mid-packet kept the capture at full clock for the whole mode and its carrier made every beacon "busy".
     #[inline(never)]
     fn unread(&mut self, read: u8) {
+        self.unread_slots(read);
+        self.aprs_squelch(false);
+    }
+
+    /// [`Radio::unread`]'s slots alone: satellite mode sends the downlink's squelch itself (SAT-14.3).
+    fn unread_slots(&mut self, read: u8) {
         self.watcher.unread(read);
         self.carrier &= read;
         self.live.unread(read);
-        if self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(false)).is_ok() {
-            self.aprs_open_sent = false;
+    }
+
+    /// PWR-26.9: the APRS decoder's squelch to the DSP task when it changes (the APRS slot's, or in satellite mode
+    /// the downlink's, SAT-14.3).
+    pub(super) fn aprs_squelch(&mut self, open: bool) {
+        if open != self.aprs_open_sent && crate::chan::DSP.try_send(ferrite_core::msg::DspCmd::Squelch(open)).is_ok() {
+            self.aprs_open_sent = open;
         }
     }
 

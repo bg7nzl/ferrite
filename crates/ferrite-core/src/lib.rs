@@ -11,12 +11,14 @@
 extern crate std;
 
 pub mod acars;
+#[cfg(feature = "acars")]
 pub mod acarsrx;
 pub mod acc;
 pub mod airlines;
 pub mod audio;
 pub mod audioout;
 pub mod battery;
+pub mod carrier;
 pub mod flashstats;
 pub mod chipid;
 pub mod chipown;
@@ -28,12 +30,21 @@ pub mod ssb;
 pub mod stuck;
 pub mod dcs;
 pub mod decoders;
-pub mod dtmfrx;
+pub mod discipline;
+pub mod slot;
 #[cfg(feature = "bench")]
 pub mod fskbench;
 pub mod freq;
+pub mod ftx_ft4;
+pub mod ftx_gfsk;
+pub mod ftx_map;
+pub mod ftx_qso;
+pub mod ftx_state;
+pub mod ftx_tx;
+pub mod ftxlog;
 pub mod gps;
 pub mod gpspower;
+pub mod marker;
 pub mod keys;
 pub mod layout;
 pub mod lease;
@@ -49,7 +60,6 @@ pub mod memmap;
 pub mod msg;
 pub mod name;
 pub mod part;
-pub mod pagerrx;
 pub mod path;
 pub mod rawaudio;
 pub mod rxmeter;
@@ -57,18 +67,22 @@ pub mod rxmeter;
 pub mod synthfsk;
 pub mod reader;
 pub mod restore;
+pub mod rmc;
 pub mod rxaudio;
 pub mod rxlevel;
 pub mod rxsleep;
-pub mod same;
-pub mod same_rx;
 pub mod sat;
 pub mod scan;
 pub mod settle;
 pub mod softsq;
 pub mod sstv;
+pub mod tmap;
 /// The SSTV codec, for the App and the firmware.
 pub use usstv;
+/// FT4/FT8 codec and the one streaming receiver that occupies the decoder slot.
+pub use esftx;
+pub mod wfcoarse;
+pub mod wfdisp;
 pub mod aprssq;
 pub mod sqcal;
 pub mod sweephold;
@@ -85,6 +99,7 @@ pub mod txsuite;
 #[cfg(feature = "bench")]
 pub mod txtest;
 pub mod uid;
+pub mod utc;
 pub mod vox;
 pub mod watch;
 pub mod xb;

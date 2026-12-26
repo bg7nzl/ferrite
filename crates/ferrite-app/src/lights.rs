@@ -11,7 +11,7 @@
 //!   (DISP-16, DISP-23).
 //! - **LEDs:** red while transmitting, green while a slot receives; while the screen is dark, a heartbeat in the
 //!   battery's colour (green above 80 %, yellow = both between the low warning and 80 %, red at or below it):
-//!   one short flash every 5 s, or a double flash every 2 s while a message or alert is unread. A big link transfer
+//!   one short flash every 5 s, or a double flash every 2 s while a message or page is unread. A big link transfer
 //!   is tracked (the update's busy note) but lights nothing; only the stock restore flashes green (DISP-30).
 
 use crate::settings::{AUTO_LOCK_TIMES, AUTO_OFF_TIMES, BACKLIGHT_TIMES};
@@ -112,7 +112,7 @@ impl App {
         match self.set.keypad_light {
             0 => false,
             1 => lit,
-            2 => lit && self.now.wrapping_sub(self.pressed) < KEY_LIGHT_MS,
+            2 => lit && self.now().wrapping_sub(self.pressed) < KEY_LIGHT_MS,
             _ => true,
         }
     }
@@ -138,7 +138,7 @@ impl App {
 
     /// How long ago the last transfer frame came (0 when the link's clock ran ahead of the App's last tick).
     fn xfer_ago(&self) -> u32 {
-        if after(self.xfer, self.now) { 0 } else { self.now.wrapping_sub(self.xfer) }
+        if after(self.xfer, self.now()) { 0 } else { self.now().wrapping_sub(self.xfer) }
     }
 
     /// The LEDs (0 7 6).
@@ -168,8 +168,8 @@ impl App {
             _ => (true, false),
         };
         let unread = [(true, false), (false, true), (true, false)];
-        let (period, flashes): (u32, &[(bool, bool)]) = if self.badge() > 0 || self.alert & crate::ALERT_UNREAD != 0 { (UNREAD_MS, &unread) } else { (BEAT_MS, &[(red, green)][..]) };
-        let t = self.now % period;
+        let (period, flashes): (u32, &[(bool, bool)]) = if self.badge() > 0 { (UNREAD_MS, &unread) } else { (BEAT_MS, &[(red, green)][..]) };
+        let t = self.now() % period;
         let mut next_ms = period - t;
         for (i, &(r, g)) in flashes.iter().enumerate() {
             let start = i as u32 * NEXT_FLASH_MS;
@@ -217,7 +217,7 @@ impl App {
     pub fn backlight_out(&mut self) {
         let bl = BACKLIGHT_TIMES[self.set.backlight as usize % BACKLIGHT_TIMES.len()] as u32 * 1000;
         if bl != 0 {
-            self.seen = self.now.wrapping_sub(bl);
+            self.seen = self.now().wrapping_sub(bl);
         }
     }
 

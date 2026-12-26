@@ -10,7 +10,9 @@ use crate::sstv::{headers, mode_secs, views, SEND_MODES, VIEW_CARD};
 use crate::slot::Item;
 use crate::{App, Screen};
 use ferrite_core::keys::Key;
-use ferrite_core::sstv::{self, Header, HEADER_LEN, LINES, ROW_LEN, SLOTS, TEST_CARD, WIDTH};
+use ferrite_core::sstv::{
+    self, Header, HEADER_LEN, LINES, PALETTE_LEN, PIXEL_INDEXED, PIXEL_RGB332, ROW_LEN, SLOTS, TEST_CARD, WIDTH,
+};
 use ferrite_ui::assets::*;
 use ferrite_ui::gfx::*;
 use ferrite_ui::panel::Panel;
@@ -52,6 +54,21 @@ fn header(st: &impl ChannelStore, s: u8) -> Option<Header> {
     st.data().data_read(sstv::slot_addr(s), &mut b).then(|| Header::decode(&b)).flatten()
 }
 
+/// The picture to send's palette (None: no flash, or nothing written there).
+fn palette(st: &impl ChannelStore, s: u8) -> Option<[u8; PALETTE_LEN]> {
+    let mut p = [0xFFu8; PALETTE_LEN];
+    st.data().data_read(sstv::palette_addr(s), &mut p).then_some(p)
+}
+
+/// One stored byte as the RGB565 the panel draws: a palette index or an RGB332 value.
+fn pixel(h: Option<Header>, palette: Option<&[u8; PALETTE_LEN]>, src: &[u8; ROW_LEN], x: usize) -> u16 {
+    match h.map(|h| h.pixels) {
+        Some(PIXEL_INDEXED) => palette.and_then(|p| sstv::palette_rgb565(p, src[x])).unwrap_or(0),
+        Some(PIXEL_RGB332) => sstv::rgb332_to_rgb565(src[x]),
+        _ => 0,
+    }
+}
+
 impl Sstv {
     fn step_view(app: &mut App, st: &impl ChannelStore, d: i32) {
         let hs = headers(st);
@@ -86,6 +103,8 @@ impl Sstv {
     fn draw_rows(app: &App, lcd: &mut impl Panel, st: &impl ChannelStore, from: i32, to: i32) {
         let v = app.sstv.view;
         let call = app.set.callsign.as_bytes();
+        let h = (v != VIEW_CARD).then(|| header(st, v)).flatten();
+        let pal = (h.map(|h| h.pixels) == Some(PIXEL_INDEXED)).then(|| palette(st, v)).flatten();
         let mut src = [0u8; ROW_LEN];
         let mut px = [0u16; 240];
         // only the rows of the band being drawn (`banded`: each band calls this again)
@@ -103,7 +122,7 @@ impl Sstv {
                 }
                 for (x, p) in px.iter_mut().enumerate() {
                     let sx = (x * 4 / 3).min(WIDTH - 1);
-                    *p = u16::from_le_bytes([src[2 * sx], src[2 * sx + 1]]);
+                    *p = pixel(h, pal.as_ref(), &src, sx);
                 }
             }
             lcd.window(0, TOP + d, 239, TOP + d);
@@ -116,6 +135,8 @@ impl Sstv {
     fn draw_small(app: &App, lcd: &mut impl Panel, st: &impl ChannelStore, from: i32, to: i32) {
         let v = app.sstv.view;
         let call = app.set.callsign.as_bytes();
+        let h = (v != VIEW_CARD).then(|| header(st, v)).flatten();
+        let pal = (h.map(|h| h.pixels) == Some(PIXEL_INDEXED)).then(|| palette(st, v)).flatten();
         let mut src = [0u8; ROW_LEN];
         let mut px = [0u16; TX_W as usize];
         let (r0, r1) = lcd.rows();
@@ -132,7 +153,7 @@ impl Sstv {
                 }
                 for (x, p) in px.iter_mut().enumerate() {
                     let sx = (x * 2).min(WIDTH - 1);
-                    *p = u16::from_le_bytes([src[2 * sx], src[2 * sx + 1]]);
+                    *p = pixel(h, pal.as_ref(), &src, sx);
                 }
             }
             lcd.window(TX_X, TOP + d, TX_X + TX_W - 1, TOP + d);
@@ -167,7 +188,7 @@ impl Sstv {
         }
         let frames = ferrite_core::usstv::Mode::by_vis(t.vis).map_or(1, |m| m.frames).max(1);
         let line = (app.sstv.frame + 1).min(frames);
-        let left = mode_secs(t.vis).saturating_sub(app.now.wrapping_sub(t.at_ms) / 1000);
+        let left = mode_secs(t.vis).saturating_sub(app.now().wrapping_sub(t.at_ms) / 1000);
         if app.dirty(R_SUB, Mix::new().h(&line).h(&frames).h(&left).get()) {
             let y = TOP + TX_H + 70;
             ferrite_ui::canvas::banded(lcd, 0, y, 240, 40, BG, |lcd| {
@@ -191,7 +212,7 @@ impl Sstv {
         if let Some(t) = app.sstv.tx {
             let _ = ufmt::uwrite!(l1, "Sending {}", sstv::mode_name(t.vis));
             let frames = ferrite_core::usstv::Mode::by_vis(t.vis).map_or(1, |m| m.frames);
-            let left = mode_secs(t.vis).saturating_sub(app.now.wrapping_sub(t.at_ms) / 1000);
+            let left = mode_secs(t.vis).saturating_sub(app.now().wrapping_sub(t.at_ms) / 1000);
             let _ = ufmt::uwrite!(l2, "Line {} of {}, {}:{}{} left", app.sstv.frame + 1, frames, left / 60, if left % 60 < 10 { "0" } else { "" }, left % 60);
             l3.set(b"BACK stops");
             return;

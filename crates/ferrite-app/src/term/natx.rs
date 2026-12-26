@@ -13,6 +13,13 @@ use crate::App;
 use ferrite_core::freq::Freq10;
 use ferrite_ui::text::Buf;
 
+/// GPS-34/FR-13: the terminal's satellite list reads the sky watch, which carries real data only while a GPS
+/// Position or Satellites page (the detail NMEA set) is open; otherwise its list is explicitly empty instead of
+/// a stale cache, and the terminal does not ask for GSA/GSV itself.
+fn sky_shown(app: &App, data: &dyn crate::data::Data, now: u32) -> bool {
+    crate::gpsdata::demand(app, data, false, now).sky
+}
+
 /// Why slot `s` can't be changed from here now (the keypad's checks), as the program's refusal codes: 2
 /// transmitting, 1 the APRS slot (APRS-19: the note says whose), 4 scanning; 0 it can.
 fn slot_held(t: &mut Term, app: &App, s: u8) -> i32 {
@@ -90,12 +97,13 @@ impl Term {
                     k => app.change(it, if k == 6 { 1 } else { -1 }),
                 }
             }
-            // a list's length: 0 APRS heard, 1 messages, 2 the GPS satellites in view
+            // a list's length: 0 APRS heard, 1 messages, 2 the GPS satellites in view (only with the detail set)
             N_NLIST => {
                 return match a {
                     0 => d.stations(),
                     1 => d.messages(),
-                    _ => d.sats() as u16,
+                    _ if sky_shown(app, d, self.now) => d.sats() as u16,
+                    _ => 0,
                 } as i32
             }
             // list a's row x[1], field x[2]: text is printed, numbers given back
@@ -134,6 +142,9 @@ impl Term {
                         }
                     }
                     _ => {
+                        if !sky_shown(app, d, self.now) {
+                            return 0;
+                        }
                         let Some(s) = d.sat(i as u8) else { return 0 };
                         return match f {
                             0 => s.prn as i32,
@@ -179,6 +190,9 @@ impl Term {
                         if app.aprs_holder().is_none() {
                             return 7;
                         }
+                        if crate::screens::opts::beacon_missing_position(app, d) == Some(true) {
+                            return self.no(b"no position"); // GPS-33.1: off with no fresh position
+                        }
                         if !d.request(Op::BeaconNow) {
                             return if app.set.callsign.as_bytes().is_empty() { 2 } else { 6 };
                         }
@@ -192,7 +206,7 @@ impl Term {
                     }
                     7 => {
                         if d.request(Op::MessagesReadAll) {
-                            (app.log_unread, app.inbox, app.pages_unread) = (app.log_unread.saturating_sub(app.badge()), 0, 0); // INBOX-3.2, DEC-22
+                            (app.log_unread, app.inbox) = (app.log_unread.saturating_sub(app.badge()), 0); // INBOX-3.2
                         }
                     }
                     // what was captured, as the typed line (a reply's callsign, from the list)

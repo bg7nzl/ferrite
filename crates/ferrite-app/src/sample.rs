@@ -120,13 +120,9 @@ const STATIONS: [StationRow; 11] = [
 
 // source, age s, frequency, slot, unread, id, x, y, position, name, text
 type EventRow = (Src, u32, Freq10, u8, bool, u32, u16, u16, Option<Pos>, &'static str, &'static str);
-const EVENTS: [EventRow; 6] = [
+const EVENTS: [EventRow; 2] = [
     (Src::Aprs, 120, mhz(144) + 39_000, 2, true, 0, 0, 0, None, "VE3KPW-9", "On my way"),
-    (Src::Pocsag, 380, mhz(439) + 98_750, 2, true, 1_234_567, 1200, 3, None, "", "NET TONIGHT 1930 ON 146.520 ALL WELCOME"),
-    (Src::Same, 840, mhz(162) + 55_000, 2, true, 0, 0, 0, None, "", "ZCZC-WXR-SVR-035001-035003+0045-2761410-KOTT/NWS-"),
-    (Src::Pocsag, 2820, mhz(439) + 98_750, 2, false, 1_234_571, 1200, 0, None, "", "MEETING MOVED TO 1930"),
     (Src::Aprs, 4800, mhz(144) + 39_000, 2, false, 0, 0, 0, None, "VA3RTX", "Net at 8 tonight?"),
-    (Src::Pocsag, 9000, mhz(439) + 98_750, 2, false, 1_234_570, 512, 0, None, "", "TEST PAGE 0900"),
 ];
 
 // inbound, peer, text, age s, state
@@ -221,10 +217,8 @@ pub struct Sample {
     dtmf_names: [Cell<Buf<10>>; DTMF_MEMS as usize],
     /// ACARS-3.2: your own ACARS frequencies (none in the sample).
     acars_own: Cell<[Freq10; crate::acars::OWN]>,
-    /// DEC-24: the pager names (none in the sample).
-    pager_names: [Cell<Option<crate::pager::PagerName>>; crate::pager::NAMES as usize],
     events_read: Cell<u32>,
-    /// Events logged since (DTMF heard, [`Sample::log_dtmf`]), newest first, ahead of the sample's.
+    /// Events logged since (an APRS packet, [`Sample::log_aprs`]), newest first, ahead of the sample's.
     logged: Cell<u16>,
     events_cleared: Cell<bool>,
     msgs_read: Cell<u32>,
@@ -260,6 +254,24 @@ pub struct Sample {
     pub call: Cell<Option<Buf<10>>>,
     /// ACARS (chapter 27b): the sample traffic, heard just before power-on (ACARS-8).
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on (empty until something is heard).
+    pub ftx: crate::ftx::FtxLive,
+    /// FT8MAP-2: the map's recent fields (empty until something is heard).
+    pub ftx_recent: crate::ftx_recent::RecentFields,
+    /// FT8MAP-13: what the FT8 map last drew.
+    pub map_marks: crate::screens::ftx_map::MapMarks,
+    /// The APRS map's session: station snapshot, viewport and paged job.
+    pub aprs_map: crate::screens::aprs_map::MapSession,
+    /// In-memory FT8 QSO records for simulator & unit tests (newest first).
+    ftx_qsos: core::cell::RefCell<([ferrite_core::ftx_qso::FtxQso; 32], usize)>,
+    /// FT8MAP-17: how often the QSO log was cleared.
+    ftx_qso_clear: Cell<u32>,
+    /// Tests: the map region's image, if one is mounted.
+    #[cfg(test)]
+    pub map_img: core::cell::RefCell<Option<std::vec::Vec<u8>>>,
+    /// Tests: a map write is in progress.
+    #[cfg(test)]
+    pub map_writing_on: Cell<bool>,
 }
 
 /// A channel's position as set since: its number and the position (None: cleared).
@@ -318,7 +330,6 @@ impl Sample {
             dtmf: core::array::from_fn(|i| Cell::new([Dtmf::parse(b"*79"), Dtmf::parse(b"12345#")].get(i).copied().flatten())),
             dtmf_names: core::array::from_fn(|i| Cell::new(Buf::from(if i == 0 { &b"Link on"[..] } else { b"" }))),
             acars_own: Cell::new([0; crate::acars::OWN]),
-            pager_names: core::array::from_fn(|_| Cell::new(None)),
             events_read: Cell::new(0),
             logged: Cell::new(0),
             events_cleared: Cell::new(false),
@@ -351,6 +362,16 @@ impl Sample {
             pos_set: core::array::from_fn(|_| Cell::new(None)),
             no_positions: Cell::new(false),
             acars: crate::acars::AcarsLive::new(),
+            ftx: crate::ftx::FtxLive::new(),
+            ftx_recent: crate::ftx_recent::RecentFields::new(),
+            map_marks: crate::screens::ftx_map::MapMarks::new(),
+            aprs_map: crate::screens::aprs_map::MapSession::new(),
+            ftx_qsos: core::cell::RefCell::new(([ferrite_core::ftx_qso::FtxQso::EMPTY; 32], 0)),
+            ftx_qso_clear: Cell::new(0),
+            #[cfg(test)]
+            map_img: core::cell::RefCell::new(None),
+            #[cfg(test)]
+            map_writing_on: Cell::new(false),
         }
     }
 
@@ -462,8 +483,8 @@ impl Sample {
         self.wp_over.set(self.wp_over.get().map(|o| o.map(|(k, w)| (k + 1, w))));
     }
 
-    /// An event logged now (a DTMF sequence heard, "*7N#"): the link's event log subscription sees it (LINK-57).
-    pub fn log_dtmf(&self) {
+    /// An event logged now (an APRS packet): the link's event log subscription sees it (LINK-57).
+    pub fn log_aprs(&self) {
         self.logged.set(self.logged.get() + 1);
         self.bump();
     }
@@ -485,10 +506,12 @@ impl Sample {
     }
 
     /// A second of the simulated APRS task ([`aprs`]): APRS mode on or off, and whether C can transmit with the
-    /// band relay where the active slot holds it. The caller notifies the arrivals and shows the transmissions.
-    pub fn aprs_tick(&self, now_s: u32, on: bool, relay_ok: bool) -> AprsNews {
+    /// band relay where the active slot holds it. `fix` is the position a beacon uses, already filtered through
+    /// [`crate::App::beacon_fix`] by the caller (APRS-31: the source GPS waits for its own fix). The caller
+    /// notifies the arrivals and shows the transmissions.
+    pub fn aprs_tick(&self, now_s: u32, on: bool, relay_ok: bool, fix: Option<Fix>) -> AprsNews {
         let known = |c: &[u8]| STATIONS.iter().any(|s| s.0.as_bytes() == c) || self.aprs.heard(c);
-        let n = self.aprs.tick(now_s, on, relay_ok, &known, self.fix.get());
+        let n = self.aprs.tick(now_s, on, relay_ok, &known, fix);
         if n.changed {
             self.bump();
         }
@@ -563,8 +586,59 @@ impl Data for Sample {
         self.version.get()
     }
 
+    #[cfg(test)]
+    fn data_read(&self, addr: u32, buf: &mut [u8]) -> bool {
+        let g = self.map_img.borrow();
+        let Some(img) = g.as_ref() else { return false };
+        let Some(rel) = addr.checked_sub(ferrite_core::layout::MAP.start) else { return false };
+        let at = rel as usize;
+        if at.checked_add(buf.len()).is_none_or(|e| e > img.len()) {
+            return false;
+        }
+        buf.copy_from_slice(&img[at..at + buf.len()]);
+        true
+    }
+
+    #[cfg(test)]
+    fn map_writing(&self) -> bool {
+        self.map_writing_on.get()
+    }
+
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
         Some(&self.acars)
+    }
+
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        Some(&self.ftx)
+    }
+
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        Some(&self.ftx_recent)
+    }
+
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        Some(&self.map_marks)
+    }
+
+    fn aprs_map(&self) -> Option<&crate::screens::aprs_map::MapSession> {
+        Some(&self.aprs_map)
+    }
+
+    fn ftx_qsos(&self) -> u16 {
+        self.ftx_qsos.borrow().1 as u16
+    }
+
+    fn ftx_qso(&self, i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        let g = self.ftx_qsos.borrow();
+        let n = g.1;
+        if (i as usize) >= n {
+            return None;
+        }
+        Some(g.0[n - 1 - i as usize])
+    }
+
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        self.ftx_qso_clear.get()
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
@@ -580,9 +654,9 @@ impl Data for Sample {
         }
         let n = self.logged.get();
         if i < n {
-            let mut text = Buf::<64>::from(b"*7");
-            text.push(&[b'0' + ((n - 1 - i) % 10) as u8, b'#']);
-            return Some(Event { part: 0, src: Src::Dtmf, ago_s: 0, freq: mhz(146) + 52_000, slot: 0, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::new(), text });
+            let mut text = Buf::<64>::from(b"APRS ");
+            text.push(&[b'0' + ((n - 1 - i) % 10) as u8]);
+            return Some(Event { part: 0, src: Src::Aprs, ago_s: 0, freq: mhz(146) + 52_000, slot: 0, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::new(), text });
         }
         let i = i - n;
         let (src, ago_s, freq, slot, unread, id, x, y, pos, name, text) = EVENTS[i as usize];
@@ -737,9 +811,6 @@ impl Data for Sample {
     fn acars_own(&self) -> [Freq10; crate::acars::OWN] {
         self.acars_own.get()
     }
-    fn pager_name(&self, i: u8) -> Option<crate::pager::PagerName> {
-        self.pager_names.get(i as usize).and_then(|c| c.get())
-    }
 
     fn request(&self, op: Op) -> bool {
         self.lists_moved(op.lists());
@@ -769,9 +840,6 @@ impl Data for Sample {
             }
             Op::MessagesReadAll => {
                 self.msgs_read.set(u32::MAX);
-                // DEC-22: the pages shown among the messages are read with them
-                let pages = EVENTS.iter().enumerate().filter(|(_, e)| e.0 == Src::Pocsag).fold(0u32, |m, (i, _)| m | 1 << i);
-                self.events_read.set(self.events_read.get() | pages);
                 (0..self.sent_n()).for_each(|i| self.aprs.read(i));
                 true
             }
@@ -831,9 +899,39 @@ impl Data for Sample {
                 self.dtmf.get(i as usize).map(|c| c.set(d)).is_some()
             }
             Op::DtmfName(i, n) => self.dtmf_names.get(i as usize).map(|c| c.set(n)).is_some(),
-            Op::PagerName(i, n) => self.pager_names.get(i as usize).map(|c| c.set(n)).is_some(),
             Op::AcarsOwn(own) => {
                 self.acars_own.set(own);
+                true
+            }
+            Op::PutFtxQso(q) => {
+                let mut g = self.ftx_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                if let Some(old) = arr[..*n].iter_mut().rev().find(|old| old.same_exchange(&q)) {
+                    *old = old.merged(q);
+                } else {
+                    if *n == arr.len() {
+                        arr.copy_within(1.., 0);
+                        *n -= 1;
+                    }
+                    arr[*n] = q;
+                    *n += 1;
+                }
+                true
+            }
+            Op::ClearFtxQsos => {
+                self.ftx_qsos.borrow_mut().1 = 0;
+                self.ftx_qso_clear.set(self.ftx_qso_clear.get().wrapping_add(1));
+                true
+            }
+            Op::AppendFtxQso(q) => {
+                let mut g = self.ftx_qsos.borrow_mut();
+                let (arr, n) = &mut *g;
+                if *n == arr.len() {
+                    arr.copy_within(1.., 0);
+                    *n -= 1;
+                }
+                arr[*n] = q;
+                *n += 1;
                 true
             }
             Op::NewPreset => match self.presets.iter().find(|p| p.get().is_none()) {

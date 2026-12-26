@@ -4,7 +4,9 @@
 //! (`sim-web`, wasm) are thin shells over it.
 //!
 //! Time is the caller's: [`SimCore::step`] takes milliseconds since start. The status bar clock comes from
-//! [`SimCore::set_clock`] (UTC seconds), which the desktop sets from the PC and the page from the browser.
+//! [`SimCore::set_clock`] (UTC seconds, applied as the host's manual set through the App's one `UtcClock`,
+//! never faked as GPS), which the desktop sets from the PC and the page from the browser; tests can inject a
+//! legal GPS RMC time sample with [`SimCore::gps_time_sample`].
 //!
 //! Channels, zones, range presets, settings and slots live in a simulated SPI flash through the firmware's own
 //! store (`ferrite-store`), so they survive the power switch; the caller keeps the flash image between runs
@@ -14,6 +16,7 @@ use crate::face::{Face, Part};
 use crate::fake::{self, FakeRadio};
 use ferrite_app::chan::ChannelStore;
 use ferrite_app::data::{Data, MsgState, Src};
+use ferrite_app::gpsui::tx_timing_active;
 use ferrite_app::ports::{Port, Ports, To};
 use ferrite_app::sample::Sample;
 use ferrite_app::settings::Settings;
@@ -22,6 +25,7 @@ use ferrite_store::sim::SimFlash;
 use ferrite_store::FlashStore;
 use ferrite_app::screens::nav::{self, Dest};
 use ferrite_app::{App, Screen as AppScreen};
+use ferrite_core::discipline::GpsDiscipline;
 use ferrite_core::freq;
 use ferrite_core::keys::Key;
 use ferrite_core::msg::{Device, GpsState};
@@ -38,7 +42,7 @@ keys: arrows = UP/DOWN/LEFT/RIGHT · Enter = MENU/OK · Esc = BACK · 0-9 digits
       S = SLOT · V = V/M · Q = SIDE1 · W = SIDE2 · Space = PTT A · [ ] or mouse wheel = knob
       or click the radio's keys (hold the mouse for long presses; hold SIDE1 + wheel = squelch)
       hold a key 0.7 s for its long press (hold S: edit, hold . : lock, hold Esc: home, hold Enter: MENU 0)
-      M message · N alert · F5 GPS · F6 Bluetooth · F7 battery · F8 power off (or click VOL: the power switch) · F9 empty battery
+      M message · F5 GPS · F6 Bluetooth · F7 battery · F8 power off (or click VOL: the power switch) · F9 empty battery
       F10 unknown SSB patch · F11 a write from a new device · X crossband (also MENU 0 3 4) · K speaker mic in/out
       L home layout · B a beacon (automatic transmit) · R broadcast FM on the active slot (100.5, again 99.1)
       hold Enter while booting: the settings reset
@@ -131,8 +135,6 @@ impl Panel for Counting {
 pub enum Event {
     /// M: an APRS message arrives.
     Message,
-    /// N: the fake decoder's SAME warning, as if heard on slot C.
-    Alert,
     /// F5: GPS off, searching, fix.
     Gps,
     /// F6: Bluetooth on/off.
@@ -215,8 +217,13 @@ pub struct SimCore {
     scale: usize,
     out: Vec<u32>,
     now: u32,
-    /// UTC seconds at `now` = 0, for the status bar clock.
-    clock0: u64,
+    /// FR-2: the simulator's real monotonic `u64` tick (2000 Hz, [`ferrite_core::utc::TICKS_PER_MS`] per
+    /// millisecond step), never reconstructed from `now * 2`; T2 is captured at feed time and T3 at the reply
+    /// commit in the real [`Ports`]/`Session` stack.
+    tick: u64,
+    /// FR-11/T10: the simulated platform's trim companion for the App's one `UtcClock` (gating, filter and
+    /// deferred hard rebase); owner/reset reconciliation follows the same manual rules as the firmware.
+    discipline: GpsDiscipline,
     // The power switch: booting until `boot_end`; `off_at` while the app saves before going dark.
     booting: bool,
     boot_end: u32,
@@ -240,10 +247,11 @@ pub struct SimCore {
     /// firmware runs them ([`Ports`]); what each port has been sent that its reader hasn't taken.
     ports: Ports,
     term_out: Vec<u8>,
-    /// Bytes from the cable not taken yet: a line waits while the one before it runs (TERM-13).
-    term_in: std::collections::VecDeque<u8>,
+    /// Bytes from the cable not taken yet: a line waits while the one before it runs (TERM-13), each with
+    /// the FR-2 receive tick of a `0x00` delimiter captured when it was fed.
+    term_in: std::collections::VecDeque<(u8, Option<u64>)>,
     /// Bluetooth's bytes both ways (roadmap 3d): a phone app on the BT513's serial characteristic.
-    bt_in: std::collections::VecDeque<u8>,
+    bt_in: std::collections::VecDeque<(u8, Option<u64>)>,
     bt_out: Vec<u8>,
     /// KISS bytes that reached the TNC from either port (KISS-6), for tests.
     pub kiss_in: Vec<u8>,
@@ -386,6 +394,13 @@ impl SimCore {
         ferrite_core::airlines::fixture(&mut air);
         let at = SimFlash::at(ferrite_core::layout::AIRLINES.start);
         nor.mem[at..at + air.len()].copy_from_slice(&air);
+        // The FTX world map, as the update file writes it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let map = crate::parts::ftx_map();
+            let at = SimFlash::at(ferrite_core::layout::FTX_MAP.start);
+            nor.mem[at..at + map.len()].copy_from_slice(&map);
+        }
         let store = Box::new(FlashStore::mount(nor, Sample::new()));
         if matches!(stored, Stored::Sample) && store.first_boot() {
             seed(&store);
@@ -411,7 +426,8 @@ impl SimCore {
             scale,
             out,
             now: 0,
-            clock0: 0,
+            tick: 0,
+            discipline: GpsDiscipline::new(),
             booting: true,
             boot_end: BOOT_MS,
             boot_anim: false,
@@ -499,10 +515,63 @@ impl SimCore {
         self.boot_anim = t < boot::ANIM_MS;
     }
 
-    /// The status bar clock: `utc_secs` is UTC now (seconds since 1970).
+    /// The status bar clock: `utc_secs` is UTC now (seconds since 1970). The simulator has no real GPS
+    /// receiver here, so the host clock comes in through the same manual setting entry as `0 6 6` (real
+    /// ownership: ManualOverride, never faked as GPS), anchored at the current monotonic tick.
     pub fn set_clock(&mut self, utc_secs: u64) {
-        self.clock0 = utc_secs.saturating_sub(self.now as u64 / 1000);
-        self.store.set_time(utc_secs as u32); // the log's and messages' times in UTC from now
+        self.app.set_tick(self.tick);
+        let tick = self.tick;
+        let _ = self.app.manual_clock_at(utc_secs.saturating_mul(1000), tick);
+        self.app.reconcile_gps_owner(&mut self.discipline);
+        self.store.sync_clock(&self.app);
+    }
+
+    /// Reconcile the companion owner and apply a deferred hard rebase when transmit safety is current,
+    /// then keep the store's derived UTC view in step.
+    fn clock_sync(&mut self) {
+        self.app.reconcile_gps_owner(&mut self.discipline);
+        let tx_safe = !tx_timing_active(&self.app, &self.radio.live, self.store.data());
+        let _ = self.app.gps_apply_pending(&mut self.discipline, tx_safe);
+        self.store.sync_clock(&self.app);
+    }
+
+    /// Test/simulator injection of a legal GPS RMC time sample at the current monotonic tick: the same
+    /// disciplined `UtcClock` entry the firmware uses (trim filter, abnormal gate, transmit deferral),
+    /// giving true GPS ownership (and protection/freshness) in the simulator. Returns whether the sample
+    /// became the new GPS time or applied a deferred rebase.
+    pub fn gps_time_sample(&mut self, utc_ms: u64) -> bool {
+        self.app.set_tick(self.tick);
+        let tick = self.tick;
+        self.app.reconcile_gps_owner(&mut self.discipline);
+        let tx_safe = !tx_timing_active(&self.app, &self.radio.live, self.store.data());
+        let ok = self.app.gps_time_disciplined(&mut self.discipline, ferrite_core::utc::GpsTimeSample { utc_ms, tick }, tx_safe);
+        self.store.sync_clock(&self.app);
+        ok
+    }
+
+    /// A GPS module wake/off/reset in the simulator: drop pending abnormal-RMC candidates only; the clock
+    /// anchor, last accepted sample and its age stay untouched.
+    pub fn gps_recover(&mut self) {
+        self.discipline.on_wake_or_off();
+    }
+
+    /// The App's millisecond time on the simulator's real monotonic tick (`tick / TICKS_PER_MS`): the ms
+    /// seam handed to the App and its Ports, independent of the caller's external `now_ms`.
+    pub fn app_now(&self) -> u32 {
+        (self.tick / ferrite_core::utc::TICKS_PER_MS) as u32
+    }
+
+    /// FR-2 test seam: sets the simulator's real monotonic `u64` tick (T2/T3 origin), aligned with steps by
+    /// their elapsed milliseconds. Not a radio protocol command.
+    pub fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+        self.app.set_tick(tick);
+        self.store.sync_clock(&self.app);
+    }
+
+    /// The simulator's current real monotonic `u64` tick.
+    pub fn tick(&self) -> u64 {
+        self.tick
     }
 
     pub fn scale(&self) -> usize {
@@ -543,9 +612,15 @@ impl SimCore {
     /// Advance to `now_ms` (since start): boot and power-off timing, the fake radio following the app's commands,
     /// the app's tick and redraw.
     pub fn step(&mut self, now_ms: u32) {
+        let delta = now_ms.wrapping_sub(self.now);
         self.now = now_ms;
+        self.tick = self.tick.wrapping_add(u64::from(delta) * ferrite_core::utc::TICKS_PER_MS);
         ferrite_core::watch::set_aprs_first(self.app.settings().aprs_share == 0); // WATCH-17.3, as the UI task
         let now = now_ms;
+        let app_now = self.app_now();
+        if !self.app.settings().clock_gps {
+            self.discipline.on_clock_gps_off(); // FR-11: clock_gps off forgets pending rebase and candidates
+        }
         self.lcd.rects.clear();
         self.lcd.pixels = 0;
         if self.off_at.is_some_and(|t| now >= t) {
@@ -569,6 +644,8 @@ impl SimCore {
             }
         }
         if self.live() {
+            self.app.set_tick(self.tick);
+            self.clock_sync();
             let (app, radio, store, dev) = (&mut self.app, &mut self.radio, &*self.store, &mut self.dev);
             let (log, cmds) = (self.log_cmds, &mut self.cmds);
             let mut send = |radio: &mut FakeRadio, c| {
@@ -584,17 +661,6 @@ impl SimCore {
                 store.apply(w);
             }
             radio.step(now as f32 / 1000.0, app.active());
-            if let Some(a) = radio.take_same() {
-                app.same_alert(&a.header, a.slot, a.freq); // WX-4: the decoder's alert, over any screen
-                let name = ferrite_core::same::event_name(&a.header.event).unwrap_or("Alert");
-                store.log(&log_event(Src::Same, a.slot, a.freq, name.as_bytes(), &a.header.event)); // INBOX-6
-            }
-            // The pager decoder (DEC-4, DEC-18): the fake system's pages while a slot sits on 0 4 2's frequency.
-            if let Some(p) = radio.take_page(app.pager_wanted(&radio.live)) {
-                if let Some(e) = app.pager_hit(&p, &radio.live, store.data()) {
-                    store.log(&e);
-                }
-            }
             // The fake link (the LinkWrite event): a write session, 2 % a step, then ends; BACK cancels it (LINK-9).
             if dev.link.write_pct.is_some() && app.take_link_answer().is_some() {
                 dev.link.write_pct = None;
@@ -607,14 +673,37 @@ impl SimCore {
                     dev.link.write_pct = Some(p + 2);
                 }
             }
+            // GPS-3 as on the radio: the sample's fix while the GPS is on or Auto (even while Auto's module sleeps,
+            // GPS-25); only GPS Off or Low Power Mode puts the fixed position (0 6 9) in, else none. So a test
+            // gives the simulator a place with `set 0 6 1 Off`, `set 0 6 9`. (A fix a test set itself is left
+            // alone while the GPS is enabled.)
+            // GPS-1.5: Auto's look, as the firmware's UI task takes it.
+            ferrite_app::gpsdata::auto_step(app, store.data(), false, app_now);
+            let set = app.settings();
+            let gps_enabled = set.gps != ferrite_app::settings::GPS_OFF && !app.low_power();
+            if !gps_enabled {
+                let fix = set.fixed_on.then_some(ferrite_app::data::Fix { pos: set.fixed, three_d: false, alt_m: 0, speed_kmh: 0, heading: 0, hdop_x10: 0, used: 0, age_s: ferrite_app::gpsdata::FIXED_AGE, utc_s: 0, phone: false });
+                if store.extra.fix.get() != fix {
+                    store.extra.fix.set(fix);
+                }
+                self.gps_off = true;
+            } else if self.gps_off {
+                store.extra.fix.set(Sample::sample_fix());
+                self.gps_off = false;
+            }
             // The APRS task, once a second (APRS-15 to APRS-20): arrivals notify, packets key C for a moment.
-            if now / 1000 != self.aprs_s {
+            // TX-51, HF-6.1: none of it while HF mode, the scope, the counter, tone search or the satellite screen
+            // runs (nothing heard, beacons and messages wait), as the firmware's APRS task skips its tick.
+            if now / 1000 != self.aprs_s && app.auto_tx_paused() {
+                self.aprs_s = now / 1000;
+            } else if now / 1000 != self.aprs_s {
                 self.aprs_s = now / 1000;
                 let relay_ok = ferrite_core::txplan::relay_ok(app.tuned_freq(app.active()), app.aprs_freq());
                 // APRS-29: beacons alone run the beacon's timer too (the card's countdown).
-                let n = store.extra.aprs_tick(self.aprs_s, app.aprs_on() || app.aprs_holder() == Some(ferrite_app::aprs::Holder::Beacon), relay_ok);
+                // APRS-31: the beacon's position is the source's (app.beacon_fix), not the raw fix.
+                let n = store.extra.aprs_tick(self.aprs_s, app.aprs_on() || app.aprs_holder() == Some(ferrite_app::aprs::Holder::Beacon), relay_ok, app.beacon_fix(store.data().fix()));
                 if let Some((from, text)) = n.inbound {
-                    app.notify(from.as_bytes(), text.as_bytes(), false); // APRS-6
+                    app.notify(from.as_bytes(), text.as_bytes()); // APRS-6
                     store.message_in(true, from.as_bytes(), text.as_bytes(), 0);
                     store.log(&log_event(Src::Aprs, 2, app.aprs_freq(), from.as_bytes(), text.as_bytes())); // INBOX-6
                 }
@@ -628,47 +717,35 @@ impl SimCore {
                     }
                 }
             }
-            // GPS-23: a clock set by hand at 0 6 6 (the sim has no GPS time to take over)
-            if let Some(u) = app.take_clock_set() {
-                self.clock0 = (u as u64).saturating_sub(now as u64 / 1000);
-                store.set_time(u);
-            }
-            let secs = self.clock0 + now as u64 / 1000;
-            // GPS-3 as on the radio: the sample's fix while the GPS is on (0 6 1, or Auto while something needs it); off, the fixed position stands in
-            // (0 6 9), else there is none. So a test gives the simulator a place with `set 0 6 1 Off`, `set 0 6 9`.
-            // (A fix a test set itself is left alone while the GPS is on.)
-            // GPS-1.5: Auto's look, as the firmware's UI task takes it; Low Power Mode left aside here, as before.
-            ferrite_app::gpsdata::auto_step(app, store.data(), false, now);
-            let gps_on = ferrite_app::gpsdata::cfg(app.settings(), app.gps_auto().powered()).on;
-            let set = app.settings();
-            if !gps_on {
-                let fix = set.fixed_on.then_some(ferrite_app::data::Fix { pos: set.fixed, three_d: false, alt_m: 0, speed_kmh: 0, heading: 0, hdop_x10: 0, used: 0, age_s: ferrite_app::gpsdata::FIXED_AGE, utc_s: 0, phone: false });
-                if store.extra.fix.get() != fix {
-                    store.extra.fix.set(fix);
-                }
-                self.gps_off = true;
-            } else if self.gps_off {
-                store.extra.fix.set(Sample::sample_fix());
-                self.gps_off = false;
-            }
-            // As the firmware's GPS task: local time by 0 6 3's zone, `Z` when that is UTC (SBAR-2, GPS-8).
-            let (min, utc) = ferrite_app::gpsdata::local_clock(secs as u32, app.settings().tz);
-            (dev.clock_min, dev.utc) = (Some(min), utc);
             // As the firmware's UI task: Low Power Mode's Auto (PWR-24.3) gets the battery once there is a reading.
             if dev.battery_mv != 0 {
                 app.battery(dev.battery_pct);
             }
-            // Satellite mode (SAT-5): the clock (a fixed day when the simulator's isn't set) and the fix or fixed position.
-            let sat_t = if secs < 1_700_000_000 { ferrite_app::sat::SIM_T0 + now / 1000 } else { secs as u32 };
+            // Satellite mode (SAT-5): the observer (the fix or fixed position). The real clock is the App's
+            // one UtcClock; while it is unset, the satellite predictor alone gets the simulator's fixed-day
+            // SIM_T0 + external now fallback (passed only into the prediction tick, never as clock_valid/source).
             let here = store.extra.fix.get().map(|f| (f.pos.lat, f.pos.lon, f.alt_m));
-            app.sat_clock(Some(sat_t), true, here);
-            app.tick(now, &radio.live, store);
+            let sat_fallback = if app.clock_snapshot().valid { None } else { Some(ferrite_app::sat::SIM_T0 + now / 1000) };
+            app.set_tick(self.tick);
+            app.sat_here(here);
+            app.tick_with_sat_fallback(app_now, &radio.live, store, sat_fallback);
             while let Some(c) = app.pop_cmd() {
                 send(radio, c);
             }
+            // FR-10/T7: the simulator and the firmware share the store's derived UTC view from the App's one
+            // UtcClock and the same monotonic tick (updated before any log above).
+            let snap = app.clock_snapshot();
+            match snap.utc_ms {
+                Some(ms) => {
+                    // As the firmware's GPS task: local time by 0 6 3's zone, `Z` when that is UTC (SBAR-2, GPS-8).
+                    let (min, utc) = ferrite_app::gpsdata::local_clock((ms / 1000) as u32, app.settings().tz);
+                    (dev.clock_min, dev.utc) = (Some(min), utc);
+                }
+                None => (dev.clock_min, dev.utc) = (None, false),
+            }
             // The GPS module under the power manager, as the firmware's GPS task runs it (GPS-26).
             if let Some(g) = &mut self.gps {
-                let d = ferrite_app::gpsdata::demand(app, store.data(), false, now);
+                let d = ferrite_app::gpsdata::demand(app, store.data(), false, app_now);
                 g.step(now, &d, radio.live.tx.keyed);
                 (dev.gps, dev.sats) = g.state(now, d.on);
                 dev.gps_phase = g.phase(now);
@@ -676,7 +753,7 @@ impl SimCore {
             while let Some(w) = app.pop_write() {
                 store.apply(w);
             }
-            store.autosave(now, app);
+            store.autosave(app_now, app);
             if self.watch {
                 self.lcd.fb.begin_pass();
             }
@@ -718,12 +795,14 @@ impl SimCore {
                 }
                 (self.last_screen, self.last_page, self.last_theme) = (screen, page, theme);
             }
-            dev.bt = self.ports.bt_connected(app, now);
-            self.ports.poll(app, store, dev, &radio.live, now, &mut TermBuf(&mut self.term_out), &mut TermBuf(&mut self.bt_out));
+            dev.bt = self.ports.bt_connected(app, app_now);
+            let tick = self.tick;
+            self.ports.poll(app, store, dev, &radio.live, app_now, &|| tick, &mut TermBuf(&mut self.term_out), &mut TermBuf(&mut self.bt_out));
+            store.sync_clock(app);
             // LINK-13.4: receive audio while the cable's session listens (the fake radio's: a tone)
-            if self.ports.audio_wanted(now) != 0 {
+            if self.ports.audio_wanted(app_now) != 0 {
                 let mut blocks = std::vec::Vec::new();
-                while self.audio_ms < now {
+                while self.audio_ms < app_now {
                     for k in 0..24u32 {
                         let t = (self.audio_ms * 24 + k) as f32 / 24_000.0;
                         let x = (8_000.0 * (2.0 * core::f32::consts::PI * 440.0 * t).sin()) as i16;
@@ -732,10 +811,10 @@ impl SimCore {
                     self.audio_ms += 1;
                 }
                 for b in &blocks {
-                    self.ports.audio(b, &radio.live, now, &mut TermBuf(&mut self.term_out));
+                    self.ports.audio(b, &radio.live, app_now, &mut TermBuf(&mut self.term_out));
                 }
             } else {
-                self.audio_ms = now;
+                self.audio_ms = app_now;
             }
             if let Some(r) = self.ports.debug_req() {
                 self.ports.debug_answer(radio.debug(r)); // TERM-21: the fake radio answers at once
@@ -748,8 +827,12 @@ impl SimCore {
                 store.apply(w);
             }
         }
+        if self.live() {
+            self.clock_sync();
+        }
         if self.live() && (!self.term_in.is_empty() || !self.bt_in.is_empty() || self.ports.busy()) {
             self.term_pump(); // a load or a dump goes on between frames
+            self.clock_sync(); // link poll may have applied a manual setting; reconcile its owner
         }
         if self.ports.take_reboot() {
             self.restart(); // LINK-24: REBOOT's answer has gone out; the radio restarts
@@ -799,6 +882,12 @@ impl SimCore {
         &self.out
     }
 
+    /// Key/knob/mouse inputs change the App (including its UTC clock); keep the store's derived view in step
+    /// at once, as the firmware's UI task does after input, before the next step.
+    fn after_input(&mut self) {
+        self.clock_sync();
+    }
+
     /// A logical key down or up, from the keyboard (or the page's key buttons): lights its part on the panel.
     pub fn key(&mut self, key: Key, down: bool) {
         let part = self.face.find(key);
@@ -813,7 +902,8 @@ impl SimCore {
                 self.tx = Some(if n < 3 { n } else { 0 });
             }
             if self.live() {
-                self.app.key_down(key, self.now, &*self.store);
+                self.app.key_down(key, self.app_now(), &*self.store);
+                self.after_input();
             }
         } else {
             if let Some(i) = part {
@@ -823,7 +913,8 @@ impl SimCore {
                 self.tx = None;
             }
             if self.live() {
-                self.app.key_up(key, self.now, &*self.store);
+                self.app.key_up(key, self.app_now(), &*self.store);
+                self.after_input();
             }
         }
     }
@@ -832,7 +923,8 @@ impl SimCore {
     pub fn knob(&mut self, d: i8) {
         self.knob_flash = (d, self.now + 150);
         if self.live() {
-            self.app.knob(d, self.now, &*self.store);
+            self.app.knob(d, self.app_now(), &*self.store);
+            self.after_input();
         }
     }
 
@@ -852,7 +944,8 @@ impl SimCore {
                     let key = key_of(h.part);
                     self.last_key = format!("{key:?} (mouse)");
                     if self.live() {
-                        self.app.key_down(key, self.now, &*self.store);
+                        self.app.key_down(key, self.app_now(), &*self.store);
+                        self.after_input();
                     }
                     self.mouse = Some(i);
                 }
@@ -863,40 +956,46 @@ impl SimCore {
                     self.tx = None;
                 }
                 if self.live() {
-                    self.app.key_up(key_of(self.face.hits[i].part), self.now, &*self.store);
+                    self.app.key_up(key_of(self.face.hits[i].part), self.app_now(), &*self.store);
+                    self.after_input();
                 }
             }
         }
     }
 
-    /// Bytes from the terminal program on the cable (ignored while booting or off).
+    /// Bytes from the terminal program on the cable (ignored while booting or off). They are routed on the
+    /// next pump; a `0x00` takes the receive tick T2 now, at feed time (FR-2).
     pub fn term_feed(&mut self, bytes: &[u8]) {
         if !self.live() {
             return;
         }
-        self.term_in.extend(bytes);
-        self.term_pump();
+        let tick = self.tick;
+        self.term_in.extend(bytes.iter().map(|&b| (b, (b == 0).then_some(tick))));
     }
 
     /// Feeds the waiting bytes while the terminal takes them, running each whole line as it comes (a load runs
     /// line by line); stops when the output is full or after a few hundred lines, to go on next frame.
     fn term_pump(&mut self) {
+        let tick = self.tick;
+        let tick_now = || tick;
+        let app_now = self.app_now();
         for _ in 0..400 {
             for port in [Port::Cable, Port::Bt] {
                 while self.ports.ready_for(port) {
                     let q = if port == Port::Cable { &mut self.term_in } else { &mut self.bt_in };
-                    let Some(b) = q.pop_front() else { break };
-                    match self.ports.route(&self.app, port, b, self.now) {
+                    let Some((b, frame_t2)) = q.pop_front() else { break };
+                    match self.ports.route(&self.app, port, b, app_now) {
                         To::Kiss if self.kiss_in.len() < 4096 => self.kiss_in.push(b),
                         To::Kiss => {}
-                        to => self.ports.feed(&mut self.app, &*self.store, &self.dev, &self.radio.live, to, b, self.now),
+                        to => self.ports.feed(&mut self.app, &*self.store, &self.dev, &self.radio.live, to, b, app_now, frame_t2),
                     }
                     while let Some(w) = self.app.pop_write() {
                         self.store.apply(w); // one channel write per key
                     }
                 }
             }
-            self.ports.poll(&mut self.app, &*self.store, &self.dev, &self.radio.live, self.now, &mut TermBuf(&mut self.term_out), &mut TermBuf(&mut self.bt_out));
+            self.ports.poll(&mut self.app, &*self.store, &self.dev, &self.radio.live, app_now, &tick_now, &mut TermBuf(&mut self.term_out), &mut TermBuf(&mut self.bt_out));
+            self.store.sync_clock(&self.app);
             if let Some(r) = self.ports.debug_req() {
                 self.ports.debug_answer(self.radio.debug(r));
             }
@@ -961,8 +1060,8 @@ impl SimCore {
         if !self.live() {
             return;
         }
-        self.bt_in.extend(bytes);
-        self.term_pump();
+        let tick = self.tick;
+        self.bt_in.extend(bytes.iter().map(|&b| (b, (b == 0).then_some(tick))));
     }
 
     /// What went out on Bluetooth since the last call.
@@ -999,6 +1098,7 @@ impl SimCore {
             *self.store = FlashStore::mount(flash, Sample::new()); // the same place: the App's satellite source reads it
             self.radio = FakeRadio::new();
             self.app = power_on(&self.store, &mut self.radio);
+            self.discipline = GpsDiscipline::new();
             (self.off, self.boot_end) = (false, self.now + BOOT_MS);
             self.ports = Ports::new(); // the cable and Bluetooth start over too: Enter opens the terminal again
             self.ports.set_cable_max_baud(921_600);
@@ -1009,11 +1109,13 @@ impl SimCore {
             self.draw_boot();
             self.last_key = String::from("power on");
         } else if self.booting {
+            self.discipline.on_wake_or_off();
             (self.off, self.booting) = (true, true);
             self.lcd.fill(0, 0, W, H, 0);
             self.last_key = String::from("power off");
         } else if self.off_at.is_none() {
             // PWR-17: "Saving...", the pending writes, then off.
+            self.discipline.on_wake_or_off(); // candidates only; the clock/age stay until a fresh boot
             self.app.power_off();
             self.store.flush(&self.app);
             self.off_at = Some(self.now + SAVE_MS);
@@ -1040,6 +1142,7 @@ impl SimCore {
         *self.store = FlashStore::mount(flash, Sample::new()); // the same place: the App's satellite source reads it
         self.radio = FakeRadio::new();
         self.app = power_on(&self.store, &mut self.radio);
+        self.discipline = GpsDiscipline::new();
         (self.off, self.off_at, self.booting, self.boot_end) = (false, None, true, self.now + BOOT_MS);
         self.ports = Ports::new();
         self.ports.set_cable_max_baud(921_600);
@@ -1055,13 +1158,6 @@ impl SimCore {
         let app = &mut self.app;
         match e {
             Event::Message if live => app.notify_message(b"VE3KPW-9", b"On my way"),
-            Event::Alert if live => {
-                // The fake decoder's SAME warning now, as if heard on slot C (it also comes by itself 8 s after a
-                // slot settles on a weather channel).
-                if let Some(h) = ferrite_core::same::parse(fake::SAME_HEADER) {
-                    app.same_alert(&h, 2, 16_255_000);
-                }
-            }
             Event::Crossband if live => app.open(Dest::Crossband),
             Event::Layout if live => {
                 self.layout = (self.layout + 1) % 3;
@@ -1208,12 +1304,27 @@ impl SimCore {
     pub fn store(&self) -> &FlashStore<SimFlash, Sample> {
         &self.store
     }
+    /// FT8MAP-2: a decoded line as the DSP task would hand it to the UI task.
+    pub fn ftx_heard(
+        &mut self,
+        payload: &[u8; 10],
+        freq_hz_tenths: u16,
+        snr_db: i8,
+        start_hop: i16,
+        origin_ms: u16,
+        capture_slot: u32,
+    ) {
+        self.app.ftx_heard(&*self.store, payload, freq_hz_tenths, snr_db, start_hop, origin_ms, capture_slot);
+    }
     /// The fake GPS module run by the power manager (GPS-26 to GPS-33): `Some(indoor)` starts it (or moves it
     /// indoors or out), None stops it (the status bar back to F5's state).
     pub fn gps_model(&mut self, indoor: Option<bool>) {
         match indoor {
             Some(i) => self.gps.get_or_insert_with(crate::fakegps::FakeGps::new).indoor = i,
-            None => self.gps = None,
+            None => {
+                self.gps = None;
+                self.discipline.on_wake_or_off();
+            }
         }
     }
 
@@ -1337,8 +1448,7 @@ impl SimCore {
 fn power_on(store: &Store, radio: &mut FakeRadio) -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
     store.load_settings(set);
-    let alert = Box::leak(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-    let mut app = App::new(set, alert);
+    let mut app = App::new(set);
     // Satellite mode: the satellites in the store (SAT-2, the sample's seeded), predicted on the host as on the
     // radio (SAT-6).
     // SAFETY: the store is boxed in the SimCore with this App, and replaced only together with it (a restart makes a

@@ -5,7 +5,6 @@ use ferrite_app::chan::{channel, ChanWrite};
 use ferrite_app::data::{NoData, ZoneCfg};
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::settings::Settings;
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::App;
 use ferrite_store::sim::SimFlash;
 use ferrite_store::FlashStore;
@@ -51,8 +50,7 @@ fn the_store_at_its_limits_stays_quick() {
     }
     let before = rd(&s);
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    let app = App::new(set, alert);
+    let app = App::new(set);
     for t in [1_000_000u32, 2_000_000, 3_000_000] {
         s.autosave(t, &app);
         drain(&s);

@@ -32,6 +32,8 @@ pub(crate) const R_LINE: usize = 17; // edit: the other two slots (17-18)
 pub(crate) const R_PAGE: usize = 19; // a screen's page: see App::new_page
 pub(crate) const R_SCROLL: usize = 20; // the scroll cue (DISP-24)
 pub(crate) const REGIONS: usize = 21;
+/// FT8's map views (FT8MAP-1 to FT8MAP-13): the last map or list state drawn.
+pub(crate) const R_MAP: usize = 18;
 
 /// What a screen draws from besides the App: the Radio task's snapshot, the radio-wide state, the channels.
 pub struct Cx<'a, S: ChannelStore> {
@@ -78,6 +80,175 @@ impl Hasher for Fnv {
     fn write(&mut self, b: &[u8]) {
         for &x in b {
             self.0 = (self.0 ^ x as u32).wrapping_mul(16_777_619);
+        }
+    }
+}
+
+/// CHANUTF: the gap between a scrolling name and its next copy, in pixels.
+pub(crate) const GAP: i32 = 24;
+
+/// CHANUTF: the scroll animation for the one name that scrolls (the current big card or selected list/edit row).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NameScroll {
+    key: u32,
+    start: u32,
+    /// CHANUTF: some name scrolled in the last frame (cleared at the start of each one).
+    pub(crate) moving: bool,
+}
+
+impl NameScroll {
+    /// Pixels to the left at `now`: 700 ms hold, 30 px/s, then the same name again after [`GAP`] pixels
+    /// (period = width + GAP) in a continuous loop. The full u32 clock and key are used.
+    pub(crate) fn offset(&mut self, key: u32, width: i32, view: i32, now: u32) -> i32 {
+        if width <= view {
+            self.key = key;
+            self.start = now;
+            self.moving = false;
+            return 0;
+        }
+        self.moving = true;
+        if self.key != key {
+            self.key = key;
+            self.start = now;
+        }
+        let period = width + GAP;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = 700 + period_ms;
+        let t = now.wrapping_sub(self.start) % cycle.max(1);
+        // Re-anchor to this cycle's start: start only measures elapsed time, so the next frame sees t + dt and
+        // the elapsed span never reaches 2^32 ms.
+        self.start = now.wrapping_sub(t);
+        if t < 700 {
+            0
+        } else {
+            (((t - 700) * 30 / 1000) % period as u32) as i32
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAP_PX: i32 = GAP;
+
+    /// CHANUTF-6: the clock is 32 bits, not 16: the offset keeps moving across 65.536 s instead of jumping back.
+    #[test]
+    fn chanutf_scroll_continuous_across_16_bit_wrap() {
+        let mut s = NameScroll::default();
+        let (w, view) = (3000, 211);
+        assert_eq!(s.offset(1, w, view, 10_000), 0);
+        let a = s.offset(1, w, view, 10_000 + 65_535);
+        let b = s.offset(1, w, view, 10_000 + 65_536);
+        assert!(a > 0, "still scrolling after 65.535 s: {a}");
+        assert!((b - a).abs() <= 1, "continuous across 65.536 s: {a} -> {b}");
+        let c = s.offset(1, w, view, 10_000 + 65_536 + 33);
+        assert!((c - b).abs() <= 2, "keeps moving: {b} -> {c}");
+    }
+
+    /// CHANUTF-6: a cycle past 65.536 s reaches the period's end and loops continuously to the start.
+    #[test]
+    fn chanutf_scroll_cycles_past_65536_and_loops() {
+        let mut s = NameScroll::default();
+        let (key, width, view) = (7, 3000, 211);
+        let period = width + GAP_PX;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = 700 + period_ms;
+        assert!(cycle > 65_536, "cycle {cycle} must exceed 16 bits");
+        assert_eq!(s.offset(key, width, view, 1000), 0);
+        let end = s.offset(key, width, view, 1000 + cycle - 1);
+        assert_eq!(end, period - 1, "the last frame reaches the end of the period");
+        let next = s.offset(key, width, view, 1000 + cycle);
+        assert_eq!(next, 0, "then loops to the start");
+        assert_eq!(s.offset(key, width, view, 1000 + 2 * cycle - 1), period - 1, "and reaches the end again");
+    }
+
+    /// CHANUTF: a new key or selection resets to the start of the 700 ms hold; the full u32 key is compared.
+    #[test]
+    fn chanutf_scroll_key_change_resets_to_hold() {
+        let mut s = NameScroll::default();
+        let (width, view) = (500, 211);
+        assert_eq!(s.offset(0x1_0001, width, view, 1000), 0);
+        assert!(s.offset(0x1_0001, width, view, 1000 + 700 + 500) > 0, "moves after the hold");
+        assert_eq!(s.offset(0x2_0001, width, view, 3000), 0, "a key differing above the low 16 bits resets");
+        assert_eq!(s.offset(0x2_0001, width, view, 3000 + 699), 0, "held for 700 ms");
+        assert!(s.offset(0x2_0001, width, view, 3000 + 700 + 500) > 0, "moves again after the hold");
+        assert_eq!(s.offset(3, 100, view, 5000), 0, "a fitting name stays at 0");
+    }
+
+    /// CHANUTF: the 32-bit clock wrapping from u32::MAX to 0 does not jump the offset.
+    #[test]
+    fn chanutf_scroll_continuous_across_now_wrap() {
+        let mut s = NameScroll::default();
+        let (w, view) = (3000, 211);
+        let start = u32::MAX - 5000;
+        assert_eq!(s.offset(9, w, view, start), 0);
+        let a = s.offset(9, w, view, u32::MAX);
+        let b = s.offset(9, w, view, 0);
+        assert!(a > 0, "moving before the wrap: {a}");
+        assert!((b - a).abs() <= 1, "continuous across the wrap: {a} -> {b}");
+    }
+
+    /// CHANUTF-6: the seam between the end of the cycle and its start keeps the two copies within 1 px.
+    #[test]
+    fn chanutf_scroll_seam_moves_at_most_one_pixel() {
+        let mut s = NameScroll::default();
+        let (width, view, x) = (500, 211, 15);
+        let period = width + GAP_PX;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = 700 + period_ms;
+        let start = 1000;
+        assert_eq!(s.offset(5, width, view, start), 0);
+        let before = s.offset(5, width, view, start + cycle - 1);
+        assert_eq!(before, period - 1);
+        let second = x - before + period;
+        let after = s.offset(5, width, view, start + cycle);
+        assert_eq!(after, 0);
+        let first = x - after;
+        assert!((first - second).abs() <= 1, "seam: {second} -> {first}");
+    }
+
+    /// CHANUTF: adjacent 30 fps samples move by at most ceil(frame * 30 / 1000) + 1 px.
+    #[test]
+    fn chanutf_scroll_frame_steps_are_bounded() {
+        let mut s = NameScroll::default();
+        let (width, view) = (3000, 211);
+        let period = width + GAP_PX;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = 700 + period_ms;
+        assert_eq!(s.offset(11, width, view, 0), 0);
+        let (mut prev, mut t) = (0, 0);
+        while t + 33 < cycle - 1 {
+            t += 33;
+            let cur = s.offset(11, width, view, t);
+            let d = (cur - prev).abs();
+            assert!(d <= 2, "t={t}: {prev} -> {cur}");
+            prev = cur;
+        }
+    }
+
+    /// CHANUTF: past 2^32 ms of continuous scrolling the offset stays in phase with the u64 elapsed time; the
+    /// start is re-anchored to the current cycle, so a frame never sees a wrapped elapsed time.
+    #[test]
+    fn chanutf_scroll_elapsed_past_2_32_ms_matches_u64() {
+        let mut s = NameScroll::default();
+        let (key, width, view) = (9, 3000, 211);
+        let period = width + GAP_PX;
+        let period_ms = period as u32 * 1000 / 30;
+        let cycle = (700 + period_ms) as u64;
+        let start = 1000u64;
+        let reference = |elapsed: u64| -> i32 {
+            let t = elapsed % cycle;
+            if t < 700 {
+                0
+            } else {
+                (((t - 700) * 30 / 1000) % period as u64) as i32
+            }
+        };
+        let offsets = [0u64, 1_000_000_000, 2_000_000_000, (1 << 32) + 1000, (1 << 32) + 33_000, (1 << 32) + 33_033];
+        for &elapsed in &offsets {
+            let now = (start + elapsed) as u32;
+            assert_eq!(s.offset(key, width, view, now), reference(elapsed), "offset at {elapsed} ms");
         }
     }
 }
@@ -233,6 +404,8 @@ impl App {
         self.knob_busy()
             || matches!(self.screen, crate::Screen::Home) && self.drawn.popup != 0 && self.toast.is_some_and(|t| t.center)
             || super::qmenu::frozen(self)
+            // the APRS map draws a page a pass: a repaint from scratch is the same picture only after its last page
+            || self.map_view()
     }
 
     /// DISP-31: rows y0..y1 that hold history a fresh repaint can't have, left out of the comparison: the band
@@ -242,7 +415,7 @@ impl App {
     }
 
     pub(crate) fn knob_busy(&self) -> bool {
-        self.knob_at.is_some_and(|t| (self.now.wrapping_sub(t) as i32) < KNOB_REST_MS as i32)
+        self.knob_at.is_some_and(|t| (self.now().wrapping_sub(t) as i32) < KNOB_REST_MS as i32)
     }
 
     /// HOME-13: region r is on the screen and waits while the knob turns; it redraws once the knob rests (its
@@ -284,7 +457,22 @@ impl App {
     /// whose every row draws its own part of the cue (a [`super::table::Table`]) passes no rows: a row's change
     /// then redraws that row only, not the whole cue as well (Oct 13, 2026).
     pub(crate) fn scroll_cue(&mut self, lcd: &mut impl Panel, rows: (usize, usize), y: i32, h: i32, more: bool, top: u32, shown: u32, n: u32) {
-        let under = Mix::new().any(&self.drawn.hash[R_ROW + rows.0..(R_ROW + rows.0 + rows.1).min(R_PAGE)]).get();
+        self.scroll_cue_skip(lcd, rows, usize::MAX, y, h, more, top, shown, n);
+    }
+
+    /// [`App::scroll_cue`] leaving page row `skip` out of the `under` hash (a scrolling selected row redraws its
+    /// own cue segment every frame); `usize::MAX` skips none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scroll_cue_skip(&mut self, lcd: &mut impl Panel, rows: (usize, usize), skip: usize, y: i32, h: i32, more: bool, top: u32, shown: u32, n: u32) {
+        let start = R_ROW + rows.0;
+        let end = (start + rows.1).min(R_PAGE);
+        let mut m = Mix::new();
+        for r in start..end {
+            if r - start != skip {
+                m = m.n(self.drawn.hash[r]);
+            }
+        }
+        let under = m.get();
         let prev = self.drawn.hash[R_SCROLL];
         // bit 0: the cue is on the screen
         if !self.dirty(R_SCROLL, (Mix::new().h(&under).h(&y).h(&h).h(&more).h(&top).h(&shown).h(&n).get() & !1) | more as u32) {
@@ -324,7 +512,7 @@ impl App {
         self.screen.title(self, &mut name);
         // SBAR-16: TW with three slots watched, DW with two, counting the relay rule's drops.
         let m = self.watch_mask() & !self.relay_mask;
-        // HF-5: in HF mode TW/DW and SCN are absent (everything pauses); SBAR-18: the alerts-paused bell.
+        // HF-5: in HF mode TW/DW and SCN are absent (everything pauses).
         // TX-34: watching pauses while transmitting, so no TW/DW then either.
         let hf = super::hf::in_hf(self);
         // SBAR-16: only where watch matters (home, the Status page, Watch and scan settings); elsewhere it
@@ -342,7 +530,6 @@ impl App {
             vox: self.set.vox, // SBAR-25
             spk: dev.spkmic, // SBAR-26
             inbox: self.badge(), // INBOX-3.1, DEC-22
-            alert: self.alert & crate::ALERT_UNREAD != 0,
             clock: dev.clock_min,
             utc: dev.utc,
             h12: self.set.clock == 1, // SBAR-2.1: MENU 0 6 6's 12 h
@@ -355,8 +542,7 @@ impl App {
             battery_low: dev.battery_low,
             battery_tier: ferrite_core::battery::tier(dev.battery_pct, dev.battery_low || dev.battery_cutoff),
             battery_cutoff: dev.battery_cutoff,
-            blink_off: dev.battery_cutoff && (self.now / 500) % 2 == 1,
-            alerts_paused: hf && self.set.same_on(),
+            blink_off: dev.battery_cutoff && (self.now() / 500) % 2 == 1,
             dry: self.dry_tx(), // SBAR-22, TX-48
             lpm: self.low_power(), // SBAR-24, PWR-24
             sat: self.sat_mark(), // SAT-20
@@ -382,7 +568,10 @@ impl App {
             return;
         }
         if self.lpm_home() {
-            return; // PWR-24.7: Low Power Mode's home draws its own band
+            // PWR-24.7: Low Power Mode's home draws its own band, over the hint bar. Forget the hint so the
+            // next ordinary frame draws it again (the screen is still Home, so a screen change won't).
+            self.drawn.hash[R_HINT] = 0;
+            return;
         }
         let h = self.screen.hints(self);
         if self.dirty(R_HINT, Mix::new().h(&0u8).any(&h.as_slice()).get()) {
@@ -468,7 +657,6 @@ impl App {
                 crate::aprs::Holder::Mode => b"APRS Mode".as_slice(),
                 crate::aprs::Holder::Kiss => b"APRS KISS",
                 crate::aprs::Holder::Beacon => b"APRS Tracker",
-                crate::aprs::Holder::Pager => b"Pager", // DEC-20.1
             });
         } else if lv.scanning {
             b.push(b"SCAN");
@@ -493,7 +681,8 @@ impl App {
     }
 
     /// A channel slot's name, the cards' main line in channel mode (HOME-4); empty for a VFO, a scan or a
-    /// channel without a name, which show their frequency large instead.
+    /// channel without a name, which show their frequency large instead. A v3 name reads `?` here: the drawing
+    /// path resolves its glyphs through [`crate::name_draw`].
     pub(crate) fn chan_name(&self, s: u8, live: &LiveAll) -> Buf<16> {
         let mut n = Buf::<16>::new();
         if s as usize >= ferrite_core::msg::SLOTS {
@@ -502,10 +691,27 @@ impl App {
         let sl = &self.slots[s as usize];
         if !live.slots[s as usize].scanning && !self.aprs_slot(s) {
             if let Some(c) = sl.ch.filter(|_| sl.on_channel()) {
-                n.set(c.name());
+                if c.name_is_ref() {
+                    n.push(b"?");
+                } else {
+                    n.set(c.name());
+                }
             }
         }
         n
+    }
+
+    /// The channel whose name a card shows (for the glyph path), when the card is in name display mode.
+    pub(crate) fn card_chan(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Option<crate::chan::Channel> {
+        if s as usize >= ferrite_core::msg::SLOTS || self.set.ch_display != 0 {
+            return None;
+        }
+        let lv = &live.slots[s as usize];
+        if lv.scanning {
+            return self.scanned(s, lv.chan, store);
+        }
+        let sl = &self.slots[s as usize];
+        (!self.aprs_slot(s)).then(|| sl.ch.filter(|_| sl.on_channel())).flatten()
     }
 
     /// The card's name: [`Self::chan_name`], or while a channel list scans the name of the channel it is on
@@ -515,7 +721,7 @@ impl App {
     pub(crate) fn card_name(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Buf<16> {
         let lv = &live.slots[s as usize];
         let scanned = if lv.scanning { self.scanned(s, lv.chan, store) } else { None };
-        let name = if lv.scanning { scanned.map_or_else(Buf::new, |c| Buf::from(c.name())) } else { self.chan_name(s, live) };
+        let name = if lv.scanning { scanned.map_or_else(Buf::new, |c| if c.name_is_ref() { Buf::from(b"?".as_slice()) } else { Buf::from(c.name()) }) } else { self.chan_name(s, live) };
         let sl = &self.slots[s as usize];
         match self.set.ch_display {
             1 if !name.is_empty() || sl.on_channel() && !lv.scanning && !self.aprs_slot(s) => {
@@ -531,7 +737,13 @@ impl App {
 
     /// A channel scan's last hit by name (HOME-4.1); empty for a band scan or a channel without a name.
     pub(crate) fn hit_name(&self, s: u8, live: &LiveAll, store: &impl ChannelStore) -> Buf<16> {
-        self.scanned(s, live.slots[s as usize].hit_chan, store).map_or_else(Buf::new, |c| Buf::from(c.name()))
+        self.scanned(s, live.slots[s as usize].hit_chan, store).map_or_else(Buf::new, |c| {
+            if c.name_is_ref() {
+                Buf::from(b"?".as_slice())
+            } else {
+                Buf::from(c.name())
+            }
+        })
     }
 
     /// The channel at a channel scan's position plus 1 as the Radio task reports it (0: none): the scan list is the
@@ -602,8 +814,6 @@ impl App {
             ("APRS on C", DIM) // APRS-21.2: C listens here; the card shows RX when C receives
         } else if !watched {
             ("off", DIM)
-        } else if !lv.dtmf.is_empty() {
-            ("DTMF", GREEN) // DEC-6.1: the card shows "DTMF 101#" ([`wide_state`])
         } else if lv.heard_tone != 0 {
             ("heard", AMBER) // TSRCH-13: the card shows "Heard 88.5" ([`heard_text`])
         } else if lv.squelch_open {
@@ -622,17 +832,11 @@ impl App {
 /// polarity's code that sends the same bits (TONE-20.5: D023I is D047N), so both show, the one with the slot's
 /// own code number (`own`, its receive tone) first, else the normal one: "Heard D023I/D047N" on a D023N slot. At
 /// most 17 characters (120 px at UI_12), so a card's state field widens to fit it ([`HEARD_W`] at least).
-/// A state shown as text in a wider field: the tone hint (TSRCH-13) and the DTMF heard (DEC-6.1, "DTMF 101#"); false
-/// for the plain state words.
+/// A state shown as text in a wider field: the tone hint (TSRCH-13, "Heard 88.5"); false for the plain state
+/// words.
 pub(crate) fn wide_state(state: &str, lv: &ferrite_core::msg::SlotLive, own: u16, b: &mut Buf<24>) -> bool {
     match state {
         "heard" => heard_text(lv.heard_tone, own, b),
-        "DTMF" => {
-            b.set(b"DTMF ");
-            for i in 0..lv.dtmf.len() {
-                b.push(&[lv.dtmf.char(i)]);
-            }
-        }
         _ => return false,
     }
     true

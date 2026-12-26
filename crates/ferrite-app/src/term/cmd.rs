@@ -668,7 +668,7 @@ const TAIL_WORDS: [&str; 3] = ["global", "off", "on"];
 /// defaults. Every field `load` reads back is here, so a dump and a load give the same channel.
 fn ch_line<S: ChannelStore>(c: &Channel, st: &S, out: &mut Line) {
     let g = &c.cfg;
-    head(b"ch ", c.num, c.name(), out);
+    head(b"ch ", c.num, crate::name_draw::display(c), out);
     out.push(b" ");
     out.push(mhz5(c.rx).as_bytes());
     if g.split {
@@ -857,7 +857,7 @@ fn save<S: ChannelStore>(app: &mut App, st: &S, c: Channel, t: &mut Toks) -> Res
         app.put_channel(c);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
@@ -872,7 +872,7 @@ fn save_pos<S: ChannelStore>(app: &mut App, st: &S, c: Channel, pos: Option<Pos>
         app.put_channel_pos(c, pos);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
@@ -1266,21 +1266,8 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
     if want.is_empty() {
         return Err(no!(t, "set needs a value, e.g. set 0 7 1 Dark"));
     }
-    // Typed values (DEC-4's capcode, APRS-26's custom path): taken as written, "None" clears.
+    // Typed values (APRS-26's custom path): taken as written, "None" clears.
     match p {
-        [4, 2, 4] => {
-            let v = if same(want, b"none") {
-                0
-            } else if want.len() <= 7 && want.iter().all(u8::is_ascii_digit) {
-                want.iter().fold(0u32, |a, &c| a * 10 + (c - b'0') as u32)
-            } else {
-                u32::MAX
-            };
-            if v > ferrite_core::decoders::CAPCODE_MAX {
-                return Err(no!(t, "{}: a capcode up to 2097151, or None", name));
-            }
-            app.set.pocsag_cap = v;
-        }
         [5, 9, 2] | [5, 5, 3] if same(want, b"none") => groups::reset(app, p),
         // APRS-50: the comment as written (a dump line's '#' starts its note, so none in it)
         [5, 5, 3] => {
@@ -1290,10 +1277,10 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
             app.set_aprs_comment(want);
         }
         // MENU-31: a frequency setting typed in MHz, with the entry box's checks
-        [5, 4] | [4, 2, 3] => {
-            let fs = if p == [5, 4] { crate::screens::entry::FreqSet::Aprs } else { crate::screens::entry::FreqSet::Pager };
+        [5, 4] => {
+            let fs = crate::screens::entry::FreqSet::Aprs;
             let f = ferrite_core::freq::parse(want).ok_or_else(|| no!(t, "{}: a frequency in MHz, e.g. 145.495", name))?;
-            let now = if p == [5, 4] { app.aprs_freq() } else { app.set.pocsag_freq };
+            let now = app.aprs_freq();
             // `get` and `dump` show 3 decimals: the value as shown is the value kept (439.987 stays 439.9875)
             if ferrite_ui::widgets::freq3(now).as_bytes() != want {
                 if let Err(why) = fs.set_setting(app, f) {
@@ -1313,7 +1300,7 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
         }
         _ => {}
     }
-    if matches!(p, [4, 2, 4] | [5, 9, 2] | [5, 5, 3] | [5, 4] | [4, 2, 3]) {
+    if matches!(p, [5, 9, 2] | [5, 5, 3] | [5, 4]) {
         let mut v = Buf::<24>::new();
         value(app, dev, p, &mut v);
         let mut m = Msg::new();
@@ -1482,7 +1469,7 @@ fn sat_list_line<S: ChannelStore>(st: &S, i: u16, out: &mut Line) -> bool {
     let held = d.sat_places();
     if held == 0 {
         if i == 0 {
-            out.push("No satellites. Load them from Ferrite Console, or sat add to paste a TLE.".as_bytes());
+            out.push("No satellites. Load them from Cementite Console, or sat add to paste a TLE.".as_bytes());
         }
         return i == 0;
     }
@@ -1807,7 +1794,7 @@ fn key<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No>
         Some(Tok::Word(w)) if same(w, b"up") => Press::Up,
         _ => return Err(t.say_t(usage)),
     };
-    let now = app.now;
+    let now = app.now();
     match app.remote_press(code, how, crate::remote::BY_TERM, now, st) {
         Ok(()) => Ok(Done::Said(msg!("key {} {}", crate::uistate::key_name(code), ["up", "down", "short", "long"][how as usize]))),
         Err(r) => Err(no!(t, "key: {}", r.text())),
@@ -1824,7 +1811,7 @@ fn knob<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
         _ => (false, w),
     };
     let n = number(digits).filter(|&n| (1..=20).contains(&n)).ok_or_else(|| t.say_t(usage))? as i8;
-    let now = app.now;
+    let now = app.now();
     match app.remote_knob(if neg { -n } else { n }, now, st) {
         Ok(()) => Ok(Done::Said(msg!("knob {}{}", if neg { "-" } else { "+" }, n as u32))),
         Err(r) => Err(no!(t, "knob: {}", r.text())),
@@ -1920,7 +1907,7 @@ fn acars<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, N
                 Some(Tok::Word(w)) => number(w).filter(|&n| n > 0).ok_or_else(|| t.say_t(USAGE))? as usize,
                 Some(_) => return Err(t.say_t(USAGE)),
             };
-            let put = crate::acars::sample::feed(live, n, app.acars_freq(), app.now / 1000);
+            let put = crate::acars::sample::feed(live, n, app.acars_freq(), app.now() / 1000);
             Ok(Done::Said(msg!("ACARS: {} sample frames fed, {} messages", put, live.len())))
         }
         Some(Tok::Word(w)) if same(w, b"clear") => {
@@ -2688,7 +2675,7 @@ pub fn dump_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, p: &mut DumpP
         p.i += 1;
         match p.sec {
             0 if i == 0 => {
-                put!(out, "# Ferrite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
+                put!(out, "# Cementite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
                 return true;
             }
             0 if (i as usize) <= HEAD.len() => {
@@ -2863,7 +2850,7 @@ static HELP_BENCH: [Txt; 35] = [
     txt!("  crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)"),
     txt!("  bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)"),
     txt!("  gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)"),
-    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set"),
+    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set"),
     txt!("  gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)"),
     txt!("  gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s"),
     txt!("  mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up"),
@@ -2948,7 +2935,7 @@ pub fn slot_line<S: ChannelStore>(app: &App, st: &S, s: u8, out: &mut Line) {
     match g.channel {
         Some(n) => {
             match st.get(n) {
-                Some(c) => head(b"ch ", n, c.name(), out),
+                Some(c) => head(b"ch ", n, crate::name_draw::display(&c), out),
                 None => num(out, b"ch ", n as u32 + 1),
             }
             out.push(b" ");

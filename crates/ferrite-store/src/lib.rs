@@ -17,9 +17,11 @@
 //! RAM: no copy of the channels; one zone byte per channel number (1,000 B) for the lists, built at mount.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod ftx_qso;
 pub mod io;
 pub mod logs;
 pub mod members;
+pub mod names;
 pub mod records;
 pub mod restore;
 pub mod sats;
@@ -32,7 +34,6 @@ pub mod store;
 pub mod sim;
 
 use core::future::Future;
-use core::pin::pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 pub use store::FlashStore;
@@ -66,7 +67,13 @@ pub trait Nor {
 
 /// Runs a store future to its end without an executor: the simulator and the tests, where the simulated flash
 /// is never busy, so nothing waits. Not for the radio, whose flash futures wait on timers.
-pub fn block<F: Future>(f: F) -> F::Output {
+///
+/// Never inlined, and the future is polled where the caller built it (ferrite#73): a future is passed by value, so
+/// an inlined `block` copied it onto the caller's frame next to the future itself, and `pin!` moved it once more.
+/// `FlashStore::submit` polls a 2,444-byte future and carried two of them, 4,944 bytes on the UI task's deepest
+/// path (a terminal command writing to the store), on the stack every other task adds to.
+#[inline(never)]
+pub fn block<F: Future>(mut f: F) -> F::Output {
     fn clone(_: *const ()) -> RawWaker {
         RawWaker::new(core::ptr::null(), &VTABLE)
     }
@@ -75,7 +82,9 @@ pub fn block<F: Future>(f: F) -> F::Output {
     // SAFETY: the vtable's functions do nothing and never touch the (null) data pointer.
     let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
     let mut cx = Context::from_waker(&waker);
-    let mut f = pin!(f);
+    // SAFETY: `f` is this function's own by-value argument, never moved again and dropped only on return, which is
+    // what `Pin` asks for. Pinned in place: `pin!` would move it into a local of its own (a second copy).
+    let mut f = unsafe { core::pin::Pin::new_unchecked(&mut f) };
     loop {
         if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
             return v;

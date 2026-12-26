@@ -77,6 +77,12 @@ pub const REACQUIRE_MS: u32 = 60;
 /// long, no looks at the other slots, for the digipeat or ack that follows.
 pub const AFTER_TX_MS: u32 = 1_000;
 
+/// APRS-21.5 (bench, Dec 12, 2026): after the APRS slot's squelch closes, it keeps its chip and the receive path
+/// this long (the APRS capture's own tail, `msg::SQ_TAIL_MS`), so a packet right behind (a digipeater's copy, a
+/// busy channel) isn't cut. The hop went to the other slot's turn at once, and a packet starting in that turn lost
+/// its first 150 ms: 1 of 12 packets 100 ms apart decoded, 12 of 12 with the other slot off.
+pub const PRIO_TAIL_MS: u32 = 300;
+
 /// What the engine is told each tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cfg {
@@ -173,7 +179,9 @@ pub struct Watch {
     /// Each chip listened to at the last turn, and since when (its [`REACQUIRE_MS`]).
     listening: [bool; 2],
     got: [u32; 2],
-    /// WATCH-17.3: the last slot other than the priority one that looked on each chip (APRS first goes on from it).
+    /// WATCH-17.3: the last slot other than the priority one that looked on each chip (APRS first goes on from it),
+    /// low nibble each. WATCH-8.1 (#615): the high nibble is the slot the chip was on when its slots were turned off
+    /// (Battery Save's sleep), plus one (0: none): it has the chip back first when they return.
     last: [u8; 2],
     /// APRS-21.4: when the APRS slot's last data frame ended ([`Watch::after_tx`]).
     after_tx: Option<u32>,
@@ -248,6 +256,13 @@ impl Watch {
                 // A priority slot has no hold after it closes (APRS-21.1: the packet ended).
                 self.closed_at[s as usize] = now;
                 self.recent |= 1 << s;
+            } else if self.open(s) && !sq[n] {
+                // APRS-21.5: but a short tail, for the packet right behind: APRS-21.4's window, ending PRIO_TAIL_MS
+                // from now (our own frame's longer window, if one runs, is left as it is; no RAM of its own)
+                let from = now.wrapping_sub(AFTER_TX_MS - PRIO_TAIL_MS);
+                if self.after_tx.is_none_or(|t| (from.wrapping_sub(t) as i32) > 0) {
+                    self.after_tx = Some(from);
+                }
             }
             self.open = self.open & !(1 << s) | (sq[n] as u8) << s;
         }
@@ -279,6 +294,7 @@ impl Watch {
         out.dropped = watched & !set;
         self.open &= set;
         let prio = c.prio & set;
+        // APRS-21.4's window after our own frame, and APRS-21.5's shorter one after the priority slot closed
         let after = !keyed && self.after_tx.is_some_and(|t| now.wrapping_sub(t) < AFTER_TX_MS);
         if !after && !keyed {
             self.after_tx = None;
@@ -332,8 +348,9 @@ impl Watch {
                 }
                 // Open: it keeps the chip (a muted slot only for its dwell, HOME-15).
                 Some(s) if open & !c.muted & 1 << s != 0 => Some(s),
-                // WATCH-17.5: its squelch rising: the turn waits for the count
-                Some(s) if self.rising[n as usize] && listened[n as usize] && c.muted & 1 << s == 0 => Some(s),
+                // WATCH-17.5: its squelch rising: the turn waits for the count; the priority slot's muted or not
+                // (APRS-21.1: its decoder; ferrite#573: a muted Pager C lost each page's start)
+                Some(s) if self.rising[n as usize] && listened[n as usize] && (c.muted & 1 << s == 0 || p == Some(s)) => Some(s),
                 Some(s) => {
                     if now.wrapping_sub(self.since[n as usize]) < dwell(Some(s), active, prio, p.is_none() && prio & listen != 0, c.first) {
                         Some(s)
@@ -343,7 +360,7 @@ impl Watch {
                         if s != p {
                             Some(p)
                         } else {
-                            let l = self.last[n as usize];
+                            let l = self.last[n as usize] & 0x0F;
                             (1..=SLOTS as u8).map(|i| (l + i) % SLOTS as u8).find(|&x| x != p && mine(x)).or(Some(p))
                         }
                     } else {
@@ -353,21 +370,33 @@ impl Watch {
                             Some(h) if h != s => Some(h),
                             // after its own turn, the next of the others, round from the last that had one
                             Some(h) => {
-                                let l = self.last[n as usize];
+                                let l = self.last[n as usize] & 0x0F;
                                 (1..=SLOTS as u8).map(|i| (l + i) % SLOTS as u8).find(|&x| x != h && mine(x)).or(Some(h))
                             }
                             None => (1..=SLOTS as u8).map(|i| (s + i) % SLOTS as u8).find(|&x| mine(x)),
                         }
                     }
                 }
-                None => (0..SLOTS as u8).map(|i| (active + i) % SLOTS as u8).find(|&x| mine(x)),
+                // WATCH-8.1 (#615): back from Battery Save's sleep, the slot whose turn it was goes on; then the
+                // active slot first.
+                None => {
+                    let p = ((self.last[n as usize] >> 4) & 0xF).checked_sub(1).filter(|&x| mine(x));
+                    p.or_else(|| (0..SLOTS as u8).map(|i| (active + i) % SLOTS as u8).find(|&x| mine(x)))
+                }
             };
+            // WATCH-8.1 (#615): a chip whose slots are turned off (Battery Save's sleep leaves only the kept ones)
+            // keeps its place in the round; starting again from the active slot at every wake, a watched slot
+            // sharing the chip never had a turn inside the short on-phases beside APRS mode's C.
+            let off = self.on[n as usize].filter(|&s| next.is_none() && (c.set | 1 << active) & c.off & 1 << s != 0);
+            if next.is_some() || off.is_some() {
+                self.last[n as usize] = self.last[n as usize] & 0x0F | off.map_or(0, |s| s + 1) << 4;
+            }
             if next != self.on[n as usize] {
                 self.since[n as usize] = now;
                 self.got[n as usize] = now; // retuned to another slot: reacquiring
                 // (the held slot's turns aren't counted: the others go round past it)
                 if let Some(x) = next.filter(|&x| prio & 1 << x == 0 && held != Some(x)) {
-                    self.last[n as usize] = x;
+                    self.last[n as usize] = self.last[n as usize] & 0xF0 | x;
                 }
             }
             self.on[n as usize] = next;
@@ -612,6 +641,72 @@ pub fn listened(watch_set: u8, active: u8, tuned: &[Option<u8>; 2]) -> u8 {
 mod tests {
     use super::*;
     use crate::freq::mhz;
+
+    /// WATCH-8.1, PWR-19 (#615): Battery Save on, watch A+B with A (438.600, active) and B (439.000) sharing the UHF
+    /// chip, APRS mode's C (144.800) kept on the VHF chip. Run as the Radio task does (10 ms ticks; asleep, only C is
+    /// listened to; the squelch read on the chip the path had): past the 10 s hold, in the 300/300 ms cycle, B still
+    /// has turns with the receive path. It had none: every wake gave the UHF chip back to A, and A's look plus C's
+    /// turn filled the on-phase.
+    #[test]
+    fn battery_save_keeps_the_watched_slot_turns() {
+        use crate::rxsleep::{Level, RxSleep};
+        let mut c = Cfg { set: 0b111, active: 0, freq: [mhz(438) + 60_000, mhz(439), mhz(144) + 80_000], prio: 0b100, aprs: 0b100, first: true, ..Cfg::default() };
+        let (mut w, mut h, mut save) = (Watch::new(), Hop::new(), RxSleep::new(Level::L1, 0));
+        let mut heard = [0u32; SLOTS];
+        for t in (0..60_000u32).step_by(10) {
+            save.tick(t as u64, false);
+            c.off = if save.asleep() { !0b100 } else { 0 };
+            let listened = [h.chip() == Some(0), h.chip() == Some(1)];
+            let out = w.turn(t, &c, [false; 2], listened, false);
+            let path = h.next(t, &out, c.active);
+            if let Some(s) = path.and_then(|n| out.chip[n as usize]) {
+                if t >= 11_000 && !save.asleep() {
+                    heard[s as usize] += 10;
+                }
+            }
+        }
+        assert!(heard[0] > 2_000 && heard[2] > 2_000, "{heard:?}");
+        assert!(heard[1] > 2_000, "B never listened to between Battery Save's sleeps: {heard:?}");
+    }
+
+    /// WATCH-8.1 (#615): a parked slot that the configuration no longer puts on the chip is skipped for the active
+    /// slot first, and the parked nibble is cleared as soon as the chip is given a slot again (no stale park).
+    #[test]
+    fn parked_cleared_and_invalid_falls_back_to_active_first() {
+        let c = Cfg { set: 0b111, active: 0, freq: [mhz(438) + 60_000, mhz(439), mhz(144) + 80_000], prio: 0b100, aprs: 0b100, first: true, ..Cfg::default() };
+        let mut w = Watch::new();
+        assert_eq!(w.turn(0, &c, [false; 2], [true; 2], false).chip[1], Some(0), "active A first");
+        let o = w.turn(100, &c, [false; 2], [true; 2], false);
+        assert_eq!(o.chip[1], Some(1), "B's turn on the UHF chip");
+        // Battery Save's sleep turns A and B off, C kept: chip 1 parks B.
+        let asleep = Cfg { off: !0b100, ..c };
+        let o = w.turn(110, &asleep, [false; 2], [true; 2], false);
+        assert_eq!(o.chip[1], None);
+        assert_eq!((w.last[1] >> 4) & 0xF, 2, "parked B (slot 1 + 1)");
+        // The configuration changes while asleep: B moves onto C's APRS frequency and defers to it.
+        let moved = Cfg { freq: [c.freq[0], c.freq[2], c.freq[2]], ..asleep };
+        let o = w.turn(120, &moved, [false; 2], [true; 2], false);
+        assert_eq!(o.chip[1], None);
+        assert_eq!((w.last[1] >> 4) & 0xF, 2, "still parked while the chip has no slot");
+        // Wake: parked B is no longer mine on chip 1, so active A goes on and the parked nibble is cleared.
+        let o = w.turn(130, &Cfg { off: 0, ..moved }, [false; 2], [true; 2], false);
+        assert_eq!(o.chip[1], Some(0), "parked B invalid: active A first");
+        assert_eq!((w.last[1] >> 4) & 0xF, 0, "parked cleared once the chip has a slot");
+        // Original configuration back: A stays active-first, not the old parked B.
+        let o = w.turn(150, &c, [false; 2], [true; 2], false);
+        assert_eq!(o.chip[1], Some(0), "no stale park resurrects B");
+    }
+
+    /// WATCH-6, WATCH-16: a pause whose wrapped target is 0 expires at now = 0, not one tick later.
+    #[test]
+    fn pause_to_zero_expires_at_zero() {
+        let c = cfg();
+        let mut w = Watch::new();
+        let now = u32::MAX - 999;
+        w.pause(now, 1); // now + 1000 wraps to 0
+        assert!(w.tick(now, &c, [false; 2], false).paused, "still paused before the wrap");
+        assert!(!w.tick(0, &c, [false; 2], false).paused, "expires at the wrapped target 0");
+    }
 
     /// SQL-21: C open when an exclusive mode starts (a packet under way) is closed by it, A (the mode's slot) kept;
     /// no hang time follows, and the watch's turns after the mode leave C closed until it is heard open again.
@@ -916,6 +1011,75 @@ mod tests {
             w.rising([false; 2]);
             assert_eq!(w.turn(t + WATCHED_DWELL_MS + 30, &c, [false; 2], [true; 2], false).chip[0], Some(0), "cleared");
         }
+    }
+
+    /// WATCH-17.5 with APRS-21.1 (ferrite#573): the priority slot (APRS, KISS, Pager mode on C) whose squelch is
+    /// rising keeps its chip muted or not, as an open one does: a muted Pager C lost each page's start to A's turn.
+    #[test]
+    fn a_muted_priority_slot_waits_for_its_rising_squelch() {
+        let c = Cfg { set: 0b101, prio: 0b100, muted: 0b100, ..cfg() }; // A and C on chip 0, C muted
+        let mut w = Watch::new();
+        let mut t = 0;
+        while w.turn(t, &c, [false; 2], [true; 2], false).chip[0] != Some(2) {
+            t += 10;
+            assert!(t < 1_000);
+        }
+        w.rising([true, false]);
+        assert_eq!(w.turn(t + 400, &c, [false; 2], [true; 2], false).chip[0], Some(2), "past its turn, still rising");
+        w.rising([false; 2]);
+        assert_eq!(w.turn(t + 410, &c, [false; 2], [true; 2], false).chip[0], Some(0), "cleared: A's turn");
+    }
+
+    /// APRS-21.5: a priority slot closing during our own frame's 1 s window does not shorten it; the 300 ms tail
+    /// reuses the window only when its start is later, and the turns resume after the 1 s window.
+    #[test]
+    fn prio_tail_does_not_shorten_after_tx() {
+        const B70: Freq10 = mhz(446) + 47_500;
+        let c = Cfg { set: 0b101, freq: [mhz(146) + 52_000, B70, mhz(144) + 39_000], aprs: 0b100, prio: 0b100, first: true, ..cfg() };
+        let mut w = Watch::new();
+        let mut t = 0;
+        while w.tick(t, &c, [false; 2], false).chip[0] != Some(2) {
+            t += 10;
+            assert!(t < 5_000);
+        }
+        let o = w.tick(t + 10, &c, [true, false], false);
+        assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)));
+        let end = t + 20;
+        w.after_tx(end);
+        // C closes 200 ms into the 1 s window: the tail's start (now - 700 ms) is earlier, so it is not taken.
+        let close = end + 200;
+        let o = w.tick(close, &c, [false; 2], false);
+        assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)));
+        assert_eq!(w.after_tx, Some(end), "the 1 s window is not shortened");
+        for k in (close + 10..end + AFTER_TX_MS).step_by(10) {
+            let o = w.tick(k, &c, [false; 2], false);
+            assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)), "{} ms after the frame", k - end);
+        }
+        let o = w.tick(end + AFTER_TX_MS, &c, [false; 2], false);
+        assert!(w.after_tx.is_none());
+        assert_ne!((o.chip[0], o.hold), (Some(2), Some(0)), "turns resume after the 1 s window");
+        // A close late in the 1 s window starts a later tail, ending 300 ms after the close.
+        let mut w = Watch::new();
+        let mut t = 0;
+        while w.tick(t, &c, [false; 2], false).chip[0] != Some(2) {
+            t += 10;
+            assert!(t < 5_000);
+        }
+        let o = w.tick(t + 10, &c, [true, false], false);
+        assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)));
+        let end = t + 20;
+        w.after_tx(end);
+        let close = end + 800;
+        let o = w.tick(close, &c, [false; 2], false);
+        assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)));
+        assert_eq!(w.after_tx, Some(close - (AFTER_TX_MS - PRIO_TAIL_MS)), "the later tail replaces the earlier window");
+        for k in (close + 10..close + PRIO_TAIL_MS).step_by(10) {
+            let o = w.tick(k, &c, [false; 2], false);
+            assert_eq!((o.chip[0], o.hold), (Some(2), Some(0)), "{} ms after the close", k - close);
+        }
+        let o = w.tick(close + PRIO_TAIL_MS, &c, [false; 2], false);
+        assert!(w.after_tx.is_none());
+        assert_ne!((o.chip[0], o.hold), (Some(2), Some(0)), "turns resume 300 ms after the close");
     }
 
     /// PWR-21.2: the chip the hop turns to by the next tick is named a tick early, never while a chip is heard or
@@ -1273,7 +1437,8 @@ mod sim {
 
     /// APRS-21.1 (decision 181): C with priority (APRS mode or KISS), its squelch's open delay 0, catches a 1.2 s
     /// frame within its 300 ms of flags wherever it starts during A's turn (and with B watched on chip 1 too), keeps
-    /// chip 0 and the receive path to the frame's end, and A has chip 0 back soon after.
+    /// chip 0 and the receive path to the frame's end and its tail (APRS-21.5), and A has chip 0 back soon after,
+    /// B's turns resuming too.
     #[test]
     fn aprs_priority_catches_and_holds_a_frame() {
         for (set, within) in [(0b101, 200), (0b111, 260)] {
@@ -1285,7 +1450,11 @@ mod sim {
                 assert!(t - start <= within, "set {set:03b}: frame at {start} caught after {} ms", t - start);
                 assert!(t + held >= end, "set {set:03b}: frame at {start} held only to {}", t + held);
                 let back = st.iter().find(|x| x.t >= end && x.chip[0] == Some(0) && x.path == Some(0)).map(|x| x.t);
-                assert!(back.is_some_and(|b| b <= end + 200), "set {set:03b}: A back at {back:?}, frame ended {end}");
+                assert!(back.is_some_and(|b| b <= end + PRIO_TAIL_MS + 200), "set {set:03b}: A back at {back:?}, frame ended {end}");
+                if set & 2 != 0 {
+                    let b = st.iter().any(|x| x.t >= end + PRIO_TAIL_MS && x.chip[1] == Some(1) && x.path == Some(1));
+                    assert!(b, "set {set:03b}: B resumes after the tail, frame ended {end}");
+                }
             }
             // Without a carrier every slot still has its turns: A about half the time or more.
             let st = run(&c, &[], settle(0b100), 3_000);
@@ -1293,6 +1462,24 @@ mod sim {
             assert!(a * 2 >= st.len() * 45 / 50, "set {set:03b}: A listened {a} of {} ticks", st.len());
             if set & 2 != 0 {
                 assert!(st.iter().any(|x| x.path == Some(1)), "B still has its turns");
+            }
+        }
+    }
+
+    /// APRS-21.5 (bench, Dec 12, 2026): a frame right behind another (100 ms of no carrier between: a digipeater's
+    /// copy, a busy channel) is caught early in its flags as the first was, wherever the first started, with A
+    /// beside it on the shared chip. Without the tail the hop gave A its turn when the first closed, and the second
+    /// lost its first 150 ms (black: 1 of 12 packets decoded).
+    #[test]
+    fn aprs_frame_right_behind_another_is_caught() {
+        for set in [0b101, 0b111] {
+            let c = aprs(set, 0b100);
+            for start in (1_000..1_600).step_by(10) {
+                let (end1, start2) = (start + 400, start + 500);
+                let carriers = [Carrier { freq: APRS, start, end: end1 }, Carrier { freq: APRS, start: start2, end: start2 + 400 }];
+                let st = run(&c, &carriers, settle(0b100), start2 + 1_000);
+                let (t, _) = caught(&st, 2, start2).unwrap_or_else(|| panic!("set {set:03b}: second frame at {start2} missed"));
+                assert!(t - start2 <= 40, "set {set:03b}: second frame at {start2} caught after {} ms", t - start2);
             }
         }
     }

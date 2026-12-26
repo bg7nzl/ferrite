@@ -431,17 +431,18 @@ pub fn retry_wait(n: u8) -> u16 {
     RETRY_S.get((n as usize).wrapping_sub(1)).copied().unwrap_or(LAST_WAIT_S)
 }
 
-/// The last automatic beacon, for the next one's decision: when, and the heading and position then.
+/// The last automatic beacon, for the next one's decision: when, and the heading (while moving) and position then.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LastBeacon {
     pub at_s: u32,
-    pub heading: u16,
+    pub heading: Option<u16>,
     pub pos: Option<Pos>,
 }
 
 impl LastBeacon {
     pub fn new(at_s: u32, fix: Option<Fix>) -> LastBeacon {
-        LastBeacon { at_s, heading: fix.map_or(0, |f| f.heading), pos: fix.map(|f| f.pos) }
+        let moving = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS && f.speed_kmh >= ferrite_core::gpspower::MOVING_KMH);
+        LastBeacon { at_s, heading: moving.map(|f| f.heading), pos: fix.map(|f| f.pos) }
     }
 }
 
@@ -449,30 +450,31 @@ impl LastBeacon {
 /// - timed: `every` minutes since the last;
 /// - smart: [`uaprs::beacon`]'s SmartBeaconing on one curve from walking to driving (decision 271): 10 km/h and
 ///   faster every 3 min, under 3 km/h every 30 min, between them every 500 m, a turn of 28 degrees plus
-///   255 / speed after 30 s; without a fix, the slow rate.
+///   255 / speed after 30 s; without a current fix, the slow rate.
 pub fn beacon_due(c: &AprsCfg, last: Option<LastBeacon>, now_s: u32, fix: Option<Fix>) -> bool {
     if let Some(m) = c.every_min() {
         return last.is_none_or(|l| now_s.wrapping_sub(l.at_s) >= m as u32 * 60);
     }
     if c.smart() {
         let mut b = uaprs::beacon::Beaconer::new(uaprs::beacon::SmartBeacon::default());
+        let live = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS);
+        let (speed, heading) = live.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         if let Some(l) = last {
-            b.sent(l.at_s, l.heading);
+            b.sent(l.at_s, l.heading.unwrap_or(heading));
         }
-        let (speed, heading) = fix.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         return b.due(now_s, speed, heading);
     }
     false
 }
 
 /// The region's APRS frequency (APRS-15): US, Canada and Other 144.390, UK and Europe 144.800, Australia
-/// 145.175, New Zealand 144.575, Japan 144.640 MHz. No region chosen yet: 144.390.
+/// 145.175, New Zealand 144.575, Japan and China 144.640 MHz. No region chosen yet: 144.390.
 pub fn region_freq(r: Option<Region>) -> Freq10 {
     let k = match r {
         Some(Region::Uk | Region::Europe) => 800,
         Some(Region::Australia) => 1175,
         Some(Region::NewZealand) => 575,
-        Some(Region::Japan) => 640,
+        Some(Region::Japan | Region::China) => 640,
         _ => 390,
     };
     mhz(144) + k * 100
@@ -501,8 +503,6 @@ pub enum Holder {
     Mode,
     Kiss,
     Beacon,
-    /// Pager mode (DEC-20, APRS-29.3): C listens for POCSAG pages on 0 4 2's frequency.
-    Pager,
 }
 
 impl Holder {
@@ -512,7 +512,6 @@ impl Holder {
             Holder::Mode => "APRS mode",
             Holder::Kiss => "KISS",
             Holder::Beacon => "Tracker",
-            Holder::Pager => "Pager",
         }
     }
 
@@ -522,7 +521,6 @@ impl Holder {
             Holder::Mode => "mode",
             Holder::Kiss => "kiss",
             Holder::Beacon => "beacon", // Tracker (APRS-29.2); the word Console's Live View reads, kept
-            Holder::Pager => "pager", // DEC-20.2
         }
     }
 
@@ -532,7 +530,6 @@ impl Holder {
             Some(Holder::Mode) => 1,
             Some(Holder::Kiss) => 2,
             Some(Holder::Beacon) => 3,
-            Some(Holder::Pager) => 4,
         }) << 4
     }
 }
@@ -550,6 +547,39 @@ impl App {
     pub fn aprs_flag_decode(&self) -> bool {
         let s = self.slot(self.active());
         !self.set.aprs_mode && !self.low_power() && !s.vfo_mode && s.ch.is_some_and(|c| c.flags & crate::chan::FLAG_APRS != 0)
+    }
+
+    /// The APRS decoder runs (APRS-22): APRS mode, KISS or a channel flagged APRS; never in HF mode (HF-6.1: what
+    /// it heard there was HF mode's audio, not the APRS slot's; the Discord report, 0.9.11). SAT-14.1: and on a
+    /// satellite's APRS transponder during its pass ([`App::sat_aprs`]), whatever APRS mode is; the ordinary
+    /// sources never run while the satellite screen is open (SAT-14), even with KISS or an APRS-flagged slot.
+    pub fn aprs_decoding(&self) -> bool {
+        (self.aprs_on() || self.kiss_on() || self.aprs_flag_decode()) && !crate::screens::hf::in_hf(self) && !self.sat_open() || self.sat_aprs()
+    }
+
+    /// SAT-14.1, SAT-14.3: the APRS decoder is on a satellite's downlink: what it hears is taken as with no callsign
+    /// set (APRS-8), so nothing heard through a satellite is acked, answered, digipeated or replied to.
+    pub fn sat_aprs(&self) -> bool {
+        self.sat_decoder() == Some(ferrite_core::sat::Decoder::Aprs)
+    }
+
+    /// The callsign a frame heard now is read against ([`crate::aprs_live::AprsLive::receive`]'s `me`): ours with
+    /// its SSID (APRS-30), or none through a satellite (SAT-14.3: as APRS-8 with no callsign, nothing acked,
+    /// answered, digipeated or replied to).
+    pub fn aprs_rx_call(&self) -> Buf<10> {
+        if self.sat_aprs() { Buf::new() } else { self.aprs_call() }
+    }
+
+    /// KISS-4, SAT-14.3: a frame the decoder ends now goes to the KISS client: KISS on, and not heard through a
+    /// satellite (the pass page still shows it; no app acks or digipeats through a satellite).
+    pub fn kiss_hears(&self) -> bool {
+        self.kiss_on() && !self.sat_aprs()
+    }
+
+    /// SAT-14.3: a station heard through a satellite stays in RAM (Heard and Traffic); its Heard row is not written
+    /// to flash. Ordinary APRS keeps its recovery rows as before.
+    pub fn heard_row_stored(&self) -> bool {
+        !self.sat_aprs()
     }
 
     /// Automatic beacons are on (0 5 6 1 timed or smart; APRS-24), and only with 0 5 3 on On or Tracker: 0 5 3 is
@@ -573,8 +603,6 @@ impl App {
             Some(Holder::Kiss) // KISS-10: first, APRS mode and beacons wait while it is on
         } else if self.set.aprs_mode {
             Some(Holder::Mode)
-        } else if self.set.pocsag_on {
-            Some(Holder::Pager) // DEC-20: 0 5 3's Pager
         } else if self.set.tracker && self.beacons_on() {
             Some(Holder::Beacon) // APRS-29.2: Tracker
         } else {
@@ -603,7 +631,9 @@ impl App {
     /// nothing; [`crate::aprs_live::Sending::may_send`] checks a waiting frame against it again (APRS-10.1).
     pub fn aprs_sending(&self) -> crate::aprs_live::Sending {
         use crate::aprs_live::Sending;
-        if self.aprs_on() {
+        if self.pin_locked() {
+            Sending::Nothing // PIN-11 (ferrite#604): no beacon, ack or digipeat before the power-on PIN is right
+        } else if self.aprs_on() {
             Sending::All
         } else if self.beacons_on() {
             Sending::Beacons
@@ -615,12 +645,7 @@ impl App {
     /// C has receive priority on its chip (APRS-21.1, decision 181): APRS mode or KISS hold it. Beacons alone
     /// don't: C is then an ordinary watched slot.
     pub fn aprs_prio(&self) -> bool {
-        self.aprs_on() || self.kiss_on() || self.pager_on()
-    }
-
-    /// Pager mode holds C (DEC-20): 0 5 3 on Pager, not in Low Power Mode (PWR-24).
-    pub fn pager_on(&self) -> bool {
-        self.aprs_holder() == Some(Holder::Pager)
+        self.aprs_on() || self.kiss_on()
     }
 
     /// Slot `s` is the APRS slot now.
@@ -637,7 +662,7 @@ impl App {
     /// APRS-21.3: slot `s` (A or B) transmits on the APRS frequency while C is the APRS slot: voice there needs a
     /// person's PTT twice; VOX and remote PTT never key it.
     pub fn aprs_voice_gate(&self, s: u8) -> bool {
-        self.aprs_c() && !self.pager_on() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
+        self.aprs_c() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
     }
 
     /// Why the APRS slot can't change (APRS-19, KISS-9, APRS-29): what holds it, nothing more (decision 181).
@@ -645,7 +670,6 @@ impl App {
         match self.aprs_holder() {
             Some(Holder::Kiss) => "Slot C held by KISS",
             Some(Holder::Beacon) => "Slot C held by Tracker",
-            Some(Holder::Pager) => "Slot C held by Pager",
             _ => "Slot C held by APRS mode",
         }
     }
@@ -704,9 +728,9 @@ impl App {
         }
     }
 
-    /// What C is held on: 0 4 2's frequency in Pager mode (DEC-20), else the APRS frequency.
+    /// What C is held on: the APRS frequency.
     pub fn c_freq(&self) -> Freq10 {
-        if self.pager_on() { self.set.pocsag_freq } else { self.aprs_freq() }
+        self.aprs_freq()
     }
 
     /// What the slot is tuned to: its own frequency, or C's held one on the APRS slot.
@@ -760,11 +784,6 @@ impl App {
     /// starts every 10 min (a tracker beacons); KISS uses 0 5 8's port. C follows, with a toast saying which.
     pub(crate) fn set_aprs_select(&mut self, v: u8) {
         let v = v % crate::settings::APRS_MODES.len() as u8;
-        let was = self.set.aprs_select();
-        if v != 4 {
-            self.pager_was = None;
-        }
-        self.set.pocsag_on = v == 4; // DEC-20: Pager, the same switch as 0 4 2 2
         // Leaving Tracker: the beacon mode it set itself goes back to what it was (off or manual).
         if v != 1 {
             if let Some(was) = self.tracker_was.take() {
@@ -789,39 +808,7 @@ impl App {
                 self.show_toast(b"Tracker on", b.as_bytes(), false);
             }
             3 => self.show_toast(b"KISS on", crate::settings::KISS_VIA[(port as usize).saturating_sub(1) % 2].as_bytes(), false),
-            0 if was == 4 => self.show_toast(b"Pager off", b"slot C restored", false),
-            4 => {
-                // DEC-20: what Pager took C from
-                let mut b = Buf::<28>::new();
-                let _ = uwrite!(b, "C on {}", Txt(crate::slot::mhz3(self.set.pocsag_freq).as_bytes()));
-                if was != 0 && was != 4 {
-                    let _ = uwrite!(b, ", {} off", crate::settings::APRS_WAS[was as usize]);
-                }
-                self.show_toast(b"Pager on", b.as_bytes(), false);
-            }
             _ => {}
-        }
-    }
-
-    /// 0 4 2 2, Decode (DEC-20): Pager on, remembering the APRS mode it replaces; off puts that back.
-    pub(crate) fn set_pager(&mut self, on: bool) {
-        if on == self.set.pocsag_on {
-            return;
-        }
-        if on {
-            let was = self.set.aprs_select();
-            self.set_aprs_select(4);
-            self.pager_was = Some(was);
-        } else {
-            let back = self.pager_was.take().unwrap_or(0);
-            self.set_aprs_select(back);
-        }
-    }
-
-    /// 0 4 2's frequency changed: C retunes when it is the pager slot (DEC-20).
-    pub(crate) fn pager_retune(&mut self) {
-        if self.pager_on() {
-            self.send_slot(APRS_SLOT);
         }
     }
 
@@ -1131,6 +1118,7 @@ mod tests {
         assert_eq!(region_freq(Some(Region::Australia)), 14_517_500);
         assert_eq!(region_freq(Some(Region::NewZealand)), 14_457_500);
         assert_eq!(region_freq(Some(Region::Japan)), 14_464_000);
+        assert_eq!(region_freq(Some(Region::China)), 14_464_000);
     }
 
     #[test]

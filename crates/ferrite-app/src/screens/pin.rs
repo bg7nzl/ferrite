@@ -129,7 +129,7 @@ impl Pin {
         if owed == 0 {
             return 0;
         }
-        let gone = if app.pin_wait_at == 0 { 0 } else { (app.now.wrapping_sub(app.pin_wait_at) as i32).max(0) as u32 };
+        let gone = if app.pin_wait_at == 0 { 0 } else { (app.now().wrapping_sub(app.pin_wait_at) as i32).max(0) as u32 };
         owed.saturating_sub(gone).div_ceil(1000) as u16
     }
 
@@ -273,7 +273,7 @@ impl App {
         if s.pin_misses >= TRIES {
             s.pin_misses = 0;
             s.pin_wait = WAIT_S;
-            self.pin_wait_at = self.now.max(1);
+            self.pin_wait_at = self.now().max(1);
             return true;
         }
         false
@@ -297,8 +297,8 @@ impl App {
         if owed == 0 {
             self.pin_wait_at = 0;
         } else if self.pin_wait_at == 0 {
-            self.pin_wait_at = self.now.max(1);
-        } else if self.now.wrapping_sub(self.pin_wait_at) as i32 >= owed as i32 {
+            self.pin_wait_at = self.now().max(1);
+        } else if self.now().wrapping_sub(self.pin_wait_at) as i32 >= owed as i32 {
             (self.set.pin_wait, self.pin_wait_at) = (0, 0);
         }
     }

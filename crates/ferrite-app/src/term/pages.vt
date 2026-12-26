@@ -82,7 +82,7 @@ const FLAG_PRIORITY 0x80
 
 # The top line (TERM-11): firmware, callsign and model; the link in the middle; the clock at the right.
 : top
-  rev " Ferrite " version hascall if "   " callsign then "   RT-950 Pro"
+  rev " Cementite " version hascall if "   " callsign then "   RT-950 Pro"
   bt if cols 14 - 2 / 8 + at "bluetooth 9600" else cols 12 - 2 / 8 + at "cable 115200" then
   cols 7 - at clock dup 0 < if drop "--:--" else dup 60 / 24 mod 2 .z ":" 60 mod 2 .z then fill ;
 
@@ -171,7 +171,7 @@ hintsw keys_help "Esc=Close help"
 page splash
 hints "Enter=Menu|?=Help|Ctrl-C=Leave"
 help "Enter opens the menu. Ctrl-L redraws, Ctrl-C leaves."
-row 3 2 at bon "FERRITE " version back " - free firmware for the RT-950 Pro"
+row 3 2 at bon "CEMENTITE " version back " - free firmware for the RT-950 Pro"
 row 4 2 at callsign " - cable 115200"
 row 6 2 at bold "Press Enter" " for the menu, ? for help"
 key enter P_MAIN go
@@ -180,7 +180,7 @@ page main
 hints "Up/Dn=Move|Enter=Open|1-8=Jump|?=Help|Ctrl-C=Leave"
 help "Arrows move, Enter opens, a digit jumps (the radio's menu numbers).\nCtrl-L redraws, Ctrl-C leaves."
 : sel? @msel = ;
-row 1 " " bold "Ferrite terminal" "   type a number, or move and press Enter"
+row 1 " " bold "Cementite terminal" "   type a number, or move and press Enter"
 list 3 8 @i sel? if rev then 2 at @i 1 + . 5 at @i pick "Radio|Channels|Zones|Settings|APRS|GPS|Monitor|About" 19 at mdesc @i sel? if fill then
 row 12 " " bold "Radio now"
 list 13 3 slotline
@@ -359,7 +359,6 @@ key esc sup
   @sub if 0 exit then
   @g 2 = @ssel 0 = and if ALL !zone 0 !fromz listreset P_CHANNELS go 1 exit then
   @g 2 = @ssel 2 = and if P_ZONES go 1 exit then
-  @g 4 = @ssel 0 = and if P_MONITOR go 1 exit then
   @g 5 = @ssel 2 < and if @ssel !av 0 !asel 0 !atop P_APRS go 1 exit then
   @g 6 = @ssel 1 = and if P_GPS go 1 exit then
   0 ;
@@ -442,7 +441,7 @@ page about
 hints "Esc=Back"
 help "Enter opens the menu. Ctrl-L redraws, Ctrl-C leaves."
 row 1 " " bold "About"
-row 3 2 at bon "FERRITE " version back " - free firmware for the RT-950 Pro"
+row 3 2 at bon "CEMENTITE " version back " - free firmware for the RT-950 Pro"
 row 4 2 at callsign " - cable 115200"
 row 6 2 at bold "Press Enter" " for the menu, ? for help"
 row 9 2 at "Region        " region

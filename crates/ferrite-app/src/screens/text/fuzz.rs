@@ -15,7 +15,7 @@ use ferrite_ui::fb::FrameBuffer;
 use std::vec;
 use std::vec::Vec;
 
-const FOR: [TextFor; 17] = [
+const FOR: [TextFor; 16] = [
     TextFor::ChannelName,
     TextFor::Channel(0),
     TextFor::SaveName,
@@ -26,7 +26,6 @@ const FOR: [TextFor; 17] = [
     TextFor::DtmfName(0),
     TextFor::GridFixed,
     TextFor::GridWaypoint,
-    TextFor::Capcode,
     TextFor::Clock,
     TextFor::AprsPath,
     TextFor::ContactCall,
@@ -70,7 +69,7 @@ fn fuzz_text_entry() {
         },
         |d| {
             let (which, flags) = (d[0], d[1]);
-            let mut app = App::new(crate::tests::set(), crate::tests::alert());
+            let mut app = App::new(crate::tests::set());
             while app.pop_cmd().is_some() {}
             let st = Sample::new();
             let live = LiveAll::default();
@@ -99,7 +98,7 @@ fn fuzz_text_entry() {
                 if let Screen::Text(x) = app.screen() {
                     let to = x.to;
                     assert!(app.text.len() <= to.max(), "{:?}: {} bytes, takes {}", to, app.text.len(), to.max());
-                    if matches!(to, TextFor::Capcode | TextFor::Clock) {
+                    if matches!(to, TextFor::Clock) {
                         assert!(app.text.as_bytes().iter().all(u8::is_ascii_digit), "{to:?}: {:?}", app.text.as_bytes());
                     }
                 }

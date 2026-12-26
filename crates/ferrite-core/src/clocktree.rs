@@ -244,7 +244,7 @@ pub fn lpm_low_in(on_for: u32, since_input: u32, dark: bool, settle_ms: u32, boo
 pub mod why {
     /// PWR-26.1: a key or the knob within [`super::INPUT_MS`], the screen lit.
     pub const INPUT: u16 = 1;
-    /// PWR-26.1: APRS mode, KISS, or a decoder wanted (AFSK, POCSAG, SAME).
+    /// PWR-26.1: APRS mode, KISS, or a decoder wanted (AFSK).
     pub const DECODE: u16 = 1 << 1;
     /// PWR-26.1: a scan on any slot.
     pub const SCAN: u16 = 1 << 2;
@@ -260,8 +260,10 @@ pub mod why {
     pub const AUDIO: u16 = 1 << 7;
     /// PWR-26.1, SAT-6: satellite passes being predicted.
     pub const PREDICT: u16 = 1 << 8;
+    /// FTX NRRW decode: the search and LDPC run at the top clock while the capture is paused.
+    pub const FTX: u16 = 1 << 9;
     /// Their names, bit 0 first (the cable log and the readback's `why`).
-    pub const NAMES: [&str; 9] = ["input", "decode", "scan", "mode", "tx", "alert", "link", "audio", "predict"];
+    pub const NAMES: [&str; 10] = ["input", "decode", "scan", "mode", "tx", "alert", "link", "audio", "predict", "ftx"];
 }
 
 /// PWR-26.1: a key or the knob keeps the build's speed this long (as Low Power Mode's boost, PWR-24.10).
@@ -293,15 +295,61 @@ pub fn clock_target(fixed: bool, lpm_wait: Option<u32>, reasons: u16, last_high_
 }
 
 /// PWR-26.8, SAT-6: the build's speed raised to the top clock (240 MHz) for this turn: satellite passes being
-/// predicted, in Dynamic (not Fixed, PWR-26.5), out of Low Power Mode (PWR-24.9) and with no audio running
-/// (PWR-26.4). Only where [`clock_target`] gives the build's speed.
+/// predicted or an NRRW capture being decoded, in Dynamic (not Fixed, PWR-26.5), out of Low Power Mode (PWR-24.9)
+/// and with no audio running (PWR-26.4). Only where [`clock_target`] gives the build's speed. NRRW pauses the
+/// capture for its decode, so the switch never runs under live audio; reception itself stays at the build's speed.
 pub fn top_wanted(fixed: bool, lpm_wait: Option<u32>, reasons: u16, audio_busy: bool) -> bool {
-    !fixed && lpm_wait.is_none() && !audio_busy && reasons & why::PREDICT != 0
+    !fixed && lpm_wait.is_none() && !audio_busy && reasons & (why::PREDICT | why::FTX) != 0
 }
 
 /// PWR-26.1: the input reason: a key or the knob `since_input` ms ago, the screen lit.
 pub fn input_holds(since_input: u32, dark: bool) -> bool {
     !dark && since_input < INPUT_MS
+}
+
+/// SAFE-8.5 (#559): the longest a UART flush waits, however much is queued: well inside the watchdog's 4.4 s.
+pub const FLUSH_MAX_MS: u32 = 250;
+/// SAFE-8.5 (#559): the bytes a flush allows for beyond what is queued: the data register, the shift register, and
+/// one spare.
+pub const FLUSH_SLACK: u32 = 3;
+
+/// SAFE-8.5 (#559): the core cycles a UART flush may wait for the port's TDC at `baud`, with a core of `sysclk` Hz:
+/// `queued` bytes still to hand over plus [`FLUSH_SLACK`], each 12 bit times (a start bit, 8 data, up to 2 stop, one
+/// spare), at most [`FLUSH_MAX_MS`]. A port never started (`baud` 0) counts as 1200 baud.
+pub fn flush_cycles(sysclk: u32, baud: u32, queued: u32) -> u32 {
+    let bits = queued.saturating_add(FLUSH_SLACK) as u64 * 12;
+    let cycles = bits * sysclk as u64 / baud.max(1200) as u64;
+    cycles.min(sysclk as u64 / 1000 * FLUSH_MAX_MS as u64) as u32
+}
+
+/// SAFE-8.5 (#559): polls `done` until it says true or `budget` cycles have gone by on `now` (a wrapping cycle
+/// counter): false when it never came. `done` is asked once more at the end, so a flag set just as time ran out
+/// counts. One copy for every caller (`dyn`): the firmware's UART flushes (`hal::uart::flush`).
+#[inline(never)]
+pub fn wait_cycles(now: &mut dyn FnMut() -> u32, budget: u32, done: &mut dyn FnMut() -> bool) -> bool {
+    let t0 = now();
+    loop {
+        if done() {
+            return true;
+        }
+        if now().wrapping_sub(t0) >= budget {
+            return done();
+        }
+    }
+}
+
+/// SAFE-8.7: a polled send: each byte of `data` handed to `put` once `ready` says the port's data register is free,
+/// waiting at most `budget` cycles of `now` for it per byte. Returns the bytes handed over: fewer than `data.len()`
+/// when the port stopped taking them (the rest dropped), so the caller can count it. One copy for every caller.
+#[inline(never)]
+pub fn send_bounded(data: &[u8], now: &mut dyn FnMut() -> u32, budget: u32, ready: &mut dyn FnMut() -> bool, put: &mut dyn FnMut(u8)) -> usize {
+    for (i, &b) in data.iter().enumerate() {
+        if !wait_cycles(now, budget, ready) {
+            return i;
+        }
+        put(b);
+    }
+    data.len()
 }
 
 #[cfg(test)]
@@ -332,8 +380,8 @@ mod tests {
         assert!(input_holds(0, false) && input_holds(2_999, false));
         assert!(!input_holds(3_000, false), "3 s on");
         assert!(!input_holds(100, true), "dark screen");
-        assert_eq!(why::NAMES.len(), 9);
-        assert_eq!(why::PREDICT, 1 << (why::NAMES.len() - 1));
+        assert_eq!(why::NAMES.len(), 10);
+        assert_eq!(why::FTX, 1 << (why::NAMES.len() - 1));
     }
 
     /// PWR-26.4: audio running never switches, whatever else wants; PWR-26.5: Fixed is the build's speed always;
@@ -352,14 +400,18 @@ mod tests {
     }
     use super::*;
 
-    /// PWR-26.8: predicting raises Dynamic to 240 MHz; Fixed, Low Power Mode, audio or no prediction don't.
+    /// PWR-26.8: predicting and NRRW decode raise Dynamic to 240 MHz; Fixed, Low Power Mode and audio don't.
     #[test]
-    fn top_clock_only_for_prediction() {
+    fn top_clock_only_for_prediction_and_nrrw_decode() {
         assert!(top_wanted(false, None, why::PREDICT | why::INPUT, false));
+        assert!(top_wanted(false, None, why::FTX, false), "NRRW decode (capture paused)");
         assert!(!top_wanted(false, None, why::INPUT, false), "a key alone: the build's speed");
         assert!(!top_wanted(true, None, why::PREDICT, false), "Fixed");
+        assert!(!top_wanted(true, None, why::FTX, false), "Fixed NRRW decode");
         assert!(!top_wanted(false, Some(0), why::PREDICT, false), "Low Power Mode");
+        assert!(!top_wanted(false, Some(0), why::FTX, false), "Low Power Mode NRRW decode");
         assert!(!top_wanted(false, None, why::PREDICT, true), "audio running");
+        assert!(!top_wanted(false, None, why::FTX, true), "audio running during NRRW decode");
         assert!(Tree::new(30).valid() && Tree::new(30).mhz() == 240 && Tree::new(30).apb_hz() == Tree::new(15).apb_hz());
     }
 
@@ -504,5 +556,58 @@ mod tests {
         let top = Tree::new(30);
         assert_eq!(top.mhz(), 240);
         assert_eq!(top.pll_cfg(), 1 << 31 | 1 << 16 | (29 & 0xF) << 18 | 1 << 29, "x30 is code 29");
+    }
+
+    /// SAFE-8.5 (#559): a flag that never sets ends the wait within its budget, false; one that sets ends it true.
+    #[test]
+    fn bounded_wait_gives_up() {
+        let mut t = 0u32;
+        let mut polls = 0u32;
+        let ok = wait_cycles(&mut || { t = t.wrapping_add(7); t }, 1000, &mut || { polls += 1; false });
+        assert!(!ok, "a flag that never sets");
+        assert!(t <= 1000 + 14, "gave up within its budget (+ a poll): {t}");
+        assert!(polls > 100, "polled meanwhile: {polls}");
+        // across the counter's wrap
+        let mut t = u32::MAX - 50;
+        assert!(!wait_cycles(&mut || { t = t.wrapping_add(10); t }, 500, &mut || false));
+        assert!(t < 500, "stopped after the wrap: {t}");
+        // the flag coming on the fifth poll
+        let mut n = 0;
+        let mut t = 0u32;
+        assert!(wait_cycles(&mut || { t += 1; t }, 1_000_000, &mut || { n += 1; n == 5 }));
+        assert!(t < 10);
+    }
+
+    /// SAFE-8.5 (#559): a flush's budget is a few byte times at the port's rate, at the core's speed; what's queued
+    /// adds to it; never past FLUSH_MAX_MS.
+    #[test]
+    fn flush_budget() {
+        // 115200 at 120 MHz: 3 bytes of 12 bits = 36 bits, 312.5 us = 37_500 cycles
+        assert_eq!(flush_cycles(120_000_000, 115_200, 0), 37_500);
+        assert_eq!(flush_cycles(24_000_000, 115_200, 0), 7_500, "a fifth at 24 MHz");
+        assert_eq!(flush_cycles(24_000_000, 921_600, 0), 937);
+        assert_eq!(flush_cycles(120_000_000, 115_200, 7), 125_000, "ten bytes");
+        assert_eq!(flush_cycles(120_000_000, 0, 0), flush_cycles(120_000_000, 1200, 0), "never started: 1200");
+        assert_eq!(flush_cycles(120_000_000, 9600, u32::MAX), 120_000 * FLUSH_MAX_MS, "capped");
+        assert!(flush_cycles(240_000_000, 1200, 1000) as u64 <= 240_000_000 / 4);
+    }
+
+    /// SAFE-8.7: a port whose data register never frees ends the send within a byte's budget, nothing handed over;
+    /// one that takes the bytes gets them all, in order; one that stops part way ends it there.
+    #[test]
+    fn polled_send_gives_up() {
+        let (mut buf, mut k) = ([0u8; 8], 0usize);
+        let mut t = 0u32;
+        let n = send_bounded(b"$PCAS", &mut || { t = t.wrapping_add(5); t }, 1000, &mut || false, &mut |b| { buf[k] = b; k += 1 });
+        assert_eq!((n, k), (0, 0), "never ready: nothing sent");
+        assert!(t <= 1000 + 10, "gave up within one byte's budget: {t}");
+        let (mut buf, mut k) = ([0u8; 8], 0usize);
+        let mut t = 0u32;
+        assert_eq!(send_bounded(b"$PCAS", &mut || { t += 1; t }, 1000, &mut || true, &mut |b| { buf[k] = b; k += 1 }), 5);
+        assert_eq!(&buf[..k], b"$PCAS");
+        let (mut buf, mut k) = ([0u8; 8], 0usize);
+        let (mut t, mut polls) = (0u32, 0u32);
+        let n = send_bounded(b"$PCAS", &mut || { t += 3; t }, 300, &mut || { polls += 1; polls <= 2 }, &mut |b| { buf[k] = b; k += 1 });
+        assert_eq!((n, &buf[..k]), (2, &b"$P"[..]), "stopped after two bytes");
     }
 }

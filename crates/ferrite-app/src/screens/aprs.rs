@@ -59,6 +59,15 @@ impl Cursor {
     pub(crate) fn follow_to(self, sel: u16) -> Cursor {
         Cursor { sel, top: sel.saturating_sub(self.sel.saturating_sub(self.top)) }
     }
+
+    /// APRS-3.2: the heard list's selection moved to `sel` by stations heard (`n` now, `vis` a page). A page at the
+    /// list's top stays there while the station picked is still on it, so the stations heard show above it (the
+    /// row picked moves down); further down the row is kept where it was ([`Cursor::follow_to`]). Either way the
+    /// page never scrolls past a full one (Discord report, Dec 9, 2026: new stations went above a half-empty page).
+    pub(crate) fn heard_to(self, sel: u16, n: u16, vis: u16) -> Cursor {
+        let top = if self.top == 0 && sel < vis { 0 } else { self.follow_to(sel).top };
+        Cursor { sel, top: top.min(n.saturating_sub(vis)) }
+    }
 }
 
 impl Aprs {
@@ -79,8 +88,9 @@ impl Aprs {
         if key(self.cur.sel) == Some(self.call) {
             return self;
         }
-        match (0..d.stations()).find(|&i| key(i) == Some(self.call)) {
-            Some(i) => Aprs { cur: self.cur.follow_to(i), ..self },
+        let n = d.stations();
+        match (0..n).find(|&i| key(i) == Some(self.call)) {
+            Some(i) => Aprs { cur: self.cur.heard_to(i, n, ROWS2), ..self },
             None => self,
         }
     }
@@ -116,6 +126,26 @@ impl View for Aprs {
         let st = d.station(this.cur.sel);
         match (e.key, e.press) {
             (Key::Up | Key::Down, Short | Repeat) => this.knob(app, if e.key == Key::Up { -1 } else { 1 }, store),
+            // A/B/C on the heard list opens the map; on a station it opens the map centred on that station.
+            (Key::Slot, Short) => {
+                if d.map_writing() {
+                    app.show_toast(b"Map is being written", b"", false);
+                } else if this.station {
+                    if let Some(s) = st {
+                        if s.pos.is_none() {
+                            app.show_toast(s.call.as_bytes(), b"has no position", false);
+                        } else if let Some(map) = d.aprs_map() {
+                            map.enter_on(d, Some(&s));
+                            app.push_back();
+                            app.screen = Screen::AprsMap(super::aprs_map::AprsMap::opening());
+                        }
+                    }
+                } else if let Some(map) = d.aprs_map() {
+                    map.enter(d);
+                    app.push_back();
+                    app.screen = Screen::AprsMap(super::aprs_map::AprsMap::opening());
+                }
+            }
             (Key::Menu, Short) if !this.station && st.is_some() => app.screen = Screen::Aprs(Aprs { station: true, ..this }),
             // OK on the station: a message to it (A16).
             (Key::Menu, Short) => {
@@ -162,7 +192,9 @@ impl View for Aprs {
 impl Aprs {
     fn draw(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let data = cx.store.data();
-        app.page(lcd, self.station);
+        // Each station its own page: one with fewer rows (no Mic-E status, a shorter message) left the last one's
+        // bottom rows behind (Discord report, Dec 4, 2026). The list keeps one page as it moves.
+        app.page(lcd, (self.station, if self.station { self.call } else { 0 }));
         if !app.gate((self, data.version(), cx.dev.clock_min)) {
             return;
         }

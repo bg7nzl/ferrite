@@ -18,7 +18,7 @@ use ferrite_sim::simcore::Event;
 #[test]
 fn first_run_setup() {
     let mut r = Radio::blank();
-    r.expect_screen("Setup").expect_text("1 of 8").expect_text("Welcome to Ferrite");
+    r.expect_screen("Setup").expect_text("1 of 8").expect_text("Welcome to Cementite");
     r.run("press OK; expect text \"2 of 8\"; expect text \"Your callsign\"");
     r.run("press OK; expect text \"3 of 8\"; expect text \"United States\"; expect text \"Other\"");
     r.run("press OK; expect text \"4 of 8\""); // Canada: first in the list
@@ -226,10 +226,10 @@ fn aprs_heard_list() {
 #[test]
 fn message_and_led_double_flash() {
     let mut r = Radio::new();
-    r.run("menu 0 0; expect text \"Inbox 2 unread\"; home"); // a message and a page (DEC-22)
+    r.run("menu 0 0; expect text \"Inbox 1 unread\"; home"); // the sample's unread message
     r.event(Event::Message);
     r.expect_text("VE3KPW-9");
-    r.run("menu 0 0; expect text \"Inbox 3 unread\"; home");
+    r.run("menu 0 0; expect text \"Inbox 2 unread\"; home");
     r.event(Event::ScreenOff).wait(500);
     assert!(r.sim.dark());
     // Over 2 s: two short green flashes 250 ms apart.
@@ -247,37 +247,11 @@ fn message_and_led_double_flash() {
     assert_eq!(flashes, 3, "red, green, red every 2 s (DISP-21.1)");
 }
 
-/// A SAME warning takes the full screen over home (WX-4, INBOX-2).
-#[test]
-fn same_alert_full_screen() {
-    let mut r = Radio::new();
-    r.event(Event::Alert);
-    r.expect_screen("Alert").expect_text("WEATHER ALERT").expect_text("Severe thunderstorm");
-}
-
-/// While the crossband repeater runs, an alert is a banner and the repeater keeps running (XB-19).
-#[test]
-fn alert_during_crossband_is_a_banner() {
-    let mut r = Radio::new();
-    r.run("event crossband; expect screen \"Crossband repeater\"; press HASH; wait 2s; expect text \"PASSING\"");
-    r.event(Event::Alert);
-    r.expect_screen("Crossband repeater").expect_text("ALERT");
-}
-
 /// The crossband repeater's start screen states the pairing and ID off by default (XB-2, XB-12, XB-18).
 #[test]
 fn crossband_setup_screen() {
     let mut r = Radio::new();
     r.run("event crossband; expect text \"VHF and UHF, two chips\"; expect text \"ID off\"; expect text \"Simplex\"");
-}
-
-/// POCSAG: 0 4 2 decode off by default; Popups (0 4 4) on by default (DEC-4, DEC-7).
-#[test]
-fn pocsag_and_popups_settings() {
-    let mut r = Radio::new();
-    r.run("menu 0 4 2; expect text \"Decode Off\"; expect text \"Capcode filter None\"");
-    r.run("menu 0 4; expect text \"Popups On\"");
-    r.run("menu 0 4 4; press OK; expect text \"Popups Off\"");
 }
 
 /// GPS: the position page shows the fix; F5 cycles off, searching, fix, and the Status page follows (GPS-15.1,
@@ -346,8 +320,8 @@ fn channel_only_mode() {
 fn status_page() {
     let mut r = Radio::new();
     r.run("hold MENU; press 0; expect screen \"Status\"; expect text \"Transmit Ready\"; expect text \"Region Canada\"");
-    // The rows below the page: 19 rows down is the last of its 20 (the list wraps at its end).
-    for _ in 0..19 {
+    // The rows below the page: 18 rows down is the last of its 19 (the list wraps at its end).
+    for _ in 0..18 {
         r.press(Key::Down);
     }
     r.expect_text("Mailbox");
@@ -391,7 +365,7 @@ fn channel_browser() {
 #[test]
 fn terminal_get() {
     let mut r = Radio::new();
-    r.sim.term_feed(b"\r:get 0 4 4\r");
+    r.sim.term_feed(b"\r:get 0 7 5 3\r");
     r.wait(400);
     let out = String::from_utf8_lossy(&r.sim.term_take()).into_owned();
     assert!(out.contains("On"), "{out}");
@@ -408,52 +382,6 @@ fn power_cycle_keeps_settings() {
     r.wait(4000);
     r.expect_screen("Home");
     assert_eq!(r.sim.app().slot(0).freq(), mhz(446) + 10_000);
-}
-
-/// POCSAG on: Decode (0 4 2 2) is Pager mode, slot C on the pager frequency with nothing to retune; the fake
-/// system's pages come as a toast, into the mail badge, onto C's pager card and into Messages (DEC-4, DEC-7, DEC-18,
-/// DEC-20, DEC-22).
-#[test]
-fn pocsag_page_with_popups() {
-    let mut r = Radio::new();
-    r.run("menu 0 4 2 2; press OK; expect text \"Decode On\"");
-    r.run("home; wait 1s; expect text \"No pages yet\"");
-    let toast = (0..44).any(|_| {
-        r.wait(500);
-        r.has("Pager 12345")
-    });
-    assert!(toast, "the page's toast (Popups on)");
-    r.run("wait 1s; expect text \"1 page\"");
-    r.run("menu 0 0; expect text \"Inbox 3 unread\""); // DEC-22: the sample's message and page, and this page
-    r.run("menu 0 5 2; expect text \"Page\"");
-}
-
-/// Popups off: a page still goes to the inbox, but no toast shows (DEC-7).
-#[test]
-fn pocsag_page_without_popups() {
-    let mut r = Radio::new();
-    r.run("menu 0 4 2 2; press OK; menu 0 4 4; press OK; expect text \"Popups Off\"");
-    r.run("home; wait 1s");
-    for _ in 0..21 {
-        r.wait(1000);
-        r.expect_no_text("Pager 12345");
-    }
-    r.run("menu 0 0; expect text \"Inbox 3 unread\""); // DEC-22
-}
-
-/// DEC-21: in Pager mode OK on C opens the pager list on Pages, and PTT there opens Pages; nothing keys.
-#[test]
-fn pager_card_ok_and_ptt_open_pages() {
-    let mut r = Radio::new();
-    r.run("menu 0 5 3; press LEFT; expect text \"Pager\"; home; wait 1s");
-    while r.sim.app().active() != 2 {
-        r.press(Key::Slot).wait(300);
-    }
-    r.expect_text("OK Pages");
-    r.run("press OK; expect text \"Pager slot\"; press OK; expect screen \"Event log\"; expect text \"NET TONIGHT\"");
-    r.run("home; wait 500ms");
-    r.run("down PTT; wait 300ms; expect screen \"Event log\"; up PTT");
-    assert!(!r.sim.radio().live.tx.keyed, "no key-up on the pager slot");
 }
 
 /// The crossband repeater refuses to start with both sides on one chip, and says why (XB-2).
@@ -537,7 +465,7 @@ fn strip_beside_broadcast() {
 #[test]
 fn messages_mark_all_read_and_delete_all() {
     let mut r = Radio::new();
-    r.run("menu 0 0; expect text \"Inbox 2 unread\""); // a message and a page (DEC-22)
+    r.run("menu 0 0; expect text \"Inbox 1 unread\""); // the sample's unread message
     r.run("menu 0 5 2; hold OK; expect text \"Mark all read\"; press DOWN; press DOWN; press DOWN; press DOWN; press OK; wait 300ms");
     r.run("menu 0 0; expect text \"Inbox Empty\"");
     r.run("menu 0 5 2; wait 300ms; expect text \"VE3KPW-9\"");
@@ -597,4 +525,31 @@ fn vfo_fm_survives_slot_switch_and_power_cycle() {
     assert_eq!(r.sim.app().slot(0).vfo, mhz(145) + 50_000);
     r.run("press RIGHT; wait 300ms; press LEFT; wait 500ms");
     assert_eq!(mode(&r), (true, 1), "a band change brings the band's NFM (NAV-2)");
+}
+
+/// PM-4/PM-5 (audit F-01): the simulator's clock stays on one continuous UTC anchor across a second: every frame's
+/// `utc_ms_now` matches the injected sequence to the millisecond, so the FT4 slot phase advances a frame at a time
+/// instead of re-binding the whole second to the previous `app.now` (which stuttered within a second).
+#[test]
+fn pre_f01_sim_clock_keeps_subsecond_phase_across_a_second() {
+    let mut r = Radio::new();
+    let base = 1_700_000_000u64;
+    r.sim.set_clock(base);
+    let t0 = r.t;
+    let mut prev = None;
+    let mut crossed = false;
+    for _ in 0..30 {
+        r.wait(100);
+        let got = r.sim.app().utc_ms_now().expect("a clock");
+        let want = base * 1000 + u64::from(r.t - t0);
+        assert_eq!(got, want, "sim UTC at {} ms", r.t - t0);
+        let phase = ferrite_core::ftx_ft4::slot_phase(got);
+        assert_eq!(phase.elapsed_ms as u64, got % 7_500);
+        if let Some(p) = prev {
+            assert_eq!(got - p, 100, "a frame stutter at {} ms", r.t - t0);
+        }
+        crossed |= got / 1000 > prev.map_or(0, |p: u64| p / 1000);
+        prev = Some(got);
+    }
+    assert!(crossed, "the walk crossed a whole second");
 }

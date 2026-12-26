@@ -640,7 +640,7 @@ pub(super) fn msg_read<S: ChannelStore>(app: &mut App, st: &S, p: &[u8], o: &mut
         if !d.request(Op::MessagesReadAll) {
             return Status::Busy;
         }
-        (app.log_unread, app.inbox, app.pages_unread) = (app.log_unread.saturating_sub(app.badge()), 0, 0); // INBOX-3.2, DEC-22
+        (app.log_unread, app.inbox) = (app.log_unread.saturating_sub(app.badge()), 0); // INBOX-3.2
     } else if unread > 0 {
         if !d.request(Op::MessagesReadFrom(Buf::from(from))) {
             return Status::Busy;

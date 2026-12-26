@@ -127,10 +127,10 @@ pub fn tick<S: ChannelStore>(app: &mut App, store: &S) {
     // CHAN-34.6: only the channels changed: found again once they have been quiet SETTLE_MS
     if l.state == State::Ready && l.km == km && near {
         if l.seen != ver {
-            (app.local.seen, app.local.seen_at) = (ver, app.now);
+            (app.local.seen, app.local.seen_at) = (ver, app.now());
             return;
         }
-        if app.now.wrapping_sub(l.seen_at) < SETTLE_MS {
+        if app.now().wrapping_sub(l.seen_at) < SETTLE_MS {
             return;
         }
     }
@@ -223,8 +223,7 @@ mod tests {
 
     fn app() -> App {
         let set = std::boxed::Box::leak(std::boxed::Box::new(crate::settings::Settings::DEFAULT));
-        let alert = std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        App::new(set, alert)
+        App::new(set)
     }
 
     /// A position `km` from HERE toward `deg` (flat earth, as dist_bearing measures).
@@ -306,10 +305,12 @@ mod tests {
         s.apply(ChanWrite::PutPos { ch: crate::chan::channel(201, 0, 14_653_000, "New", crate::slot::DEFAULT_CFG), pos: Some(toward(1.0, 0.0)) });
         tick(&mut a, &s);
         assert!(!a.local.has(201), "CHAN-34.6: not while the channels are changing");
-        a.now += SETTLE_MS - 1;
+        let n = a.now().wrapping_add(SETTLE_MS - 1);
+        a.set_now(n);
         tick(&mut a, &s);
         assert!(!a.local.has(201), "CHAN-34.6: not before they're quiet {SETTLE_MS} ms");
-        a.now += 1;
+        let n = a.now().wrapping_add(1);
+        a.set_now(n);
         tick(&mut a, &s);
         assert!(a.local.has(201) && a.local.ver != moved.ver, "a channel written: found again once quiet");
     }
@@ -342,7 +343,8 @@ mod tests {
         // a nearer channel joins: the slot's channel is one further down
         s.apply(ChanWrite::PutPos { ch: crate::chan::channel(202, 0, 14_654_000, "Here", crate::slot::DEFAULT_CFG), pos: Some(HERE) });
         tick(&mut a, &s);
-        a.now += SETTLE_MS; // CHAN-34.6: once the channels are quiet
+        let n = a.now().wrapping_add(SETTLE_MS); // CHAN-34.6: once the channels are quiet
+        a.set_now(n);
         tick(&mut a, &s);
         assert_eq!(a.local.num(0), Some(202));
         assert_eq!((a.slot(0).ch.map(|x| x.num), a.slot(0).pos), (Some(c.num), 2));

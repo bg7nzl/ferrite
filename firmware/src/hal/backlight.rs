@@ -87,7 +87,7 @@ const DMA_CH: u32 = 1;
 /// panel lights, after `board::init` (JTAG off, both pins low outputs).
 pub fn init() {
     let t = clock::tree();
-    modify(CRM_APB2EN, 0, CRM_APB2_TMR8);
+    super::modify_shared(CRM_APB2EN, 0, CRM_APB2_TMR8);
     wr(TMR8 + TMR_CTRL1, 0);
     wr(TMR8 + TMR_DIV, 0);
     wr(TMR8 + TMR_PR, nominal(t) - 1);
@@ -100,7 +100,7 @@ pub fn init() {
     pin(GPIOC, 6).config(Mode::AfPp);
 
     let p = keys_period(t);
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR2);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR2);
     modify(IOMUX_REMAP, IOMUX_TMR2_MUX_MASK | IOMUX_SWJTAG_MASK, IOMUX_TMR2_MUX_PB3 | IOMUX_SWJTAG_SWD_ONLY);
     wr(TMR2 + TMR_CTRL1, 0);
     wr(TMR2 + TMR_DIV, 0);

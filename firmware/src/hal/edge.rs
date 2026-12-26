@@ -21,7 +21,7 @@ const CC1: u32 = 1 << 1;
 
 /// Counting from now, no compare armed, the interrupt at `prio`; returns the count.
 pub fn start(prio: u8) -> u16 {
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR5);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR5);
     wr(TMR5 + TMR_CTRL1, 0);
     wr(TMR5 + TMR_IDEN, 0);
     wr(TMR5 + TMR_DIV, super::clock::tree().tmr_div(TICK_HZ));
@@ -61,7 +61,7 @@ pub fn stop() {
     wr(TMR5 + TMR_CTRL1, 0);
     wr(TMR5 + TMR_ISTS, 0);
     wr(NVIC_ICPR + 4 * (IRQ as u32 / 32), 1 << (IRQ % 32)); // nothing left pending for the next start
-    modify(CRM_APB1EN, CRM_APB1_TMR5, 0);
+    super::modify_shared(CRM_APB1EN, CRM_APB1_TMR5, 0);
 }
 
 /// PWR-24.9: running across a speed switch, it keeps counting at [`TICK_HZ`] (its count kept).

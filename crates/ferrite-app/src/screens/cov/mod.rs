@@ -34,7 +34,6 @@ mod opts;
 mod pin;
 mod posentry;
 mod probe;
-mod samecodes;
 mod autoreply;
 mod save;
 mod quick;
@@ -62,7 +61,7 @@ pub(super) struct T {
 #[allow(dead_code)]
 impl T {
     pub fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         let dev = Device { gps: GpsState::Fix, sats: 9, clock_min: Some(14 * 60 + 32), battery_pct: 80, ..Default::default() };
         ferrite_ui::clipcheck::start(); // text cut off fails the test (Drop below)

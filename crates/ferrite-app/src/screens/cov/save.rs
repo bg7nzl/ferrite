@@ -55,21 +55,54 @@ fn repeater_rows() {
     assert_eq!(t.name(), form(&t).kind_name());
 }
 
-/// CHAN-26: a repeater below 64 MHz can't be saved here: the note says why, in amber, and OK refuses.
+/// CHAN-26: a repeater below 18 MHz can't be saved here: the note says why, in amber, and OK refuses.
 #[test]
-fn repeater_below_64() {
+fn repeater_below_18() {
     let mut t = T::ready();
     t.open(Dest::AddRepeater);
     t.knob(0);
     let mut s = form(&t);
-    s.set_freq(mhz(29) + 60_000, None);
+    s.set_freq(mhz(7) + 20_000, None);
     s.row = 6;
     t.app.screen = Screen::Save(s);
     t.draw();
-    t.shows("Below 64 MHz: save it from HF mode");
+    t.shows("Below 18 MHz: save it from HF mode");
     assert!(t.px(100, 296, ferrite_ui::gfx::AMBER) > 0);
     t.tap(Key::Menu);
-    assert_eq!(t.toast(), "Not saved: / Below 64 MHz");
+    assert_eq!(t.toast(), "Not saved: / Below 18 MHz");
+}
+
+/// CHAN-26.4, VFO-26.1: a 10 m repeater is saved here, FM, its usual shift 100 kHz down (29.620 / 29.520); the
+/// knob keeps the frequency below 64 MHz; 6 m's usual shift is 1 MHz down where 6 m is 50-54 MHz, 600 kHz down
+/// where it is 50-52 MHz (IARU Region 1).
+#[test]
+fn repeater_10m_6m() {
+    use ferrite_core::txplan::Region;
+    let mut s = Save::new(true);
+    s.set_freq(mhz(53) + 15_000, Some(Region::Us));
+    assert_eq!(s.offset, -100_000);
+    s.set_freq(mhz(51) + 85_000, Some(Region::Europe));
+    assert_eq!(s.offset, -60_000);
+    s.set_freq(mhz(51) + 85_000, Some(Region::Australia));
+    assert_eq!(s.offset, -100_000);
+    let mut t = T::ready();
+    t.open(Dest::AddRepeater);
+    t.knob(0);
+    let mut s = form(&t);
+    s.set_freq(mhz(63) + 99_000, None);
+    t.app.screen = Screen::Save(s);
+    t.knob(5);
+    assert!(form(&t).freq < mhz(64), "the knob stays below 64 MHz");
+    let mut s = form(&t);
+    s.set_freq(mhz(29) + 62_000, None);
+    assert_eq!(s.offset, -10_000, "10 m: 100 kHz down");
+    s.row = 6;
+    t.app.screen = Screen::Save(s);
+    t.draw();
+    t.tap(Key::Menu);
+    let ch = t.app.slots[t.app.active as usize].ch.expect("saved and on it");
+    assert_eq!((ch.rx, ch.cfg.offset, ch.cfg.mode), (mhz(29) + 62_000, -10_000, 0));
+    assert_eq!(ch.cfg.tx_of(ch.rx), mhz(29) + 52_000);
 }
 
 /// A9: with every number used there is none free: the row says so and OK refuses.

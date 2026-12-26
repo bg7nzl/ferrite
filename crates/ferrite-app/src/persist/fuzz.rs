@@ -33,7 +33,7 @@ fn bytes(p: &dyn Fn(&mut dyn Sink)) -> Vec<u8> {
 fn app_with(set: Settings) -> App {
     let s = crate::tests::set();
     *s = set;
-    let mut app = App::new(s, crate::tests::alert());
+    let mut app = App::new(s);
     while app.pop_cmd().is_some() {}
     app
 }
@@ -44,6 +44,7 @@ fn load(b: &[u8]) -> Settings {
     set.mic_v2 = false;
     set.load(&mut SliceSource(b));
     set.mic_upgrade();
+    set.ftx_upgrade();
     set.sanitize();
     set
 }

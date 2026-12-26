@@ -26,11 +26,6 @@ pub(crate) fn set() -> &'static mut crate::settings::Settings {
     std::boxed::Box::leak(std::boxed::Box::new(crate::settings::Settings::DEFAULT))
 }
 
-/// A fresh last-alert record for one test's App.
-pub(crate) fn alert() -> &'static mut crate::screens::alert::AlertInfo {
-    std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE))
-}
-
 /// An app, a clock and a quiet radio.
 struct T {
     app: App,
@@ -40,7 +35,7 @@ struct T {
 
 impl T {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         T { app, t: 1000, live: LiveAll::default() }
     }
@@ -178,8 +173,11 @@ fn ram_is_small() {
     // times, 20 bytes) and your own ACARS frequency picked (ACARS-3.2: 4 bytes; the list stays in flash), 24, to 2416;
     // the newest page's capcode's name for C's card (DEC-24.1: 13 bytes; the names stay in flash), 24 with padding,
     // to 2440; the active channel's place on home, found once, not per frame (HOME-19: 12 bytes), 16 with padding,
-    // to 2456
-    assert!(n <= 2456, "App is {n} bytes");
+    // to 2460 (FT8 pending byte, +4 with padding); the satellite page decoder's two 1 B states (SAT-14.1:
+    // SatUi.dec and SstvState.sat), each padded to 4 B, +8 to 2464 (host measured 2464, thumb 2384; /tmp/opencode/sat-app-8b.md);
+    // CHANUTF's continuous name scroll keeps the full 32-bit key and start (NameScroll key/start u16 -> u32, 4 -> 8
+    // bytes), +8 with padding, to 2472 (the list scroll-row flag uses a spare App::bits bit, +0)
+    assert!(n <= 2472, "App is {n} bytes");
     let s = core::mem::size_of::<crate::settings::Settings>();
     std::println!("Settings: {s} bytes");
     assert!(s <= 512, "Settings is {s} bytes");
@@ -686,7 +684,7 @@ fn every_destination_draws() {
     use crate::screens::nav::{Dest, ALL, MENU0};
     let mut t = T::new();
     let mut fb = FrameBuffer::new();
-    for dest in ALL.into_iter().chain(MENU0.map(|(_, d)| d)) {
+    for dest in ALL.into_iter().chain(MENU0.iter().map(|(_, d)| *d)) {
         t.hold(Key::Exit);
         t.render(&mut fb);
         t.app.open(dest);
@@ -701,7 +699,7 @@ fn every_destination_draws() {
         }
     }
     let ids: std::collections::BTreeSet<_> = ALL.iter().map(|d| d.info().2).collect();
-    assert_eq!(ids.len(), 68, "one inventory ID per destination (B26 ACARS: decision 454; B25 SSTV: decision 403; B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C3b traffic: APRS-59; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
+    assert_eq!(ids.len(), 67, "one inventory ID per destination (B27 FT8; B26 ACARS: decision 454; B25 SSTV: decision 403; B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C3b traffic: APRS-59; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
 }
 
 mod group_a;
@@ -868,7 +866,7 @@ fn status_value_change_redraws_its_row_only() {
 fn toasts_replace_the_hint_bar_for_3_s() {
     let mut t = T::new();
     let mut fb = FrameBuffer::new();
-    t.app.notify(b"VE3KPW-9", b"On my way", false);
+    t.app.notify(b"VE3KPW-9", b"On my way");
     t.render(&mut fb);
     assert_eq!(fb.at(120, 300), BLUE, "toast's top line");
     t.wait(TOAST_MS + 200);
@@ -950,7 +948,6 @@ fn fonts_have_every_character_the_ui_draws() {
         ("screens/link.rs", include_str!("screens/link.rs")),
         ("screens/fm.rs", include_str!("screens/fm.rs")),
         ("screens/hf.rs", include_str!("screens/hf.rs")),
-        ("screens/alert.rs", include_str!("screens/alert.rs")),
         ("settings.rs", include_str!("settings.rs")),
         ("slot.rs", include_str!("slot.rs")),
         ("chan.rs", include_str!("chan.rs")),
@@ -1076,7 +1073,7 @@ fn literal_scanner() {
     assert_eq!(v, ["A\u{b7}B", "x\x18"]);
 }
 
-/// Group B: transmit, scan, scope, tone search, counter, FM, HF, weather, alert, crossband, layouts.
+/// Group B: transmit, scan, scope, tone search, counter, FM, HF, weather, crossband, layouts.
 mod radio_activity;
 mod bcast;
 mod lights;
@@ -1113,25 +1110,37 @@ mod app_api;
 mod remote_edges;
 /// The APRS card's text lines.
 mod aprs_text;
+/// HF mode's PTT, APRS's decoder pausing and screens over HF mode (HF-6, HF-23, APRS-18.1, SAT-10.1).
+mod hf_ptt;
 /// Satellite mode's radio commands, alarm and mark (chapter 28a).
 mod sat;
 /// ACARS's screen (chapter 27b, on trial).
+#[cfg(feature = "acars")]
 mod acars;
+/// FT8 pure receive (MENU 0 4 1).
+mod ftx;
+
+/// The satellite link's pure frequency and Doppler math.
+mod ftx_sat;
+mod ftx_map;
+/// The APRS map screen (APRS map v2).
+mod aprs_map;
 /// PTT during an SSTV picture going out (SSTV-5.6, TX-24.2).
 mod sstv_ptt;
 /// Power on reopens the tool open at power off (BOOT-19).
 mod resume;
 /// Property tests: random streams over the exclusive modes, monitors and scans (MODE-1, PWR-24.4, SQL-14.1, SCAN-6).
 mod props_modes;
+mod clock;
 
-/// Group D's screens: setup, PIN, key test, link, FM broadcast, HF mode, alert, the menu's groups.
+/// Group D's screens: setup, PIN, key test, link, FM broadcast, HF mode, the menu's groups.
 #[path = "tests_d.rs"]
 mod d;
 
 
 /// One BACK rule everywhere (KEY-5, MENU-24): short BACK goes back one level, to the screen this one was opened
 /// from; hold BACK goes home from anywhere. Paths that used to jump home: the Status page's Watch row (quick
-/// settings), edit in place and the channel editor, scan, an alert, the shortcut map.
+/// settings), edit in place and the channel editor, scan, the shortcut map.
 #[test]
 fn back_is_one_level_hold_back_is_home() {
     let mut t = T::new();

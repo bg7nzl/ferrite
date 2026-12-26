@@ -177,6 +177,20 @@ impl<const S: usize> Chain<S> {
             slicers: [Slicer { pll: 0, mark: false, score: 0, quiet: 0, dcd: false }; S],
         }
     }
+
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased. Previous contents are overwritten, not dropped.
+    unsafe fn init_in_place(dst: *mut Self, highpass: bool) {
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).highpass).write(highpass);
+            core::ptr::addr_of_mut!((*dst).hp).write([(0, 0); 2]);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).ring).cast::<u8>(), 0, MAX_WIN * 2);
+            core::ptr::addr_of_mut!((*dst).sums).write([0; 4]);
+            core::ptr::addr_of_mut!((*dst).tm).write(Tracker { peak: 0, valley: 0 });
+            core::ptr::addr_of_mut!((*dst).ts).write(Tracker { peak: 0, valley: 0 });
+            core::ptr::addr_of_mut!((*dst).slicers).write([Slicer { pll: 0, mark: false, score: 0, quiet: 0, dcd: false }; S]);
+        }
+    }
 }
 
 /// Audio in, bits out, from `S x C` slicers.
@@ -199,10 +213,11 @@ pub struct Fsk<const S: usize, const C: usize> {
 impl<const S: usize, const C: usize> Fsk<S, C> {
     /// `cfg.rate_hz` must give 8 to 40 samples per bit; `cfg.window` 1000 to 1500.
     pub fn new(cfg: Config, tones: Tones) -> Self {
-        assert!((1..=4).contains(&S) && (1..=2).contains(&C), "1 to 4 slicers, 1 or 2 chains");
+        assert!(S >= 1 && S <= 4 && C >= 1 && C <= 2, "1 to 4 slicers, 1 or 2 chains");
         let rate = cfg.rate_hz;
-        assert!((8..=40).contains(&((rate + tones.baud / 2) / tones.baud)), "rate must give 8 to 40 samples per bit");
-        assert!((1000..=1500).contains(&cfg.window), "window must be 1000 to 1500 thousandths of a bit");
+        let spb = (rate + tones.baud / 2) / tones.baud;
+        assert!(spb >= 8 && spb <= 40, "rate must give 8 to 40 samples per bit");
+        assert!(cfg.window >= 1000 && cfg.window <= 1500, "window must be 1000 to 1500 thousandths of a bit");
         let win = ((rate as u64 * cfg.window as u64 + tones.baud as u64 * 500) / (tones.baud as u64 * 1000)) as usize;
         let rate_mhz = rate as u64 * 1000;
         let (m, s) = (tones.mark_hz as u64 * 1000, tones.space_hz as u64 * 1000);
@@ -221,6 +236,39 @@ impl<const S: usize, const C: usize> Fsk<S, C> {
             // a = rate / (rate + 2 pi fc), Q15.
             hp_a: ((rate as i64 * 32768) / (rate as i64 + 2 * 314_159 * HP_HZ / 100_000)) as i32,
             chains: core::array::from_fn(|c| Chain::new(c == 0 && cfg.highpass)),
+        }
+    }
+
+    /// Write a fresh FSK front end into `dst` without building `Self` on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased for the duration of the call. The previous
+    /// contents, if any, are overwritten and not dropped (`Fsk` has no destructor).
+    pub unsafe fn init_in_place(dst: *mut Self, cfg: Config, tones: Tones) {
+        assert!(S >= 1 && S <= 4 && C >= 1 && C <= 2, "1 to 4 slicers, 1 or 2 chains");
+        let rate = cfg.rate_hz;
+        let spb = (rate + tones.baud / 2) / tones.baud;
+        assert!(spb >= 8 && spb <= 40, "rate must give 8 to 40 samples per bit");
+        assert!(cfg.window >= 1000 && cfg.window <= 1500, "window must be 1000 to 1500 thousandths of a bit");
+        let win = ((rate as u64 * cfg.window as u64 + tones.baud as u64 * 500) / (tones.baud as u64 * 1000)) as usize;
+        let rate_mhz = rate as u64 * 1000;
+        let (m, s) = (tones.mark_hz as u64 * 1000, tones.space_hz as u64 * 1000);
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).win).write(win);
+            core::ptr::addr_of_mut!((*dst).pos).write(0);
+            core::ptr::addr_of_mut!((*dst).phase_m).write(0);
+            core::ptr::addr_of_mut!((*dst).phase_s).write(0);
+            core::ptr::addr_of_mut!((*dst).step_m).write(phase_step(m, rate_mhz));
+            core::ptr::addr_of_mut!((*dst).step_s).write(phase_step(s, rate_mhz));
+            core::ptr::addr_of_mut!((*dst).back_m).write(phase_step(m, rate_mhz).wrapping_mul(win as u32));
+            core::ptr::addr_of_mut!((*dst).back_s).write(phase_step(s, rate_mhz).wrapping_mul(win as u32));
+            core::ptr::addr_of_mut!((*dst).decay).write((65536 * 4 / rate as i64).max(1) as i32);
+            core::ptr::addr_of_mut!((*dst).pll_step).write(phase_step(tones.baud as u64 * 1000, rate_mhz) as i32);
+            core::ptr::addr_of_mut!((*dst).hp_a).write(((rate as i64 * 32768) / (rate as i64 + 2 * 314_159 * HP_HZ / 100_000)) as i32);
+            let chains = core::ptr::addr_of_mut!((*dst).chains);
+            for c in 0..C {
+                Chain::init_in_place(core::ptr::addr_of_mut!((*chains)[c]), c == 0 && cfg.highpass);
+            }
         }
     }
 

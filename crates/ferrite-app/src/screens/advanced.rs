@@ -46,8 +46,11 @@ fn step(app: &App, row: u8, d: i32) -> u8 {
 pub(crate) const GROUPS: [(&str, crate::text::Txt); 9] = [
     ("Watch and scan", txt!("Watch, resume, priority, ranges, skips.")),
     ("Channels", txt!("Browse channels and zones, add a repeater.")),
+    #[cfg(feature = "acars")]
     ("Tools", txt!("FM, scope, counter, HF, crossband, tones, ACARS.")),
-    ("Decoders and alerts", txt!("Event log, pagers, DTMF, weather alerts.")),
+    #[cfg(not(feature = "acars"))]
+    ("Tools", txt!("FM, scope, counter, HF, crossband, tones.")),
+    ("Digital Modes", txt!("FT8 and FT4 monitor.")),
     ("APRS", txt!("Heard, messages, beacons, your station.")),
     ("GPS and time", txt!("GPS, position, units, time zone, clock.")),
     ("Display, sound, power", txt!("Theme, layout, backlight, sounds, power.")),
@@ -166,7 +169,7 @@ pub(crate) fn group_value(app: &App, channels: u16, dev: &Device, i: usize) -> B
         1 => {
             let _ = uwrite!(v, "{} used", channels);
         }
-        3 => v.set(b"Off"), // no decoder running (a short word: the name is long)
+        3 => v.set(if app.set.ftx_proto == 1 { b"FT4" } else { b"FT8" }),
         4 if app.log_unread > 0 => {
             let _ = uwrite!(v, "{} new", app.log_unread);
         }

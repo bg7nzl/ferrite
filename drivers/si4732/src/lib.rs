@@ -177,16 +177,29 @@ pub struct Si4732<B: I2c> {
     bus: B,
     addr: u8,
     mode: Option<Mode>,
+    /// The SSB patch went in whole since the last power-up ([`Si4732::patch_done`]); any power-up or power-down
+    /// clears it.
+    patched: bool,
 }
 
 impl<B: I2c> Si4732<B> {
     /// Sends nothing; the chip is assumed powered down (call [`Si4732::power_down`] after an MCU reset if unsure).
     pub fn new(bus: B, addr: u8) -> Self {
-        Si4732 { bus, addr, mode: None }
+        Si4732 { bus, addr, mode: None, patched: false }
     }
 
     pub fn mode(&self) -> Option<Mode> {
         self.mode
+    }
+
+    /// Up in SSB with the patch in: the mode alone says SSB from the power-up on, before (or without) the patch.
+    pub fn patched(&self) -> bool {
+        self.patched && self.mode == Some(Mode::Ssb)
+    }
+
+    /// The owner sent the whole patch after an SSB power-up ([`Si4732::patch_record`] for each record).
+    pub fn patch_done(&mut self) {
+        self.patched = self.mode == Some(Mode::Ssb);
     }
 
     /// The bus, for its owner to change its timing (a faster clock for the patch download).
@@ -237,6 +250,7 @@ impl<B: I2c> Si4732<B> {
             Mode::Am => 0x11,
             Mode::Ssb => 0x31,
         };
+        self.patched = false; // whatever patch it had is gone with any power-up
         self.bus.write(self.addr, &[POWER_UP, arg1, 0x05])?;
         self.mode = Some(mode);
         Ok(())
@@ -263,7 +277,7 @@ impl<B: I2c> Si4732<B> {
     }
 
     pub fn power_down(&mut self, delay: &mut impl Delay) -> Result<(), Error> {
-        self.mode = None;
+        (self.mode, self.patched) = (None, false);
         self.command(&[POWER_DOWN], &mut [], delay)
     }
 

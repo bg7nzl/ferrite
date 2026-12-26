@@ -25,7 +25,10 @@ pub enum Mode {
     /// Satellite mode (SAT-1): both chips, the downlink tuned.
     Sat,
     /// ACARS (ACARS-11): the VHF chip on the chosen frequency, for the decoder.
+    #[cfg(feature = "acars")]
     Acars,
+    /// FT8 pure receive: one dial frequency, the other receivers paused.
+    Ftx,
 }
 
 /// One remembered hit: what (a frequency, or a tone word), when it was last heard and when that stop began
@@ -296,8 +299,16 @@ impl App {
                 Screen::Hf(_) => Mode::Hf,
                 Screen::Sat(_) => Mode::Sat,
                 // ACARS-11: receive only; not in Low Power Mode (PWR-24.4: the capture runs throughout)
+                #[cfg(feature = "acars")]
                 Screen::Acars(_) if self.low_power() => continue,
+                #[cfg(feature = "acars")]
                 Screen::Acars(_) => Mode::Acars,
+                // The capture runs the whole time the screen is up, as ACARS does (PWR-24.4).
+                Screen::Ftx(_) if self.low_power() => continue,
+                // The FTX satellite item is `Mode::Off` (no FtxRx): its link is driven by `ftx::slot_tick` over
+                // SatZif + SatRx + Lease.
+                Screen::Ftx(s) if crate::ftx::is_sat(&s) => Mode::Off,
+                Screen::Ftx(_) => Mode::Ftx,
                 Screen::Crossband(_) if self.radio.xb_on => Mode::Xb,
                 _ => continue,
             });
@@ -306,8 +317,10 @@ impl App {
     }
 
     /// TX-51 (HF-6, SCOPE-13, SAT-14; ferrite#131): automatic transmissions (APRS frames, KISS) wait while HF
-    /// mode, the band scope, the counter, tone search or the satellite screen runs, also through a person's
-    /// key-up (which stops the mode meanwhile). Home's scope strip doesn't hold them (it stops for the key-up).
+    /// mode, the band scope, the counter, tone search, the satellite screen or the FTX satellite item runs, also
+    /// through a person's key-up (which stops the mode meanwhile). Home's scope strip doesn't hold them (it stops
+    /// for the key-up). Another screen taking over from the FTX satellite item (Compose, Pages) lets automatic
+    /// transmissions resume.
     pub fn auto_tx_paused(&self) -> bool {
         self.auto_tx_pause().is_some()
     }
@@ -320,9 +333,14 @@ impl App {
             Mode::Counter => Some("counter"),
             Mode::Tone => Some("tone search"),
             Mode::Sat => Some("satellites"),
+            Mode::Ftx => Some("FTX"),
             _ => None,
         };
-        name(self.radio.mode).or_else(|| self.screen_mode().and_then(name)).or_else(|| self.sat_open().then_some("satellites"))
+        name(self.radio.mode)
+            .or_else(|| self.screen_mode().and_then(name))
+            .or_else(|| self.sat_open().then_some("satellites"))
+            // HF-5: only the FTX satellite item pauses: Compose/Pages taking over resume automatic transmissions.
+            .or_else(|| crate::ftx::sat_link_name(self))
     }
 
     /// MODE-1: the exclusive mode the radio should be in now, from the screen, what BACK returns to and the
@@ -334,6 +352,9 @@ impl App {
     /// and the crossband repeater (XB-14, held through local PTT) keep running; the others stop before the
     /// key-up (BCR-16, SCOPE-12). Screens never start or stop a mode themselves: [`App::reconcile_mode`] does.
     pub(crate) fn wanted_mode(&self) -> Mode {
+        if self.pin_locked() {
+            return Mode::Off; // PIN-11: no mode runs behind the power-on PIN
+        }
         let keyed = self.radio.keyed.is_some() || self.radio.data_keyed; // TX-24.1: a data key-up too
         if let Some(m) = self.screen_mode() {
             return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat) { Mode::Off } else { m };
@@ -341,10 +362,10 @@ impl App {
         if keyed || self.low_power() {
             return Mode::Off; // TX-24: the broadcast stops before the key-up and starts again after; PWR-24.4
         }
-        let rested = self.radio.seen_freq.is_some() && self.now.wrapping_sub(self.radio.freq_at) >= STRIP_REST_MS;
+        let rested = self.radio.seen_freq.is_some() && self.now().wrapping_sub(self.radio.freq_at) >= STRIP_REST_MS;
         if matches!(self.screen, Screen::Home) && self.set.layout == 1 && rested && !self.strip_blocked() && !self.strip_paused {
             Mode::Strip
-        } else if self.radio.bcast.is_some() {
+        } else if self.bcast_plays() {
             Mode::Fm
         } else {
             Mode::Off
@@ -367,16 +388,16 @@ impl App {
         let f = self.slot(self.active).freq();
         if self.radio.seen_freq != Some(f) {
             // MODE-4: the knob (or a slot change) moved it; the first sight counts as long rested
-            self.radio.freq_at = if self.radio.seen_freq.is_some() { self.now } else { self.now.wrapping_sub(STRIP_REST_MS) };
+            self.radio.freq_at = if self.radio.seen_freq.is_some() { self.now() } else { self.now().wrapping_sub(STRIP_REST_MS) };
             self.radio.seen_freq = Some(f);
         }
-        if !self.screen_or_under(|s| matches!(s, Screen::Crossband(_))) {
-            self.radio.xb_on = false; // left the repeater's screen: it doesn't start again on return
+        if self.pin_locked() || !self.screen_or_under(|s| matches!(s, Screen::Crossband(_))) {
+            self.radio.xb_on = false; // left the repeater's screen, or the PIN is up: it doesn't start again on unlock/return
         }
         let want = self.wanted_mode();
         // The broadcast: in its own mode, or beside the strip (MODE-5). Stopped before, started after the mode's
         // change (MODE-2's order), and left playing while the strip comes and goes.
-        let fm = want == Mode::Fm || want == Mode::Strip && self.radio.bcast.is_some();
+        let fm = want == Mode::Fm || want == Mode::Strip && self.bcast_plays();
         if !fm && self.radio.fm_on {
             self.radio.fm_on = false;
             self.out.push(RadioCmd::Broadcast(BroadcastCmd::Off));
@@ -385,27 +406,28 @@ impl App {
             self.stop_mode();
             self.radio.mode = want;
             self.start_cmds(want);
-            self.radio.lease_at = self.now;
-        } else if want != Mode::Off && self.now.wrapping_sub(self.radio.lease_at) >= ferrite_core::lease::RENEW_MS {
+            self.radio.lease_at = self.now();
+        } else if want != Mode::Off && self.now().wrapping_sub(self.radio.lease_at) >= ferrite_core::lease::RENEW_MS {
             if self.out.q.is_empty() {
                 self.out.push(RadioCmd::Lease); // a queued command renews it as well (MODE-3)
             }
-            self.radio.lease_at = self.now;
+            self.radio.lease_at = self.now();
         }
         // ACARS-3, ACARS-11: ◀▶ picked another frequency: retuned (it renews the lease too)
+        #[cfg(feature = "acars")]
         if self.radio.mode == Mode::Acars {
             let f = self.acars_freq();
             if f != 0 && f != self.radio.acars_sent {
                 self.radio.acars_sent = f;
                 self.out.push(RadioCmd::AcarsRx(f));
-                self.radio.lease_at = self.now;
+                self.radio.lease_at = self.now();
             }
         }
         if fm && !self.radio.fm_on {
             let f = self.fm_freq();
             (self.radio.fm_on, self.radio.fm_sent, self.radio.fm_seek_at) = (true, f, None);
             self.out.push(RadioCmd::Broadcast(BroadcastCmd::Fm(f)));
-            self.radio.lease_at = self.now;
+            self.radio.lease_at = self.now();
         }
         self.fm_retune();
     }
@@ -447,6 +469,7 @@ impl App {
                     self.out.push(RadioCmd::Monitor { slot: a, on: true });
                 }
             }
+            #[cfg(feature = "acars")]
             Mode::Acars => {
                 // ACARS-3.2: one of your own isn't known until the store is read (the next turn); it goes then
                 let f = self.acars_freq();
@@ -455,6 +478,7 @@ impl App {
                     self.out.push(RadioCmd::AcarsRx(f));
                 }
             }
+            Mode::Ftx => super::ftx::send_rx(self),
             Mode::Xb => {
                 super::xb::send_start(self);
                 self.radio.xb_log = Some(super::xb::XbLog { on: true, by: self.radio.xb_by, why: 0 }); // XB-20.6
@@ -470,7 +494,17 @@ impl App {
         })
     }
 
-    /// The running mode's stop (MODE-2; only [`App::reconcile_mode`] calls it).
+    /// Stop the running ground FTX mode before the FTX satellite item opens its link in the same tick. The
+    /// satellite item is `Mode::Off`: without this, `reconcile_mode` after `slot_tick` would send
+    /// `FtxRx { freq: 0 }` after `SatZif(true)`/`SatRx` and the firmware would shut the link down.
+    pub(crate) fn stop_ground_ftx(&mut self) {
+        if self.radio.mode == Mode::Ftx {
+            self.stop_mode();
+        }
+    }
+
+    /// The running mode's stop (MODE-2; [`App::reconcile_mode`] calls it, and [`App::stop_ground_ftx`] before
+    /// the FTX satellite item opens its link in the same tick).
     fn stop_mode(&mut self) {
         let a = self.active;
         match core::mem::replace(&mut self.radio.mode, Mode::Off) {
@@ -488,12 +522,14 @@ impl App {
                     self.out.push(RadioCmd::Monitor { slot: a, on: false });
                 }
             }
+            #[cfg(feature = "acars")]
             Mode::Acars => {
                 self.radio.acars_sent = 0;
                 self.radio.acars_scan = None; // ACARS-12: a scan ends with the screen
                 self.radio.acars_own_f = 0; // ACARS-3.2: read again next time
                 self.out.push(RadioCmd::AcarsRx(0));
             }
+            Mode::Ftx => self.out.push(RadioCmd::FtxRx { freq: 0, lsb: false }),
             Mode::Xb => {
                 self.out.push(RadioCmd::Crossband(None));
                 if self.radio.xb_by & super::xb::LISTEN != 0 {
@@ -507,6 +543,15 @@ impl App {
         }
     }
 
+    /// Settle the FTX TX log hook when FTX mode is no longer running (its `FtxRx{0}` stop cancels a radio frame
+    /// without clearing the App's `in_flight`): a keyed unsent frame gets one submit attempt before any later
+    /// key-up can be mistaken for it. No-op while `Mode::Ftx` runs or for a satellite frame's own link.
+    pub(crate) fn finish_ftx_tx_log(&self, data: &dyn crate::data::Data) {
+        if self.radio.mode != Mode::Ftx {
+            crate::ftx::finish_stopped_tx_log(self, data);
+        }
+    }
+
     /// PTT released: unkey whatever is keyed (TX-25), whichever screen is up.
     pub(crate) fn ptt_released(&mut self) {
         if let Some(slot) = self.radio.keyed.take() {
@@ -515,7 +560,7 @@ impl App {
             self.voice_ended(); // APRS-27
             // WATCH-16: watch waits 30 s of quiet (or a key) so the reply on this slot isn't missed; a longer #
             // pause (WATCH-6) is left as it is.
-            let until = self.now.wrapping_add(crate::TX_PAUSE_S as u32 * 1000);
+            let until = self.now().wrapping_add(crate::TX_PAUSE_S as u32 * 1000);
             if self.tx_pause || self.paused_until.is_none_or(|t| crate::after(until, t)) {
                 (self.paused_until, self.tx_pause) = (Some(until), true);
                 self.out.push(RadioCmd::PauseWatch(crate::TX_PAUSE_S));
@@ -551,7 +596,7 @@ impl App {
             self.radio.dtmf_seen = live.tx.dtmf_sent;
         }
         self.bcast_tick(live);
-        let b = (self.now / ACT_MS) as u16;
+        let b = (self.now() / ACT_MS) as u16;
         let shift = b.wrapping_sub(self.radio.act_bucket).min(32) as u32;
         if shift > 0 {
             self.radio.act_bucket = b;

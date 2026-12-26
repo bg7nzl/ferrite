@@ -576,7 +576,6 @@ SESSIONS = [
     ("chrome", "On the Mac in Chrome", "equipment"),
     ("sky", "GPS under the sky, a walk and a drive", "place"),
     ("restore", "Restore day (back to stock and return)", "place"),
-    ("same", "When a real SAME test comes (weekly, no fixed time)", "place"),
 ]
 HAND_CHECKS = "hand-checks.md"
 CHECK_HEAD = re.compile(r"^### ([A-Z][A-Z0-9-]*)\s*$")

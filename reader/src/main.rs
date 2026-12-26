@@ -141,7 +141,7 @@ struct Cable;
 
 impl Out for Cable {
     fn put(&mut self, b: &[u8]) {
-        uart::write(UART_CPS, b)
+        uart::write(UART_CPS, b);
     }
 }
 
@@ -506,7 +506,7 @@ fn main() -> ! {
             z
         },
     };
-    Cable.put(b"\r\nFerrite reader ");
+    Cable.put(b"\r\nCementite reader ");
     Cable.put(ferrite_core::VERSION.as_bytes());
     Cable.put(b" (read only): type help for commands\r\n> ");
     loop {

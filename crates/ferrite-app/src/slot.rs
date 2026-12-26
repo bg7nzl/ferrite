@@ -328,43 +328,58 @@ pub struct BandDef {
 
 pub const BANDS: [BandDef; 7] = [
     BandDef { name: "HF", lo: mhz(1) + 80_000, hi: mhz(30), start: mhz(7) + 10_000, mode: 2, step: 6, shift: 0 },
-    BandDef { name: "6 m", lo: mhz(50), hi: mhz(54), start: mhz(52) + 52_500, mode: 0, step: STEP_12K5, shift: 50_000 },
+    BandDef { name: "6 m", lo: mhz(50), hi: mhz(54), start: mhz(52) + 52_500, mode: 0, step: STEP_12K5, shift: 100_000 },
     BandDef { name: "Airband", lo: mhz(108), hi: mhz(137), start: mhz(118) + 95_000, mode: 2, step: STEP_25K, shift: 0 },
     BandDef { name: "VHF", lo: mhz(137), hi: mhz(156), start: mhz(146) + 52_000, mode: 0, step: STEP_12K5, shift: 60_000 },
     BandDef { name: "Marine", lo: mhz(156), hi: mhz(163), start: mhz(156) + 80_000, mode: 0, step: STEP_25K, shift: 0 },
     BandDef { name: "1.25 m", lo: mhz(220), hi: mhz(225), start: mhz(223) + 50_000, mode: 0, step: STEP_12K5, shift: 160_000 },
     BandDef { name: "UHF", lo: mhz(400), hi: mhz(520), start: mhz(446), mode: 0, step: STEP_12K5, shift: 500_000 },
 ];
+pub const BAND_6M: usize = 1;
 pub const BAND_125M: usize = 5;
 pub const BAND_AIR: usize = 2;
 pub const BAND_VHF: usize = 3;
 pub const BAND_UHF: usize = 6;
 
-/// A band's repeater offset amount in a region (VFO-26): 70 cm in Europe takes IARU Region 1's 7.6 MHz; elsewhere
-/// the band's own (600 kHz on 2 m, 5 MHz on 70 cm).
+/// A band's repeater offset amount in a region (VFO-26): 70 cm in Europe takes IARU Region 1's 7.6 MHz; 6 m takes
+/// 1 MHz where the region's 6 m is 50-54 MHz and IARU Region 1's 600 kHz where it is 50-52 MHz (the UK, Europe,
+/// Other: TX-4); elsewhere the band's own (600 kHz on 2 m, 5 MHz on 70 cm).
 pub fn band_shift(b: usize, r: Option<ferrite_core::txplan::Region>) -> i32 {
+    use ferrite_core::txplan::Region::{Europe, Other, Uk};
     match b {
-        BAND_UHF if r == Some(ferrite_core::txplan::Region::Europe) => 760_000,
+        BAND_UHF if r == Some(Europe) => 760_000,
+        BAND_6M if matches!(r, Some(Uk | Europe | Other)) => 60_000,
         _ => BANDS[b].shift,
     }
 }
 
-/// The usual repeater shift for a frequency in a region (VFO-26): its band's amount, down on 2 m below 147 MHz
-/// and on 70 cm in Europe (Region 1's inputs sit 7.6 MHz below), else up.
+/// 10 m's FM repeaters (29.6 MHz outputs) and their 100 kHz shift (VFO-26.1), the one part of the HF band that has one.
+const TEN_M: core::ops::Range<Freq10> = mhz(28)..mhz(29) + 70_000;
+
+/// The repeater offset amount at a frequency in a region (VFO-26): 100 kHz on 10 m (28-29.7 MHz), else its band's
+/// ([`band_shift`]; 0 where a band has none).
+pub fn shift_at(f: Freq10, r: Option<ferrite_core::txplan::Region>) -> i32 {
+    if TEN_M.contains(&f) { 10_000 } else { band_shift(band_near(f), r) }
+}
+
+/// The usual repeater shift for a frequency in a region (VFO-26): its amount, down on 10 m and 6 m (below 64 MHz:
+/// repeater inputs sit below their outputs), on 2 m below 147 MHz and on 70 cm in Europe (Region 1's inputs sit
+/// 7.6 MHz below), else up.
 pub fn usual_shift(f: Freq10, r: Option<ferrite_core::txplan::Region>) -> i32 {
-    let b = band_near(f);
-    let s = band_shift(b, r);
-    let down = f >= mhz(144) && f < mhz(147) || b == BAND_UHF && r == Some(ferrite_core::txplan::Region::Europe);
+    let s = shift_at(f, r);
+    let down = f < mhz(64)
+        || f >= mhz(144) && f < mhz(147)
+        || band_near(f) == BAND_UHF && r == Some(ferrite_core::txplan::Region::Europe);
     if down { -s } else { s }
 }
 
 /// A band's default mode in a region (SETUP-7): its FM is wide FM in the Americas, Australia and New Zealand,
-/// NFM in the UK, Europe, Japan and Other; the airband is NAM everywhere (VFO-4.2), HF stays AM. No region
+/// NFM in the UK, Europe, Japan, China and Other; the airband is NAM everywhere (VFO-4.2), HF stays AM. No region
 /// chosen yet: wide.
 pub fn band_mode(b: usize, r: Option<ferrite_core::txplan::Region>) -> u8 {
-    use ferrite_core::txplan::Region::{Europe, Japan, Other, Uk};
+    use ferrite_core::txplan::Region::{China, Europe, Japan, Other, Uk};
     match BANDS[b].mode {
-        0 if matches!(r, Some(Uk | Europe | Japan | Other)) => 1,
+        0 if matches!(r, Some(Uk | Europe | Japan | China | Other)) => 1,
         _ if b == BAND_AIR => NAM,
         m => m,
     }
@@ -701,6 +716,21 @@ mod tests {
         assert_eq!(s(&b), "12.5 kHz");
         mode_chip(&c, &mut b);
         assert_eq!(s(&b), "NFM");
+    }
+
+    /// SETUP-7, T9: China follows Japan and Other for NFM; its 6 m band keeps the band's 1 MHz repeater shift.
+    #[test]
+    fn china_band_defaults() {
+        use ferrite_core::txplan::Region::{Australia, Canada, China, Europe, Japan, NewZealand, Other, Uk, Us};
+        for r in [Us, Canada, Australia, NewZealand] {
+            assert_eq!(band_mode(BAND_VHF, Some(r)), 0, "{r:?}");
+        }
+        for r in [Uk, Europe, Japan, China, Other] {
+            assert_eq!(band_mode(BAND_VHF, Some(r)), 1, "{r:?}");
+            assert_eq!(band_mode(BAND_AIR, Some(r)), NAM, "{r:?}");
+        }
+        assert_eq!(band_shift(BAND_6M, Some(China)), 100_000);
+        assert_eq!(usual_shift(mhz(53) + 15_000, Some(China)), -100_000);
     }
 
     #[test]

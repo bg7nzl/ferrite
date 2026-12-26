@@ -5,13 +5,15 @@
 //! [`SimFlash::power_on`]. Writing outside [`ferrite_core::layout::WRITABLE`] panics: calibration and the update
 //! area must never be touched.
 //!
-//! It holds the parts of layout 3 Ferrite uses (decision 333): the low part, from the layout header to the end of
+//! It holds the parts of layout 4 Ferrite uses: the low part, from the layout header to the end of
 //! the packet mailbox, the high part, the event log and the scratch ring, and the SPI parts' slots in the boot
-//! screens region (decision 335: the logo and the terminal's templates), and the airline table (ACARS-6). The rest of the 4 MB reads erased and
-//! refuses writes (a link's raw write there fails in the simulator).
+//! screens region (decision 335: the logo and the terminal's templates), the airline table (ACARS-6), the FT8 QSO
+//! log, the FTX log and the FTX world map. The tile map and the SSTV pictures are made the first time one is
+//! written (they would cost 1.1 MB of every power-cut sweep's copy); the rest of the 4 MB reads erased and refuses
+//! writes (a link's raw write there fails in the simulator).
 
 use crate::{Nor, NorError, Result, SECTOR};
-use ferrite_core::layout::{AIRLINES, EVENT_LOG, MAILBOX, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
+use ferrite_core::layout::{AIRLINES, EVENT_LOG, FONTS, FTX_LOG, FTX_MAP, FTX_QSO, MAILBOX, MAP, NAME_POOL, SCRATCH_RING, SCREENS, SSTV, WRITABLE};
 
 /// The low part: the chip from 0 to the end of the packet mailbox.
 pub const LOW: usize = MAILBOX.end as usize;
@@ -21,7 +23,16 @@ pub const HIGH: core::ops::Range<u32> = EVENT_LOG.start..SCRATCH_RING.end;
 pub const PARTS: core::ops::Range<u32> = SCREENS.start..SCREENS.start + 0x1_0000;
 /// The airline table (ACARS-6), after the parts' slots.
 const AIR_AT: usize = LOW + (HIGH.end - HIGH.start) as usize + (PARTS.end - PARTS.start) as usize;
-pub const SIZE: usize = AIR_AT + (AIRLINES.end - AIRLINES.start) as usize;
+/// The FT8 QSO log, after the airline table. Kept in the live chip, not in the saved image.
+const FT8_AT: usize = AIR_AT + (AIRLINES.end - AIRLINES.start) as usize;
+/// The FTX log, after the FT8 QSO log. Kept in the live chip, not in the saved image.
+const FTX_AT: usize = FT8_AT + (FTX_QSO.end - FTX_QSO.start) as usize;
+/// CHANUTF: the name pool and the user glyph pack, after the FTX log.
+const NAME_AT: usize = FTX_AT + (FTX_LOG.end - FTX_LOG.start) as usize;
+const FONTS_AT: usize = NAME_AT + (NAME_POOL.end - NAME_POOL.start) as usize;
+/// The FTX world map, after the user glyph pack. Kept in the live chip, not in the saved image.
+const MAP_AT: usize = FONTS_AT + (FONTS.end - FONTS.start) as usize;
+pub const SIZE: usize = MAP_AT + (FTX_MAP.end - FTX_MAP.start) as usize;
 /// What the simulator keeps between runs ([`SimFlash::image`]): the low part and the event log (not the scratch
 /// ring, empty whenever nothing is being written).
 pub const IMAGE_LEN: usize = LOW + (EVENT_LOG.end - EVENT_LOG.start) as usize;
@@ -48,6 +59,8 @@ pub struct SimFlash {
     /// SSTV-4: the picture slots, made the first time one is written (empty, they read erased): a megabyte the
     /// power-cut sweeps' copies don't carry.
     pics: Vec<u8>,
+    /// The tile map, made the first time it is written for the same reason.
+    map: Vec<u8>,
 }
 
 impl SimFlash {
@@ -58,6 +71,11 @@ impl SimFlash {
             a if HIGH.contains(&a) => Some(LOW + (a - HIGH.start) as usize),
             a if PARTS.contains(&a) => Some(LOW + (HIGH.end - HIGH.start) as usize + (a - PARTS.start) as usize),
             a if AIRLINES.contains(&a) => Some(AIR_AT + (a - AIRLINES.start) as usize),
+            a if FTX_QSO.contains(&a) => Some(FT8_AT + (a - FTX_QSO.start) as usize),
+            a if FTX_LOG.contains(&a) => Some(FTX_AT + (a - FTX_LOG.start) as usize),
+            a if NAME_POOL.contains(&a) => Some(NAME_AT + (a - NAME_POOL.start) as usize),
+            a if FONTS.contains(&a) => Some(FONTS_AT + (a - FONTS.start) as usize),
+            a if FTX_MAP.contains(&a) => Some(MAP_AT + (a - FTX_MAP.start) as usize),
             _ => None,
         }
     }
@@ -69,7 +87,7 @@ impl SimFlash {
 
     /// A blank chip, as after installing (only calibration, which this never touches, would be left).
     pub fn new() -> Self {
-        SimFlash { mem: vec![0xFF; SIZE], ops: 0, cut_at: None, dead: false, dirty: false, erases: vec![0; CHIP / SECTOR as usize], reads: 0, read_bytes: 0, rng: 0x9E37_79B9_7F4A_7C15, pics: Vec::new() }
+        SimFlash { mem: vec![0xFF; SIZE], ops: 0, cut_at: None, dead: false, dirty: false, erases: vec![0; CHIP / SECTOR as usize], reads: 0, read_bytes: 0, rng: 0x9E37_79B9_7F4A_7C15, pics: Vec::new(), map: Vec::new() }
     }
 
     /// A chip holding `bytes` at chip address `at` (what the simulated chip holds of it), blank elsewhere.
@@ -130,6 +148,13 @@ impl SimFlash {
         &mut self.pics
     }
 
+    fn map(&mut self) -> &mut Vec<u8> {
+        if self.map.is_empty() {
+            self.map = vec![0xFF; MAP.len()];
+        }
+        &mut self.map
+    }
+
     /// One operation; false when the power goes on it.
     fn tick(&mut self) -> bool {
         self.ops += 1;
@@ -158,6 +183,10 @@ impl Nor for SimFlash {
                 let a = (addr - SSTV.start) as usize;
                 buf.copy_from_slice(&self.pics[a..a + buf.len()]);
             }
+            None if MAP.contains(&addr) && !self.map.is_empty() => {
+                let a = (addr - MAP.start) as usize;
+                buf.copy_from_slice(&self.map[a..a + buf.len()]);
+            }
             None => buf.fill(0xFF),
         }
         self.reads += 1;
@@ -172,13 +201,17 @@ impl Nor for SimFlash {
         assert!(addr / crate::PAGE == (addr + data.len() as u32 - 1) / crate::PAGE, "program at {addr:#x} crosses a page");
         Self::writable(addr, data.len() as u32);
         if Self::place(addr).is_none() {
-            if !SSTV.contains(&addr) {
+            let p = if SSTV.contains(&addr) {
+                let a = (addr - SSTV.start) as usize;
+                (a, self.pics())
+            } else if MAP.contains(&addr) {
+                let a = (addr - MAP.start) as usize;
+                (a, self.map())
+            } else {
                 return Err(NorError);
-            }
-            let a = (addr - SSTV.start) as usize;
-            let p = self.pics();
+            };
             for (i, &d) in data.iter().enumerate() {
-                p[a + i] &= d;
+                p.1[p.0 + i] &= d;
             }
             return Ok(());
         }
@@ -205,12 +238,17 @@ impl Nor for SimFlash {
         assert_eq!(addr % SECTOR, 0, "erase at {addr:#x}: not a sector");
         Self::writable(addr, SECTOR);
         if Self::place(addr).is_none() {
-            if !SSTV.contains(&addr) {
+            if !SSTV.contains(&addr) && !MAP.contains(&addr) {
                 return Err(NorError);
             }
             self.erases[(addr / SECTOR) as usize] += 1;
-            let a = (addr - SSTV.start) as usize;
-            self.pics()[a..a + SECTOR as usize].fill(0xFF);
+            if SSTV.contains(&addr) {
+                let a = (addr - SSTV.start) as usize;
+                self.pics()[a..a + SECTOR as usize].fill(0xFF);
+            } else {
+                let a = (addr - MAP.start) as usize;
+                self.map()[a..a + SECTOR as usize].fill(0xFF);
+            }
             return Ok(());
         }
         self.dirty = true;
@@ -258,7 +296,22 @@ mod tests {
         assert!(SimFlash::from_image(&[0; 300]).mem.iter().all(|&b| b == 0xFF), "an image from another layout");
         let mut b = [0u8; 2];
         assert!(f.read(0x10_0000, &mut b).is_ok() && b == [0xFF; 2]);
-        assert!(f.start_erase(0x0D_0000).is_err() && f.start_program(0x0D_0000, &[0]).is_err());
+        // The name pool (0x0CC000) and fonts (0x280000) are held; the rest of the screens region is not.
+        assert!(f.start_erase(0x25_0000).is_err() && f.start_program(0x25_0000, &[0]).is_err());
+    }
+
+    /// The FTX world map's region is held (the update file writes it): erased, written, read back, and apart from
+    /// its neighbours (the glyph pack before it in `mem`, the SSTV pictures before it on the chip).
+    #[test]
+    fn the_map_region_is_held() {
+        let mut f = SimFlash::new();
+        assert!(f.start_erase(FTX_MAP.start).is_ok() && f.start_program(FTX_MAP.start, b"FMAP").is_ok());
+        assert!(f.start_erase(FTX_MAP.end - SECTOR).is_ok() && f.start_program(FTX_MAP.end - 4, &[1, 2, 3, 4]).is_ok());
+        let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
+        assert!(f.read(FTX_MAP.start, &mut a).is_ok() && f.read(FTX_MAP.end - 4, &mut b).is_ok());
+        assert_eq!((&a, b), (b"FMAP", [1, 2, 3, 4]));
+        assert_eq!(SimFlash::at(FTX_MAP.end - 1) + 1, SIZE, "the last region held");
+        assert_eq!(SimFlash::at(FTX_MAP.start), SimFlash::at(FONTS.end - 1) + 1);
     }
 
     /// The power off: every call fails, nothing changes, until it is back on.
@@ -286,12 +339,13 @@ mod tests {
         SimFlash::at(UPDATE_AREA.start);
     }
 
-    /// Decision 404: the stock bootloader's fonts (its update screen's "UPDATE") are never written: the simulated
-    /// flash fails the test that tries.
+    /// Layout 4: the stock bootloader's old fonts are the tile map's now, so the simulated chip takes a write there.
     #[test]
-    #[should_panic(expected = "write outside the writable ranges")]
-    fn the_bootloader_fonts_are_never_written() {
+    fn the_tile_map_region_is_writable() {
         let mut f = SimFlash::new();
-        let _ = f.start_erase(0x15_C000);
+        assert!(f.start_erase(MAP.start).is_ok() && f.start_program(MAP.start, b"MAP").is_ok());
+        let mut b = [0u8; 3];
+        assert!(f.read(MAP.start, &mut b).is_ok() && b == *b"MAP");
+        assert!(f.start_erase(MAP.end - SECTOR).is_ok());
     }
 }

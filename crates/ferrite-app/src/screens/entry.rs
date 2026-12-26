@@ -51,8 +51,6 @@ pub enum EntryFor {
 pub enum FreqSet {
     /// 0 5 4, the APRS frequency (64-300 MHz, 5 kHz steps).
     Aprs,
-    /// 0 4 2 2, the pager frequency (136-520 MHz).
-    Pager,
     /// A range preset's start or end (0 1 4, A11; 18-1300 MHz).
     RangeStart(u8),
     RangeEnd(u8),
@@ -63,12 +61,6 @@ impl FreqSet {
     pub fn set_setting(self, app: &mut App, f: Freq10) -> Result<(), &'static str> {
         match self {
             FreqSet::Aprs => app.set_aprs_freq(f),
-            FreqSet::Pager if !(mhz(136)..=mhz(520)).contains(&f) => Err("Out of range: pagers take 136-520 MHz"),
-            FreqSet::Pager => {
-                app.set.pocsag_freq = f; // saved with the settings, as the knob's change
-                app.pager_retune(); // DEC-20
-                Ok(())
-            }
             _ => Err("Not a setting: a range edge is in the store"),
         }
     }
@@ -106,7 +98,6 @@ impl FreqSet {
     pub fn label(self) -> &'static [u8] {
         match self {
             FreqSet::Aprs => b"APRS frequency, MHz",
-            FreqSet::Pager => b"Pager frequency, MHz",
             FreqSet::RangeStart(_) => b"Range start, MHz",
             FreqSet::RangeEnd(_) => b"Range end, MHz",
         }
@@ -116,7 +107,6 @@ impl FreqSet {
     pub fn takes(self) -> &'static str {
         match self {
             FreqSet::Aprs => "64-300 MHz, 5k",
-            FreqSet::Pager => "136-520 MHz",
             FreqSet::RangeStart(_) | FreqSet::RangeEnd(_) => "18-1300 MHz",
         }
     }
@@ -125,7 +115,6 @@ impl FreqSet {
     pub fn current(self, app: &App, store: &impl ChannelStore) -> Option<Freq10> {
         match self {
             FreqSet::Aprs => Some(app.aprs_freq()),
-            FreqSet::Pager => Some(app.set.pocsag_freq),
             FreqSet::RangeStart(i) => store.data().preset(i).map(|p| p.start),
             FreqSet::RangeEnd(i) => store.data().preset(i).map(|p| p.end),
         }
@@ -134,7 +123,7 @@ impl FreqSet {
     /// Sets it to `f`, or says why not as "head: body" (nothing changes then).
     pub fn set(self, app: &mut App, store: &impl ChannelStore, f: Freq10) -> Result<(), &'static str> {
         match self {
-            FreqSet::Aprs | FreqSet::Pager => self.set_setting(app, f),
+            FreqSet::Aprs => self.set_setting(app, f),
             FreqSet::RangeStart(i) | FreqSet::RangeEnd(i) => {
                 let data = store.data();
                 let Some(p) = data.preset(i) else { return Err("No preset: deleted meanwhile") };
@@ -541,7 +530,7 @@ pub(crate) fn tune_vfo(app: &mut App, slot: u8, f: Freq10) {
         s.cfg.narrow = crate::slot::mode_narrow(s.cfg.mode);
         s.cfg.step = crate::slot::band_step(new, region);
         if s.cfg.offset != 0 && !s.cfg.split {
-            s.cfg.offset = s.cfg.offset.signum() * crate::slot::band_shift(new, region);
+            s.cfg.offset = s.cfg.offset.signum() * crate::slot::shift_at(f, region);
         }
     }
     let from = s.vfo;
@@ -602,10 +591,8 @@ fn commit(e: Entry, app: &mut App, store: &impl ChannelStore) {
             app.go_home();
         }
         EntryFor::ChannelFreq => {
-            if f < crate::chan::HF_TOP {
-                return app.show_toast(b"Below 64 MHz", b"save it in HF mode", false); // CHAN-26
-            }
-            // The channel's own rules (CHAN-22: a TX apart from RX within 64-1000 MHz)
+            // Below 18 MHz [`refuse`] said HF mode's (CHAN-26). The channel's own rules (CHAN-22: a TX apart from RX
+            // within 64-1000 MHz, or 18-64 MHz, CHAN-26.4)
             let ch = app.slots[app.active as usize].ch;
             if let Some(Err(r)) = ch.map(|c| crate::chfield::check_edit(&crate::chan::Channel { rx: f, ..c })) {
                 return app.refusal_toast(r);
@@ -720,7 +707,8 @@ match self.to {
                 rows[1].0 = b"Name";
                 match store.get(num) {
                     Some(c) => {
-                        rows[1].1.set(if c.name().is_empty() { b"(no name)" } else { c.name() });
+                        let n = crate::name_draw::display(&c);
+                        rows[1].1.set(if n.is_empty() { b"(no name)" } else { n });
                         rows[2].0 = b"Zone";
                         rows[2].1.set(store.zone_label(c.zone, b"None", b"?").as_bytes());
                         rows[3].0 = b"Frequency";

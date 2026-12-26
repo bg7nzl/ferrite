@@ -1,4 +1,4 @@
-"""Record the radio's cable log (Cable log on, 0 9 9 5) without sending a byte: any byte from the PC ends the log
+"""Record the radio's cable log (Cable log on, 0 9 9 6) without sending a byte: any byte from the PC ends the log
 until the radio restarts. Usage: cablelog.py SECONDS OUTFILE (appends). Port: FERRITE_PORT (a port or a radio's name), radios.toml's default, or the only cable."""
 import os, sys, time
 import serial

@@ -7,6 +7,7 @@
 //! store as rows are drawn, and the whole page is skipped while nothing it shows changed ([`App::gate`]).
 
 use super::shared::*;
+use crate::chan::{Channel, ChannelStore};
 use crate::data::Pos;
 use crate::App;
 use core::hash::Hash;
@@ -125,7 +126,7 @@ pub struct Cursor {
 
 impl Cursor {
     /// The next shown index after (d > 0) or before `from`, if any.
-    fn next(from: u16, d: i32, n: u16, keep: &impl Fn(u16) -> bool) -> Option<u16> {
+    fn next(from: u16, d: i32, n: u16, keep: &dyn Fn(u16) -> bool) -> Option<u16> {
         if d > 0 {
             (from + 1..n).find(|&i| keep(i))
         } else {
@@ -134,7 +135,7 @@ impl Cursor {
     }
 
     /// The first shown index.
-    pub fn first(n: u16, keep: &impl Fn(u16) -> bool) -> Cursor {
+    pub fn first(n: u16, keep: &dyn Fn(u16) -> bool) -> Cursor {
         let i = (0..n).find(|&i| keep(i)).unwrap_or(0);
         Cursor { sel: i, top: i }
     }
@@ -144,7 +145,7 @@ impl Cursor {
     /// Once round the list, the steps left are taken modulo the shown items it found: a fast turn over a sparse
     /// view (a band view on a full radio: a few channels among 4000 records) went round it again for each, a pass
     /// over the records each time (sim/tests/limits.rs, Nov 17, 2026).
-    pub fn step(self, d: i32, n: u16, vis: u16, keep: &impl Fn(u16) -> bool) -> Cursor {
+    pub fn step(self, d: i32, n: u16, vis: u16, keep: &dyn Fn(u16) -> bool) -> Cursor {
         let mut sel = self.sel;
         let mut left = d.unsigned_abs().min(n as u32);
         let mut taken = 0u32;
@@ -170,7 +171,7 @@ impl Cursor {
     }
 
     /// Scrolls so `sel` is on the page.
-    pub fn shown(self, n: u16, vis: u16, keep: &impl Fn(u16) -> bool) -> Cursor {
+    pub fn shown(self, n: u16, vis: u16, keep: &dyn Fn(u16) -> bool) -> Cursor {
         let (sel, mut top) = (self.sel, self.top);
         if sel < top || !keep(top) {
             top = sel;
@@ -193,7 +194,7 @@ impl Cursor {
 
     /// DISP-24: whether there are shown items above the page or below its `rows` (a full page of `vis`).
     /// Cheap for a dense filter: each side stops at the first kept item found.
-    pub fn more(self, n: u16, vis: u16, rows: usize, keep: &impl Fn(u16) -> bool) -> bool {
+    pub fn more(self, n: u16, vis: u16, rows: usize, keep: &dyn Fn(u16) -> bool) -> bool {
         if (0..self.top.min(n)).any(keep) {
             return true;
         }
@@ -216,7 +217,7 @@ impl Cursor {
     }
 
     /// The indexes on the page, top first, through `f(row, index)`.
-    pub fn rows(self, n: u16, vis: u16, keep: &impl Fn(u16) -> bool, mut f: impl FnMut(usize, u16)) -> usize {
+    pub fn rows(self, n: u16, vis: u16, keep: &dyn Fn(u16) -> bool, mut f: impl FnMut(usize, u16)) -> usize {
         let mut row = 0;
         let mut i = self.top;
         while row < vis as usize && i < n {
@@ -250,6 +251,8 @@ pub struct Row2<'a> {
     pub selected: bool,
     /// [`ROW2C_H`] tall, the title in the 12 px bold font (`big` is ignored): Traffic's ten to a page.
     pub compact: bool,
+    /// CHANUTF: the channel whose name the title draws (glyph path for v3 names).
+    pub channel: Option<Channel>,
 }
 
 /// Where a two-line row's parts go, from its top: the tag's box (top, height) and the label's baseline and painted
@@ -279,15 +282,50 @@ impl Row2<'_> {
 /// The tag column: wide enough for "iGate", "Pager" and "Selcall".
 pub(crate) const TAG_W: i32 = 46;
 
+/// CHANUTF: how a channel row's title is drawn from the glyph path.
+pub(crate) struct RowNameCtx<'a> {
+    pub ch: &'a Channel,
+    pub store: &'a dyn ChannelStore,
+    pub shift: i32,
+    /// The name's total width at its drawing size.
+    pub total: i32,
+}
+
+/// The width the title column of a row has (before the right-hand value and arrow).
+pub(crate) fn row2_title_view(r: &Row2) -> i32 {
+    let mut x = 8;
+    if !r.tag.is_empty() {
+        let tw = text4_width(r.tag, &UI_12) + 8;
+        x += if r.tag_w > 0 { r.tag_w as i32 } else { TAG_W }.max(tw + 4);
+    }
+    let mut xr = 232;
+    if r.arrow.is_some() {
+        xr = 214;
+    }
+    if !r.right.is_empty() {
+        let rw = text4_width(r.right, &UI_12B);
+        xr -= rw + 6;
+    }
+    if r.dot {
+        x += 10;
+    }
+    (xr - x).max(0)
+}
+
 /// A two-line row at y, off-screen in bands with its part of the scroll cue (DISP-25).
 pub(crate) fn row2(lcd: &mut impl Panel, y: i32, r: &Row2, cue: w::Cue) {
+    row2_named(lcd, y, r, cue, None);
+}
+
+/// `row2`, drawing the title from the name glyphs when `name` is given.
+pub(crate) fn row2_named(lcd: &mut impl Panel, y: i32, r: &Row2, cue: w::Cue, name: Option<&RowNameCtx>) {
     ferrite_ui::canvas::banded(lcd, 0, y, 240, r.h(), BG, |b| {
-        row2_now(b, y, r);
+        row2_now(b, y, r, name);
         cue.draw(b);
     });
 }
 
-fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2) {
+fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2, name: Option<&RowNameCtx>) {
     let g = &GEO[r.compact as usize];
     let h = g.h;
     let bg = if r.selected { BLUE } else { BG };
@@ -330,7 +368,30 @@ fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2) {
         lcd.fill_r(x, y + g.arrow - 4, 6, 6, 3, if r.selected { BLUE_FG } else { BLUE });
         tx += 10;
     }
-    lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + g.rows.0.max(1), y + g.rows.1);
+    if let Some(n) = name {
+        let (view, y0, y1) = ((xr - tx).max(0), y + g.rows.0.max(1), y + g.rows.1);
+        if view > 0 {
+            ferrite_ui::canvas::banded(lcd, tx, y0, view, (y1 - y0).max(1), bg, |b| {
+                crate::name_draw::draw_loop(
+                    b,
+                    tx,
+                    y0,
+                    y1,
+                    base,
+                    view,
+                    n.shift,
+                    n.total,
+                    n.ch,
+                    n.store,
+                    ferrite_core::name::SIZE_12,
+                    fg,
+                    bg,
+                );
+            });
+        }
+    } else {
+        lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + g.rows.0.max(1), y + g.rows.1);
+    }
     // line 2
     let srw = text4_width(r.sub_right, &UI_12);
     if srw > 0 {
@@ -348,6 +409,28 @@ impl App {
         }
     }
 
+    /// A channel row (`r.channel` set): its title draws through the glyph path, scrolling when selected and too
+    /// wide for the title column (CHANUTF).
+    pub(crate) fn row2_name(&mut self, lcd: &mut impl Panel, i: usize, r: &Row2, store: &impl ChannelStore) {
+        let Some(ch) = r.channel.as_ref() else {
+            return self.row2(lcd, i, r);
+        };
+        let view = row2_title_view(r);
+        // Only the selected row scrolls: it alone needs the width (for the loop copy and the scroll state).
+        let total = if r.selected { crate::name_draw::width(ch, store, ferrite_core::name::SIZE_12) } else { 0 };
+        if r.selected && total > view {
+            self.bits |= crate::SCROLL_ROW;
+        }
+        let key = hash(r);
+        let shift = if r.selected { self.name_scroll.offset(key, total, view, self.now()) } else { 0 };
+        if !self.dirty(R_ROW + i, Mix::new().n(hash(r)).n(shift as u32).get()) {
+            return;
+        }
+        let cue = self.cue();
+        let ctx = RowNameCtx { ch, store: store as &dyn ChannelStore, shift, total };
+        row2_named(lcd, LIST_Y + i as i32 * r.h(), r, cue, Some(&ctx));
+    }
+
     /// One-line row `i` (name, value, dot) of a list page.
     pub(crate) fn row1(&mut self, lcd: &mut impl Panel, i: usize, name: &[u8], value: &[u8], dot: bool, selected: bool, grey: bool) {
         let r = w::Row { num: None, name, value, dot, selected, grey };
@@ -355,20 +438,36 @@ impl App {
     }
 
     /// Rows `from..` of a page that has fewer rows than before: cleared.
+    /// An empty page's blank rows are marked apart (2): [`App::empty`]'s note is drawn over them, so the first rows
+    /// to come clear the rest again, and the note, gone with them, is drawn again when the list empties (Discord
+    /// report, Dec 9, 2026: "No stations heard yet" stayed under the heard list's first stations).
     pub(crate) fn rows_end(&mut self, lcd: &mut impl Panel, from: usize, rows: u16, h: i32) {
+        let blank = if from == 0 { 2 } else { 1 };
+        let mut noted = false;
         for i in from..rows as usize {
-            if self.dirty(R_ROW + i, 1) {
+            noted |= self.drawn.hash[R_ROW + i] == 2;
+            if self.dirty(R_ROW + i, blank) {
                 lcd.fill(0, LIST_Y + i as i32 * h, 240, h, BG);
             }
+        }
+        if noted && from > 0 {
+            self.drawn.hash[R_NOTE] = 0;
         }
     }
 
     /// DISP-24: the scroll cue beside a list page drawn by [`Cursor::rows`] (`rows` of `vis`, `h` each, from
     /// [`LIST_Y`]); the thumb's place is the top index's share of `n` (for a filtered list, of the whole store).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn list_cue(&mut self, lcd: &mut impl Panel, cur: Cursor, n: u16, vis: u16, h: i32, rows: usize, keep: &impl Fn(u16) -> bool) {
+    pub(crate) fn list_cue(&mut self, lcd: &mut impl Panel, cur: Cursor, n: u16, vis: u16, h: i32, rows: usize, keep: &dyn Fn(u16) -> bool) {
+        self.list_cue_skip(lcd, cur, n, vis, h, rows, keep, usize::MAX);
+    }
+
+    /// [`App::list_cue`] with the selected row's page index `skip` left out of the cue's `under` hash (a scrolling
+    /// row redraws its own cue segment every frame); `usize::MAX` skips none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_cue_skip(&mut self, lcd: &mut impl Panel, cur: Cursor, n: u16, vis: u16, h: i32, rows: usize, keep: &dyn Fn(u16) -> bool, skip: usize) {
         let more = cur.more(n, vis, rows, keep);
-        self.scroll_cue(lcd, (0, vis as usize), LIST_Y, vis as i32 * h, more, cur.top as u32, vis as u32, n as u32);
+        self.scroll_cue_skip(lcd, (0, vis as usize), skip, LIST_Y, vis as i32 * h, more, cur.top as u32, vis as u32, n as u32);
     }
 
     /// The list header: a count or title at the left, what the list holds at the right, a line under it.

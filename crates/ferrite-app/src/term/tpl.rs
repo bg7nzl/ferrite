@@ -810,7 +810,7 @@ impl Term {
     fn new_channel<S: ChannelStore>(&mut self, cx: &mut Cx<S>, zone: ZoneId) -> i32 {
         let Some(num) = cx.store.free_num(0) else { return -1 };
         let s = &cx.app.slots[cx.app.active as usize];
-        let rx = s.freq().clamp(mhz(64), mhz(1300)); // CHAN-22
+        let rx = s.freq().clamp(crate::screens::hf::CHIP1_FROM, mhz(1300)); // CHAN-22, CHAN-26.4
         let c = Channel { num, zone, rx, name: [0; 16], cfg: *s.cfg(), flags: 0, tones: 0 };
         if let Err(r) = check_edit(&c) {
             let mut m = cmd::Msg::new();

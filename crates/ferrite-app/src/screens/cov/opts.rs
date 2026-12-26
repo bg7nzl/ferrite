@@ -83,3 +83,27 @@ fn arrival_alarm_steps() {
     assert!(seen.contains(&"Arrival alarm / 1 km".into()), "{seen:?}");
     assert!(seen.iter().any(|s| s.ends_with("0 m")), "{seen:?}");
 }
+
+/// GPS-33.1: Beacon now with no position (GPS On or Auto) waits for the fix and never says "done"; with the GPS
+/// off and no fixed position it is refused at once and asks nothing.
+#[test]
+fn beacon_now_waits_or_refuses_without_a_position() {
+    let mut t = T::new();
+    t.app.set_aprs_mode(true);
+    t.wait(100);
+    t.s.fix.set(None);
+    t.app.settings_mut().fixed_on = false;
+    t.app.settings_mut().gps = crate::settings::GPS_ON;
+    opts::beacon_now(&mut t.app, &t.s);
+    assert_eq!(t.toast(), "Beacon now / waiting for GPS fix");
+    assert!(t.s.beacon_asked());
+    let mut t = T::new();
+    t.app.set_aprs_mode(true);
+    t.wait(100);
+    t.s.fix.set(None);
+    t.app.settings_mut().fixed_on = false;
+    t.app.settings_mut().gps = crate::settings::GPS_OFF;
+    opts::beacon_now(&mut t.app, &t.s);
+    assert_eq!(t.toast(), "Not sent / no position");
+    assert!(!t.s.beacon_asked());
+}

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::vec::Vec;
 
 fn new_app() -> App {
-    let mut app = App::new(crate::tests::set(), crate::tests::alert());
+    let mut app = App::new(crate::tests::set());
     while app.pop_cmd().is_some() {}
     app
 }

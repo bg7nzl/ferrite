@@ -2,7 +2,10 @@
 //! path kinds; the cursor; a full text.
 
 use super::*;
+use crate::chan::{ChanWrite, Channel, ChannelStore, NO_ZONE};
 use crate::screens::text::{self, TextFor};
+use crate::slot::DEFAULT_CFG;
+use ferrite_core::name::NameRef;
 
 fn open(t: &mut T, to: TextFor) {
     t.open(Dest::Status); // something to come back to
@@ -13,6 +16,28 @@ fn open(t: &mut T, to: TextFor) {
 
 fn typed(t: &T) -> String {
     String::from_utf8_lossy(t.app.text.as_bytes()).into_owned()
+}
+
+/// CHANUTF-3, CHANUTF-4: opening a v3 pooled name starts with an empty buffer; OK with nothing typed leaves the
+/// pointer and pool alone; typing an English name keeps it as a v2 inline record.
+#[test]
+fn v3_name_edit_keeps_untouched_or_becomes_inline() {
+    let mut t = T::new();
+    let num = 3990u16;
+    let r = NameRef { off: 32, raw_len: 6, glyphs: 2, flags: 0, crc: 0x1234 };
+    let c = Channel { num, zone: NO_ZONE, rx: 146_520_000, name: r.to_bytes(), cfg: DEFAULT_CFG, flags: 0, tones: 0 };
+    t.s.apply(ChanWrite::Put { ch: c, from: None });
+    open(&mut t, TextFor::Channel(num));
+    assert_eq!(typed(&t), "", "a v3 name opens with an empty editing buffer");
+    assert!(t.texts().contains('?'), "the field shows the old name's stand-in: {}", t.texts());
+    t.tap(Key::Menu); // OK with nothing typed: no rename
+    assert_eq!(t.s.get(num).unwrap().name, r.to_bytes());
+    open(&mut t, TextFor::Channel(num));
+    t.app.text = ferrite_ui::text::Buf::from(b"NEW");
+    t.tap(Key::Menu);
+    let got = t.s.get(num).unwrap();
+    assert!(!got.name_is_ref(), "a typed ASCII name writes the v2 inline record");
+    assert_eq!(got.name(), b"NEW");
 }
 
 /// BOOT-9: the power-on message: its label, typed and kept.
@@ -29,30 +54,6 @@ fn power_on_message() {
     t.tap(Key::Digit(4));
     t.tap(Key::Menu);
     assert_eq!(t.app.set.pon_text.as_bytes(), b"HI");
-}
-
-/// DEC-4: the pager capcode is digits only: * changes nothing, the hints have no mode; it starts as the
-/// capcode kept, and a capcode over 21 bits is refused.
-#[test]
-fn capcode_digits() {
-    let mut t = T::new();
-    t.app.set.pocsag_cap = 1234;
-    open(&mut t, TextFor::Capcode);
-    t.shows("Pager capcode");
-    t.shows("The capcode's digits. Empty keeps every capcode.");
-    assert_eq!(typed(&t), "1234");
-    t.reads("hints \"OK\" \"Keep\" \"BACK\" \"Delete\"");
-    t.tap(Key::Star);
-    t.tap(Key::Digit(5));
-    assert_eq!(typed(&t), "12345", "still digits");
-    t.tap(Key::Digit(6));
-    t.tap(Key::Digit(7));
-    t.tap(Key::Digit(8)); // the eighth: no room
-    assert_eq!(typed(&t), "1234567");
-    t.app.text = ferrite_ui::text::Buf::from(b"9999999");
-    t.tap(Key::Menu);
-    assert_eq!(t.toast(), "Capcode / up to 2097151");
-    assert_eq!(t.app.set.pocsag_cap, 1234);
 }
 
 /// GPS-23: the clock set by hand: its label and tip; a date that isn't one is refused.

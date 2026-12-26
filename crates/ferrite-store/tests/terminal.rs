@@ -5,7 +5,6 @@
 
 use ferrite_app::chan::{ChanWrite, Channel, Name, NO_ZONE};
 use ferrite_app::data::{Data, NoData, Op, RangePreset, ZoneCfg};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::{SlotCfg, CTCSS, DCS, DCS_FLAG, DCS_INV};
 use ferrite_app::term::{cmd, Sink, Term};
@@ -20,8 +19,7 @@ type Store = FlashStore<SimFlash, NoData>;
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 struct Out(Vec<u8>);

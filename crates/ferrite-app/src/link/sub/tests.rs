@@ -34,7 +34,7 @@ struct Pc {
 
 impl Pc {
     fn new(trusted: bool) -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         let dev = Device { tx_built: true, ..Device::default() };
         Pc { app, st: Sample::new(), link: Session::new(trusted), ui: Track::new(), now: 1000, seq: 0, dev, live: LiveAll::default() }
@@ -45,12 +45,12 @@ impl Pc {
         let mut w = [0u8; MAX_WIRE];
         let n = wire::build(ty, self.seq, payload, &mut w).unwrap();
         for &c in &w[..n] {
-            self.link.feed(c, self.now);
+            self.link.feed(c, self.now, if c == 0 { Some(0) } else { None });
         }
         let mut out = Wire(Vec::new());
         for _ in 0..4 {
             self.now += 10;
-            self.link.poll(&mut self.app, &self.st, &self.dev, &self.live, self.now, &mut out);
+            self.link.poll(&mut self.app, &self.st, &self.dev, &self.live, self.now, &|| 0, &mut out);
             while let Some(wr) = self.app.pop_write() {
                 self.st.apply(wr);
             }
@@ -87,7 +87,7 @@ impl Pc {
     /// A second of the sample's APRS traffic (APRS mode on).
     fn aprs_second(&mut self) {
         self.now += 1000;
-        self.st.aprs_tick(self.now / 1000, true, true);
+        self.st.aprs_tick(self.now / 1000, true, true, self.app.beacon_fix(self.st.fix()));
     }
 
     fn aprs_rec(&mut self) -> Vec<u8> {
@@ -454,26 +454,26 @@ fn event_log_events() {
     assert_eq!((s, a[0]), (0, ev::SUB_LOG));
     assert!(pc.events(500).is_empty(), "the events logged before aren't sent");
     let top = pc.st.event_seq(0).unwrap() + 1;
-    pc.st.log_dtmf();
-    pc.st.log_dtmf();
-    pc.st.log_dtmf();
+    pc.st.log_aprs();
+    pc.st.log_aprs();
+    pc.st.log_aprs();
     let mut got = Vec::new();
     for _ in 0..4 {
         for e in pc.events(300) {
             assert_eq!(e[0], ev::LOG);
             let seq = u32::from_le_bytes(e[1..5].try_into().unwrap());
-            assert_eq!(e[9], crate::data::Src::Dtmf as u8, "the source");
+            assert_eq!(e[9], crate::data::Src::Aprs as u8, "the source");
             let (nl, at) = (e[1 + ferrite_core::link::LOG_FIXED] as usize, 2 + ferrite_core::link::LOG_FIXED);
             let tl = e[at + nl] as usize;
             got.push((seq, std::string::String::from_utf8(e[at + nl + 1..at + nl + 1 + tl].to_vec()).unwrap()));
         }
         pc.ask(msg::SUBSCRIBE, &[ev::SUB_LOG, 0, ev::RENEW]);
     }
-    let want: Vec<(u32, std::string::String)> = (0..3).map(|k| (top + k, std::format!("*7{k}#"))).collect();
+    let want: Vec<(u32, std::string::String)> = (0..3).map(|k| (top + k, std::format!("APRS {k}"))).collect();
     assert_eq!(got, want, "oldest first, each once");
     // without the bit: nothing
     pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD]);
-    pc.st.log_dtmf();
+    pc.st.log_aprs();
     assert!(pc.events(500).is_empty());
 }
 

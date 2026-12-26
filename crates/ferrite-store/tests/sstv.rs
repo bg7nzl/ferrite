@@ -16,8 +16,7 @@ type Store = FlashStore<SimFlash, NoData>;
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut ferrite_app::screens::alert::AlertInfo = Box::leak(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn mount() -> Store {
@@ -82,11 +81,11 @@ fn received_picture_is_saved() {
     let hs = headers(&st);
     let h = hs[1].expect("slot 1 (the first received) holds it");
     assert_eq!((h.kind, h.vis, h.lines, h.complete, h.seq), (sstv::KIND_RX, 44, Some(256), true, 1));
-    // the rows are the decoder's, little-endian RGB565
+    // the rows are the decoder's, one RGB332 byte a pixel
     let (_, px) = c.0.iter().zip(&c.1).find(|(e, _)| matches!(e, Event::Line(100, _))).unwrap();
     let r = row(&st, 1, 100);
-    assert_eq!(u16::from_le_bytes([r[0], r[1]]), px[0]);
-    assert_eq!(u16::from_le_bytes([r[638], r[639]]), px[319]);
+    assert_eq!(r[0], sstv::rgb565_to_rgb332(px[0]));
+    assert_eq!(r[319], sstv::rgb565_to_rgb332(px[319]));
     // a second picture goes into the next slot, numbered after
     for (ev, px) in c.0.iter().zip(&c.1) {
         a.sstv_event(*ev, px, &st);
@@ -96,7 +95,7 @@ fn received_picture_is_saved() {
     assert_eq!(a.sstv.view, 2, "the screen shows the newest");
 }
 
-/// SSTV-4.1: with all four received slots full, the oldest is erased ready for the next picture.
+/// SSTV-4.1: with both received slots full, the oldest is erased ready for the next picture.
 #[test]
 fn oldest_received_is_written_over() {
     let st = mount();
@@ -106,12 +105,11 @@ fn oldest_received_is_written_over() {
     for _ in 0..5 {
         for (ev, px) in c.0.iter().zip(&c.1) {
             a.sstv_event(*ev, px, &st);
-            }
+        }
     }
     let seqs: Vec<_> = headers(&st)[1..].iter().map(|h| h.map(|h| h.seq)).collect();
-    // three received slots: the fourth over the first, the fifth over the second; the oldest left (the third)
-    // already erased for the next one
-    assert_eq!(seqs, vec![Some(4), Some(5), None]);
+    // two received slots: the fifth is in the first, the second is already erased for the next one
+    assert_eq!(seqs, vec![Some(5), None]);
 }
 
 /// SSTV-4.5: a link write inside the picture slots is a picture's: the store keeps running (no update state).
@@ -121,7 +119,7 @@ fn console_picture_write_leaves_the_store_running() {
     let st = mount();
     let a0 = sstv::slot_addr(0);
     assert!(st.data().picture_write(DataWrite::Erase(a0)));
-    let h = Header { kind: sstv::KIND_SEND, vis: 0, complete: true, lines: Some(256), utc: 0, freq: 0, name: *b"photo\0\0\0\0\0\0\0\0\0\0\0", seq: 0 };
+    let h = Header { kind: sstv::KIND_SEND, vis: 0, complete: true, lines: Some(256), utc: 0, freq: 0, name: *b"photo\0\0\0\0\0\0\0\0\0\0\0", seq: 0, pixels: sstv::PIXEL_INDEXED };
     let mut bytes = [0u8; 64];
     bytes.copy_from_slice(&h.encode()[..HEADER_LEN]);
     assert!(st.data().picture_write(DataWrite::Program { addr: a0, len: 64, bytes }));
@@ -136,7 +134,7 @@ fn old_bytes_in_a_slot_are_erased_first() {
     use ferrite_app::data::DataWrite;
     let st = mount();
     // old bytes in slot 1, header sector and pixels, no magic
-    for off in [0u32, 4096, 4096 + 100 * 640] {
+    for off in [0u32, 4096, sstv::row_addr(1, 100) - sstv::slot_addr(1)] {
         let mut bytes = [0x5Au8; 64];
         bytes[0] = 0;
         assert!(st.data().picture_write(DataWrite::Program { addr: sstv::slot_addr(1) + off, len: 64, bytes }));
@@ -151,7 +149,7 @@ fn old_bytes_in_a_slot_are_erased_first() {
     assert_eq!((h.vis, h.lines, h.complete), (8, Some(240), true));
     let (_, px) = c.0.iter().zip(&c.1).find(|(e, _)| matches!(e, Event::Line(100, _))).unwrap();
     let r = row(&st, 1, 100);
-    assert_eq!(u16::from_le_bytes([r[0], r[1]]), px[0], "row 100 is the picture's, not old bytes ANDed in");
+    assert_eq!(r[0], sstv::rgb565_to_rgb332(px[0]), "row 100 is the picture's, not old bytes ANDed in");
 }
 
 /// SSTV-2.6: a picture holds the active slot's squelch open (its monitor) until it ends; a monitor the user latched

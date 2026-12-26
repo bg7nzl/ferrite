@@ -89,7 +89,7 @@ impl Pin {
 
 /// IOMUX and every GPIO port clocked.
 pub fn clocks_on() {
-    modify(CRM_APB2EN, 0, CRM_APB2_IOMUX | CRM_APB2_GPIOA_E);
+    super::modify_shared(CRM_APB2EN, 0, CRM_APB2_IOMUX | CRM_APB2_GPIOA_E);
 }
 
 /// JTAG off, SWD kept: PB3 (backlight 2) and PB4 (encoder A) are JTAG pins after reset.

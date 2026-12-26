@@ -1,6 +1,6 @@
 //! Monkey sessions: long seeded runs of everything at once (keys, holds, the knob, PTT A and B held and let go at
 //! odd moments, the Radio task's refusals, squelch opening and closing on random slots, scans meeting carriers, the
-//! world's events (messages, alerts, beacons, the battery, the power switch, a link write, the crossband
+//! world's events (messages, beacons, the battery, the power switch, a link write, the crossband
 //! repeater, broadcast FM), settings and slots changed from the terminal, the clock moved on to a satellite pass,
 //! screens opened from anywhere), with `crash::check`'s invariants after every step and a fresh-repaint check
 //! (DISP-31) on one step in eight. A failure prints the seed, the step, and the steps shrunk to a short sequence
@@ -49,9 +49,8 @@ const TERM: &[&str] = &[
     "quick 3 \"On my way\"",
 ];
 
-const EVENTS: [Event; 16] = [
+const EVENTS: [Event; 15] = [
     Event::Message,
-    Event::Alert,
     Event::Gps,
     Event::Bluetooth,
     Event::Battery,
@@ -329,12 +328,24 @@ fn found_tx_refused_dialog_after_fm_retune() {
     found(&[Event(E::PowerSwitch), Hold(Key::Digit(1)), Knob(3), Event(E::PowerSwitch), Event(E::FmStation), Down(0), Event(E::FmStation)]);
 }
 
+/// The APRS message page (C6) after LEFT (the knob back): the message under the cursor changes, and the header,
+/// age, state and text all have to be drawn again (task 8a's jump list made seed 2001 reach it).
+#[test]
+fn regression_aprs_message_left_repaints() {
+    use ferrite_sim::simcore::Event as E;
+    found(&[
+        Event(E::PowerSwitch), Wait(4000), Event(E::PowerSwitch), Hold(Key::Digit(6)),
+        Event(E::Layout), Tap(Key::Digit(6)), Event(E::FmStation), Wait(300),
+        Knob(-1), Jump(37), Wait(300), Tap(Key::Left),
+    ]);
+}
+
 #[test]
 fn found_home_card_mark_after_crossband() {
     use ferrite_sim::simcore::Event as E;
     let k = Key::Digit;
     found(&[
-        Down(1), Event(E::Alert), Jump(45), Tap(k(1)), Tap(Key::Side(2)), Hold(k(3)), Wait(4000), Carriers(0b001),
+        Down(1), Event(E::Message), Jump(43), Tap(k(1)), Tap(Key::Side(2)), Hold(k(3)), Wait(4000), Carriers(0b001),
         Term("set 0 7 2 Watch"), Event(E::Battery), Tap(Key::Slot), Refuse(Refusal::NotCalibrated), Wait(1500),
         Term("slot C 162.55"), Up(0), Tap(Key::Star), Event(E::Crossband), Tap(Key::Exit), Hold(Key::Menu), Tap(k(4)),
         Tap(Key::Down), Knob(-1), Carriers(0b101), Wait(1500), Wait(300), Wait(100), Hold(Key::Exit), Wait(4000),

@@ -35,6 +35,13 @@ impl App {
         !self.aprs_slot(s) && (lo..=hi).contains(&self.tuned_freq(s))
     }
 
+    /// BCR-6.1 (ferrite#679): the broadcast slot is on, so the SI4732 runs for it. Turned off (HOME-15.1) the
+    /// broadcast stops and the chip is powered down, as when tuned out, so nothing of it can reach the shared
+    /// speaker when another slot opens it; \* turns the slot on and the broadcast starts again.
+    pub(crate) fn bcast_plays(&self) -> bool {
+        self.radio.bcast.is_some_and(|s| self.off & 1 << s == 0)
+    }
+
     /// The slot playing broadcast FM (BCR-22), if any.
     pub fn bcast_slot(&self) -> Option<u8> {
         self.radio.bcast
@@ -56,16 +63,16 @@ impl App {
         let next = pick(came).or(self.radio.bcast.filter(|&s| inb & 1 << s != 0)).or_else(|| pick(inb));
         if next != self.radio.bcast {
             self.radio.bcast = next;
-            self.radio.bcast_since = self.now;
+            self.radio.bcast_since = self.now();
             self.out.push(RadioCmd::BcastSlot(next));
         }
         // BCR-5 (decision 352: the slot's, the FM screen's before): the sleep timer mutes the broadcast slot once
         // its time is up (quick mute, HOME-15: never saved, so it plays again after a restart or a \* on it)
         let min = crate::settings::SLEEP_TIMES[self.set.fm_sleep as usize % crate::settings::SLEEP_TIMES.len()] as u32;
-        if let Some(s) = next.filter(|&s| min != 0 && self.mute & 1 << s == 0 && self.now.wrapping_sub(self.radio.bcast_since) >= min * 60_000) {
+        if let Some(s) = next.filter(|&s| min != 0 && self.mute & 1 << s == 0 && self.now().wrapping_sub(self.radio.bcast_since) >= min * 60_000) {
             self.mute |= 1 << s;
             self.send_mute();
-            self.radio.bcast_since = self.now;
+            self.radio.bcast_since = self.now();
             self.show_toast(b"Sleep timer", b"broadcast muted", false);
         }
         // BCR-4: radio monitor off keeps the other slots quiet while the broadcast plays (it starts, stops, or the
@@ -75,10 +82,15 @@ impl App {
         }
     }
 
-    /// The Radio task's mute mask: the quick mutes (HOME-15), and with radio monitor off (0 2 6 3, BCR-4) every
-    /// slot but the broadcast one while it plays, so none of them takes the speaker from it (they still receive,
-    /// light the LED and decode).
+    /// The Radio task's mute mask: every slot while the power-on PIN is up (PIN-11), the quick mutes (HOME-15), and
+    /// with radio monitor off (0 2 6 3, BCR-4) every slot but the broadcast one while it plays, so none of them
+    /// takes the speaker from it (they still receive, light the LED and decode).
     pub(crate) fn radio_mute(&self) -> u8 {
+        // PIN-11 (ferrite#604): nothing reaches the speaker before the power-on PIN is right; the mask goes again
+        // with the next reconcile once it's unlocked.
+        if self.pin_locked() {
+            return (1u8 << SLOTS) - 1;
+        }
         let monitor_off = match self.radio.bcast {
             Some(b) if self.radio.fm_on && !self.set.fm_monitor => ((1u8 << SLOTS) - 1) & !(1 << b),
             _ => 0,
@@ -129,7 +141,7 @@ impl App {
     pub(crate) fn fm_seek(&mut self, up: bool) {
         if self.radio.fm_on {
             self.out.push(RadioCmd::Broadcast(BroadcastCmd::Seek { up }));
-            self.radio.fm_seek_at = Some(self.now);
+            self.radio.fm_seek_at = Some(self.now());
         }
     }
 
@@ -153,7 +165,7 @@ impl App {
                 self.radio.fm_seek_at = None;
                 self.fm_set(freq);
             }
-            _ if !self.radio.fm_on || self.now.wrapping_sub(t) >= SEEK_MS => self.radio.fm_seek_at = None,
+            _ if !self.radio.fm_on || self.now().wrapping_sub(t) >= SEEK_MS => self.radio.fm_seek_at = None,
             _ => {}
         }
     }
@@ -178,11 +190,10 @@ impl App {
         self.set.layout == 1 && !self.strip_blocked() && !self.low_power()
     }
 
-    /// MODE-5.1: Pager mode's C (DEC-20) the same as APRS's: active, the strip would leave the pager decoder nothing.
     /// MODE-5.2 (ferrite#104): nor while the active slot scans: the sweep would hold the scan where it was, so home
     /// showed the same channel or frequency until the scan stopped.
     pub(crate) fn strip_blocked(&self) -> bool {
-        if self.scan_mask & 1 << self.active != 0 || self.aprs_slot(self.active) || (self.active == crate::aprs::APRS_SLOT && self.pager_on()) {
+        if self.scan_mask & 1 << self.active != 0 || self.aprs_slot(self.active) {
             return true;
         }
         self.radio.bcast.is_some() && (self.in_bcast_band(self.active) || ferrite_core::path::Sel::rx(self.tuned_freq(self.active)).relay())

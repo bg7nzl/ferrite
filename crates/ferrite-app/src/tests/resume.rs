@@ -22,7 +22,7 @@ fn cycle(t: &mut T) -> T {
     t.app.settings().save(&mut v);
     let set = crate::tests::set();
     set.load(&mut SliceSource(&v.0));
-    let mut app = App::new(set, crate::tests::alert());
+    let mut app = App::new(set);
     while app.pop_cmd().is_some() {}
     T { app, t: 1000, live: LiveAll::default() }
 }
@@ -152,7 +152,7 @@ fn closed_tool_clears_and_old_record_reads_home() {
     let mut v = V(Vec::new());
     s.save(&mut v);
     let mut old = crate::settings::Settings::DEFAULT;
-    old.load(&mut SliceSource(&v.0[..v.0.len() - 3])); // before the tool, 0 7 1 2's colour and 0 7 3 4
+    old.load(&mut SliceSource(&v.0[..v.0.len() - 3 - crate::persist::FTX_SETTINGS_TAIL])); // before the tool, 0 7 1 2's colour, 0 7 3 4 and the FT8 tail
     assert_eq!(old.resume_tool, 0);
 }
 

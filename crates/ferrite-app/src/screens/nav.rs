@@ -23,13 +23,12 @@
 //! | Status page | OK on a row (SBAR-15) | the row's setting or screen |
 //! | Locked, PIN "at power on and unlock" | hold # (KEY-16) | [`Dest::Pin`] |
 //! | Power on | the firmware: [`App::first_boot`] / [`App::ask_pin`] | [`Dest::Setup`] (BOOT-12) / [`Dest::Pin`] (BOOT-13) |
-//! | [`App::notify`], [`App::raise_alert`] | automatic (WX-4) | [`Dest::Alert`] |
 //!
 //! Crossband is MENU 0 3 4 (Tools); the mailbox is the Status page's last row. The screens an event opens
 //! have App hooks the firmware (and the simulator's keys) call: [`App::power_off`], [`App::battery_empty`],
 //! [`App::ssb_patch_found`], [`App::link_write_progress`] and
-//! [`App::link_write_done`], [`App::same_alert`].
-//! Still placeholders: position entry (A8), location codes (A13), the DTMF dialer and memories (A14, A15).
+//! [`App::link_write_done`].
+//! Still placeholders: position entry (A8), the DTMF dialer and memories (A14, A15).
 
 use super::advanced::{Advanced, GROUPS};
 use super::coming::Coming;
@@ -66,8 +65,6 @@ pub enum Dest {
     RangePreset,
     /// A12: one zone's settings.
     ZoneEdit,
-    /// A13: SAME location codes (MENU 0 4 5 2).
-    LocationCodes,
     /// A16b: APRS auto reply (MENU 0 5 9 9, APRS-57).
     AutoReply,
     /// A14: DTMF dialer (MENU 0 8 5 1).
@@ -111,23 +108,22 @@ pub enum Dest {
     /// B25: SSTV pictures (MENU 0 3 7).
     Sstv,
     /// B26: ACARS messages (MENU 0 3 8; on trial).
+    #[cfg(feature = "acars")]
     Acars,
+    /// B27: FTX monitor (MENU 0 4 1). Pure receive.
+    Ftx,
     /// B15: frequency counter (MENU 0 3 2).
     Counter,
-    /// B17: an alert (SAME, DSC distress).
-    Alert,
     /// B18-B20: crossband repeater (MENU 0 3 4).
     Crossband,
     /// B21: squelch from home (SIDE1 + knob); a toast for now.
     Squelch,
 
     // ---- C: lists and data ----
-    /// C1: the event log (MENU 0 4 1).
+    /// C1: the event log (MENU 0 9 9 5).
     EventLog,
     /// C2: one event.
     EventDetail,
-    /// DEC-22: Pages, the event log on its POCSAG filter (MENU 0 4 2 1).
-    Pages,
     /// C3: APRS heard (MENU 0 5 1).
     AprsHeard,
     /// C4: one APRS station.
@@ -214,7 +210,6 @@ impl Dest {
             AddRepeater => ("Add repeater", "10", "A10"),
             RangePreset => ("Range preset", "14", "A11"),
             ZoneEdit => ("Zone editor", "10", "A12"),
-            LocationCodes => ("Location codes", "23", "A13"),
             AutoReply => ("Auto reply", "25", "A16b"),
             DtmfDialer => ("DTMF dialer", "17", "A14"),
             DtmfMemories => ("DTMF memories", "17", "A15"),
@@ -235,14 +230,14 @@ impl Dest {
             ToneSearch => ("Tone search", "22", "B14"),
             Satellites => ("Satellites", "28a", "B22"),
             Sstv => ("SSTV", "27a", "B25"),
+            #[cfg(feature = "acars")]
             Acars => ("ACARS", "27b", "B26"),
+            Ftx => ("FTX", "27c", "B27"),
             Counter => ("Frequency counter", "22", "B15"),
-            Alert => ("Alert", "23", "B17"),
             Crossband => ("Crossband repeater", "19", "B18"),
             Squelch => ("Squelch", "12", "B21"),
             EventLog => ("Event log", "24", "C1"),
             EventDetail => ("Event detail", "27", "C2"),
-            Pages => ("Pages", "27", "C1"),
             AprsHeard => ("APRS heard", "25", "C3"),
             AprsStation => ("APRS station", "25", "C4"),
             AprsSent => ("APRS sent", "25", "C3a"),
@@ -314,23 +309,38 @@ impl Dest {
 }
 
 /// Every destination once (groups and lists by one example each), for tests and the screen inventory.
-pub const ALL: [Dest; 72] = {
+#[cfg(feature = "acars")]
+pub const ALL: [Dest; 71] = {
     use Dest::*;
     [
         Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
-        ZoneEdit, LocationCodes, DtmfDialer, DtmfMemories, Compose, QuickMessages, Contacts, Pin, Confirm, ExtendTx, Setup, ShortcutMap,
-        Transmit, TxRefused, Emergency, Scan, BandScope, HfMode, ToneSearch, Counter, Alert,
+        ZoneEdit, DtmfDialer, DtmfMemories, Compose, QuickMessages, Contacts, Pin, Confirm, ExtendTx, Setup, ShortcutMap,
+        Transmit, TxRefused, Emergency, Scan, BandScope, HfMode, ToneSearch, Counter,
         Crossband, Squelch, EventLog, EventDetail, AprsHeard, AprsStation, AprsSent, AprsMessages, AprsMessage,
         Browse, Zones, RangePresets, SkipList, Waypoints, WaypointGo, GpsPosition, HfRecent, Quick,
         Advanced, Group(5), Sub(9, 1), Status, About, Calibration, KeyTest, AdvSquelch, SsbConfirm, SsbPatch,
         LinkStatus, WriteProgress, PowerOff, EmptyBattery, Mailbox,
-        Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic,
+        Group(1), Sub(9, 9), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic, Ftx,
+    ]
+};
+#[cfg(not(feature = "acars"))]
+pub const ALL: [Dest; 70] = {
+    use Dest::*;
+    [
+        Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
+        ZoneEdit, DtmfDialer, DtmfMemories, Compose, QuickMessages, Contacts, Pin, Confirm, ExtendTx, Setup, ShortcutMap,
+        Transmit, TxRefused, Emergency, Scan, BandScope, HfMode, ToneSearch, Counter,
+        Crossband, Squelch, EventLog, EventDetail, AprsHeard, AprsStation, AprsSent, AprsMessages, AprsMessage,
+        Browse, Zones, RangePresets, SkipList, Waypoints, WaypointGo, GpsPosition, HfRecent, Quick,
+        Advanced, Group(5), Sub(9, 1), Status, About, Calibration, KeyTest, AdvSquelch, SsbConfirm, SsbPatch,
+        LinkStatus, WriteProgress, PowerOff, EmptyBattery, Mailbox,
+        Group(1), Sub(9, 9), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, AprsTraffic, Ftx,
     ]
 };
 
 /// MENU 0 paths that open a screen or a third-level list (manual Appendix A). Every other path
 /// is a plain value, edited in its group's list.
-pub const MENU0: [(&[u8], Dest); 58] = [
+pub const MENU0: &[(&[u8], Dest)] = &[
     (&[1, 6], Dest::Sub(1, 6)),
     (&[1, 4], Dest::RangePresets),
     (&[1, 5], Dest::SkipList),
@@ -346,12 +356,9 @@ pub const MENU0: [(&[u8], Dest); 58] = [
     (&[3, 5], Dest::ToneSearch),
     (&[3, 6], Dest::Satellites), // SAT-1
     (&[3, 7], Dest::Sstv), // SSTV-1
+    #[cfg(feature = "acars")]
     (&[3, 8], Dest::Acars), // ACARS-1
-    (&[4, 1], Dest::EventLog),
-    (&[4, 2], Dest::Sub(4, 2)),
-    (&[4, 2, 1], Dest::Pages), // DEC-22
-    (&[4, 5], Dest::Sub(4, 5)),
-    (&[4, 5, 2], Dest::LocationCodes),
+    (&[4, 1], Dest::Ftx),
     (&[5, 9, 9], Dest::AutoReply),
     (&[5, 1], Dest::AprsHeard),
     (&[5, 2], Dest::AprsMessages),
@@ -385,6 +392,7 @@ pub const MENU0: [(&[u8], Dest); 58] = [
     (&[9, 9, 1], Dest::AdvSquelch),
     (&[9, 6], Dest::SsbPatch),
     (&[9, 9, 2], Dest::Calibration),
+    (&[9, 9, 5], Dest::EventLog),
     (&[9, 7], Dest::Sub(9, 7)),
     (&[9, 7, 1], Dest::Setup),
     (&[9, 7, 2], Dest::Confirm),
@@ -432,7 +440,6 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::Squelch => Screen::Squelch(squelch::Squelch { floor: 0 }),
         // Group C: lists and data
         Dest::EventLog => Screen::Log(super::log::Log::new()),
-        Dest::Pages => Screen::Log(super::log::Log::pages()), // DEC-22: the log on its pager filter
         Dest::EventDetail => Screen::Log(super::log::Log { detail: true, ..super::log::Log::new() }),
         Dest::AprsHeard => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: false, call: 0 }),
         Dest::AprsStation => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: true, call: 0 }),
@@ -476,7 +483,6 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::FinishUpdate => Screen::Info(Info { page: Page::FinishUpdate }),
         Dest::KeyTest => Screen::KeyTest(super::keytest::KeyTest::new()),
         Dest::PositionEntry => Screen::PosEntry(super::posentry::PosEntry::new()),
-        Dest::LocationCodes => Screen::SameCodes(super::samecodes::SameCodes::new()),
         Dest::AutoReply => Screen::AutoReply(super::autoreply::AutoReply::new()),
         Dest::DtmfDialer => Screen::Dtmf(super::dtmf::DtmfPad::dialer()),
         Dest::DtmfMemories => Screen::Dtmf(super::dtmf::DtmfPad::memories()),
@@ -485,8 +491,9 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::HfMode => hf::open(app),
         Dest::Satellites => sat::open(app),
         Dest::Sstv => super::sstv::open(app),
+        #[cfg(feature = "acars")]
         Dest::Acars => super::acars::open(app),
-        Dest::Alert => Screen::Alert(super::alert::Alert { silenced: false }),
+        Dest::Ftx => super::ftx::open(app),
         // Every destination has its own screen now; a new one shows the placeholder until it is built.
         #[allow(unreachable_patterns)]
         _ => Screen::Coming(Coming { dest }),
@@ -582,6 +589,16 @@ fn cycle(app: &mut App, item: Item) {
 
 /// PTT down where the screen has no PTT of its own: home, then transmit on the active slot (KEY-7, TX-20).
 pub fn transmit(app: &mut App) {
+    // HF-23.2: a screen over HF mode (its options, the menu, a confirm or dialog) keeps PTT on HF mode's
+    // frequency; HF-24 refuses as there. The screen's own early paths (SSTV sending, a key test) never get here.
+    if super::hf::in_hf(app) {
+        return super::hf::transmit(app);
+    }
+    // SAT-10.1: a satellite pass open under a screen over it keys its uplink, before any home or
+    // slot action. A satellite's own pass page calls `sat_ptt` itself.
+    if app.sat_on_pass() {
+        return app.sat_ptt();
+    }
     // The slot the PTT keys was settled at key down (App::ptt_target, KEY-7).
     super::transmit::ptt(app, app.ptt_slot);
 }

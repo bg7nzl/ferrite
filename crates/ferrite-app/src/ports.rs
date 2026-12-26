@@ -221,15 +221,16 @@ impl Ports {
     }
 
     /// A routed byte to the terminal or a link session (call the App's `pop_write` after each: a channel edit
-    /// writes one channel per key).
-    pub fn feed<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, to: To, b: u8, now: u32) {
+    /// writes one channel per key). `frame_t2` is the receive-interrupt tick of a 0x00 delimiter (FR-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, to: To, b: u8, now: u32, frame_t2: Option<u64>) {
         match to {
             To::Term => self.term.feed(app, b, now, store, dev, live),
             To::Link(p) if self.z.owner == Some(p.i()) => {
                 let s = &mut self.links[p.i()];
-                self.z.take(b, &mut |c| s.feed(c, now)); // LINK-51: decoded, then the session's as ever
+                self.z.take(b, frame_t2, &mut |c, t2| s.feed(c, now, t2)); // LINK-51: decoded, then the session's as ever
             }
-            To::Link(p) => self.links[p.i()].feed(b, now),
+            To::Link(p) => self.links[p.i()].feed(b, now, frame_t2),
             To::Kiss | To::Drop => {}
         }
     }
@@ -237,7 +238,15 @@ impl Ports {
     /// The terminal redrawn into its port's output and each session's waiting frame answered into its own. Ends a
     /// Bluetooth connection gone quiet; a Bluetooth terminal asks for the PIN while the PIN lock is on (LINK-30).
     #[allow(clippy::too_many_arguments)]
-    pub fn poll<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, cable: &mut impl Sink, bt: &mut impl Sink) {
+    pub fn poll<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, tick: &dyn Fn() -> u64, cable: &mut impl Sink, bt: &mut impl Sink) {
+        let mut none = |_: &mut App, _: u64| {};
+        self.poll_with_gps(app, store, dev, live, now, tick, &mut none, cable, bt);
+    }
+
+    /// [`Ports::poll`] with the firmware's FR-5 hook for manual-clock link frames on each port: `gate(app, t2)`
+    /// runs once for an authorised `TIME_SET` / with-payload `CLOCK` frame at its original receive tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_with_gps<S: ChannelStore, G: FnMut(&mut App, u64)>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, now: u32, tick: &dyn Fn() -> u64, gate: &mut G, cable: &mut impl Sink, bt: &mut impl Sink) {
         self.now = now;
         if self.bt_seen && (now.wrapping_sub(self.bt_last) >= BT_IDLE_MS || !app.set.bt) {
             self.bt_seen = false;
@@ -266,15 +275,19 @@ impl Ports {
         }
         let z = &mut self.z;
         if z.owner == Some(0) {
-            self.links[0].poll(app, store, dev, live, now, &mut link::z::ZOut { z, inner: cable });
+            let mut g = |app: &mut App, t| gate(app, t);
+            self.links[0].poll_with_gps(app, store, dev, live, now, tick, &mut g, &mut link::z::ZOut { z, inner: cable });
         } else {
-            self.links[0].poll(app, store, dev, live, now, cable);
+            let mut g = |app: &mut App, t| gate(app, t);
+            self.links[0].poll_with_gps(app, store, dev, live, now, tick, &mut g, cable);
         }
         let z = &mut self.z;
         if z.owner == Some(1) {
-            self.links[1].poll(app, store, dev, live, now, &mut link::z::ZOut { z, inner: bt });
+            let mut g = |app: &mut App, t| gate(app, t);
+            self.links[1].poll_with_gps(app, store, dev, live, now, tick, &mut g, &mut link::z::ZOut { z, inner: bt });
         } else {
-            self.links[1].poll(app, store, dev, live, now, bt);
+            let mut g = |app: &mut App, t| gate(app, t);
+            self.links[1].poll_with_gps(app, store, dev, live, now, tick, &mut g, bt);
         }
         for i in 0..2 {
             if self.links[i].lz && self.z.owner.is_none() {

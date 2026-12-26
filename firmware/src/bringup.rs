@@ -2,7 +2,7 @@
 //! followed without trusting the screen or the key map. The boot report, every raw key code, the knob, the
 //! receiver once a second, beeps, redraw times and a fault's address. The first byte from the PC ends the log and
 //! starts the terminal or link (chapter 37). Bench builds only (the `cable-log` feature, Alex Nov 3, 2026): the boot report,
-//! then the bring-up build keeps logging, tx-bench only with Cable log on (0 9 9 5). A user build prints only a
+//! then the bring-up build keeps logging, tx-bench only with Cable log on (0 9 9 6). A user build prints only a
 //! fault's report (`fault`), which goes straight to the UART in every build.
 
 use crate::chan::{TERM_OUT, TERM_WAKE};

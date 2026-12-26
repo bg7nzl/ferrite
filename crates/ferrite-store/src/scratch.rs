@@ -15,7 +15,7 @@
 
 use crate::io::Flash;
 use crate::{crc16, u16_at, u32_at, Crc32, Nor, Result, PAGE, SECTOR};
-use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, HEARD, MESSAGES, PAGER_NAMES, PRESETS, SATELLITES, SCRATCH_RING, TRIMS, WAYPOINTS, ZONES};
+use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, FTX_LOG, FTX_QSO, HEARD, MESSAGES, PRESETS, SATELLITES, SCRATCH_RING, TRIMS, WAYPOINTS, ZONES};
 
 /// The content a sector can hold; the footer sits after it in the scratch sector.
 pub const FOOTER_AT: u32 = SECTOR - 32;
@@ -63,7 +63,7 @@ async fn copy_back<N: Nor>(f: &Flash<N>, from: u32, target: u32) -> Result {
 
 /// A sector the scratch copy may go to.
 fn data_sector(t: u32) -> bool {
-    t.is_multiple_of(SECTOR) && [CHANNELS, ZONES, PRESETS, TRIMS, APRS, EVENT_LOG, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES].iter().any(|r| r.contains(&t))
+    t.is_multiple_of(SECTOR) && [CHANNELS, ZONES, PRESETS, TRIMS, APRS, EVENT_LOG, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, FTX_QSO, FTX_LOG].iter().any(|r| r.contains(&t))
 }
 
 /// Finishes a rewrite a power cut stopped (before anything else is read): any scratch sector with a valid footer
@@ -85,4 +85,38 @@ pub async fn recover<N: Nor>(f: &Flash<N>) -> Result {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::block;
+    use crate::sim::SimFlash;
+
+    /// A scratch footer targets any of the data sectors, the FTX log's included: a cut rewrite there is finished.
+    #[test]
+    fn ftx_log_sectors_are_valid_scratch_targets() {
+        assert!(data_sector(FTX_LOG.start) && data_sector(FTX_LOG.end - SECTOR));
+        assert!(data_sector(EVENT_LOG.start) && !data_sector(FTX_LOG.end) && !data_sector(FTX_LOG.start + 1));
+        let f = Flash::new(SimFlash::new());
+        let target = FTX_LOG.start + 5 * SECTOR;
+        let s = SCRATCH_RING.start;
+        let content = vec![0x5Au8; FOOTER_AT as usize];
+        block(f.program(target, &[0xAAu8; 64])).unwrap();
+        block(f.program(s, &content)).unwrap();
+        let mut crc = Crc32::new();
+        crc.update(&content);
+        let mut foot = [0u8; 14];
+        foot[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        foot[4..8].copy_from_slice(&target.to_le_bytes());
+        foot[8..12].copy_from_slice(&crc.get().to_le_bytes());
+        let c = crate::crc16(&foot[..12]);
+        foot[12..14].copy_from_slice(&c.to_le_bytes());
+        block(f.program(s + FOOTER_AT, &foot)).unwrap();
+        block(recover(&f)).unwrap();
+        let mut got = vec![0u8; FOOTER_AT as usize];
+        f.raw_read(target, &mut got).unwrap();
+        assert_eq!(got, content, "the FTX log sector got the scratch copy");
+        assert!(f.blank(s, SECTOR).unwrap(), "the scratch sector erased after the copy back");
+    }
 }

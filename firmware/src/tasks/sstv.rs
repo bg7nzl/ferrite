@@ -1,13 +1,14 @@
-//! SSTV's side of the UI task (chapter 27a), beside the APRS and decode tasks:
+//! SSTV's side of the UI task (chapter 27a), beside the APRS task:
 //!
-//! - **Receive:** while the SSTV screen is open the DSP task's decoder slot is SSTV's ([`DspCmd::Sstv`]); a mode
+//! - **Receive:** while the SSTV screen is open, or a satellite's SSTV transponder's pass page (SAT-14.1), the DSP
+//!   task's decoder slot is SSTV's ([`DspCmd::Sstv`]); a mode
 //!   started by hand goes as [`DspCmd::SstvForce`]. Each line it decodes comes back through `SSTV_EV` (the row in
 //!   `SSTV_ROWS`) and goes to the App, which writes it to the picture's slot and draws it.
 //! - **Send:** the App's picture to send keys the active slot as a data transmission ([`transmit::sstv_key`]);
 //!   once the Radio task says it's keyed, the picture goes to the DSP task ([`SSTV_TX`]), and when it's out
 //!   ([`SSTV_DONE`]) the slot unkeys. BACK stops it ([`SSTV_STOP`]).
 
-use super::dsp::{SSTV_DONE, SSTV_EV, SSTV_FRAME, SSTV_ROWS, SSTV_STOP, SSTV_TX};
+use super::dsp::{sstv_line_live, sstv_row_read, SSTV_DONE, SSTV_EV, SSTV_FRAME, SSTV_STOP, SSTV_TX};
 use crate::chan::DSP;
 use crate::store::Store;
 use core::sync::atomic::Ordering::Relaxed;
@@ -44,7 +45,8 @@ impl Sstv {
 
     /// Whether the next turn has anything to do (the screen open, a picture going out, news waiting).
     pub fn due(&self, app: &App) -> bool {
-        app.sstv.open || !matches!(self.tx, Tx::Idle) || app.sstv.send.is_some() || !SSTV_EV.is_empty()
+        // SAT-14.1: a satellite's SSTV transponder starting or stopping counts too
+        app.sstv.open || app.sstv.sat != (app.sat_decoder() == Some(ferrite_core::sat::Decoder::Sstv)) || app.sstv.sat || !matches!(self.tx, Tx::Idle) || app.sstv.send.is_some() || !SSTV_EV.is_empty()
     }
 
     /// One turn of the UI task's loop.
@@ -53,8 +55,9 @@ impl Sstv {
         if app.sstv.open && !matches!(app.screen(), Screen::Sstv(_)) && matches!(self.tx, Tx::Idle) && app.sstv.send.is_none() {
             app.sstv_close(store);
         }
+        app.sstv_sat_tick(store); // SAT-14.1: a satellite's SSTV transponder during its pass
         app.sstv_prepare(store); // SSTV-1: the slots read once the screen opened
-        let want = app.sstv.open;
+        let want = app.sstv_wanted();
         if self.on != Some(want) && DSP.try_send(DspCmd::Sstv(want)).is_ok() {
             self.on = Some(want);
         }
@@ -63,16 +66,28 @@ impl Sstv {
                 app.sstv.force = None;
             }
         }
-        while let Ok(ev) = SSTV_EV.try_receive() {
+        while let Ok((ev, epoch)) = SSTV_EV.try_receive() {
+            let mark = super::dsp::slot_mark();
+            if mark.owner != ferrite_core::slot::SlotOwner::Sstv || mark.epoch != epoch {
+                continue;
+            }
+            if matches!(ev, ferrite_core::sstv::Event::Line(..)) && !sstv_line_live() {
+                continue;
+            }
             let row = match ev {
-                ferrite_core::sstv::Event::Line(_, i) => SSTV_ROWS.lock(|r| r.borrow()[i as usize % 4]),
+                ferrite_core::sstv::Event::Line(_, i) => sstv_row_read(i),
                 _ => [0; ferrite_core::sstv::WIDTH],
             };
             app.sstv_event(ev, &row, store);
         }
+        let locked = app.pin_locked();
         match self.tx {
             Tx::Idle => {
-                if let Some(send) = app.sstv.send {
+                if locked {
+                    app.sstv.send = None; // PIN-11: a pending picture is dropped, not sent on unlock
+                    app.sstv.stop = false;
+                    self.wait_ms = None;
+                } else if let Some(send) = app.sstv.send {
                     // the store busy (an erase): its reads fail meanwhile and the rows would go out grey
                     let since = *self.wait_ms.get_or_insert(now_ms);
                     if store.has_jobs() && !app.sstv.stop && now_ms.wrapping_sub(since) < STORE_WAIT_MS {
@@ -87,6 +102,20 @@ impl Sstv {
                         self.tx = Tx::Keying { at_ms: now_ms, send, slot };
                     }
                 }
+            }
+            Tx::Keying { slot, .. } if locked => {
+                transmit::data_unkey(app, slot); // stop the key-up on the slot this task saved
+                app.sstv.send = None;
+                app.sstv.stop = false;
+                self.tx = Tx::Idle;
+            }
+            Tx::Playing { slot, .. } if locked => {
+                transmit::data_unkey(app, slot);
+                SSTV_STOP.store(true, Relaxed); // stop the DSP picture too
+                app.sstv.send = None;
+                app.sstv_sent(false); // clear the UI's sending state
+                app.sstv.stop = false;
+                self.tx = Tx::Idle;
             }
             Tx::Keying { at_ms, send, slot } => {
                 if live.tx.keyed && live.tx.slot == slot {

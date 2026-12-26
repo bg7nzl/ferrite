@@ -44,8 +44,9 @@ impl Zip {
         (self.down_n, self.up_n, self.out_n, self.in_n) = (0, 0, 0, 0);
     }
 
-    /// One received byte from the owning port; `feed` gets the frames to hand on (plain), each with its closing 0.
-    pub fn take(&mut self, b: u8, feed: &mut impl FnMut(u8)) {
+    /// One received byte from the owning port; `feed` gets the frames to hand on (plain), each with its closing
+    /// 0 and the outer frame's receive tick T2 (`None` on the bytes between).
+    pub fn take(&mut self, b: u8, frame_t2: Option<u64>, feed: &mut impl FnMut(u8, Option<u64>)) {
         if b != 0 {
             if self.in_n < self.inb.len() {
                 self.inb[self.in_n] = b;
@@ -58,15 +59,15 @@ impl Zip {
         let n = core::mem::take(&mut self.in_n);
         if n == 0 || n == usize::MAX {
             if n == 0 {
-                feed(0); // a sync
+                feed(0, frame_t2); // a sync
             }
             return;
         }
         let mut raw = [0u8; MAX_WIRE];
         raw[..n].copy_from_slice(&self.inb[..n]);
         let Ok(f) = wire::parse(&mut self.inb[..n]) else {
-            raw[..n].iter().for_each(|&c| feed(c)); // the session answers `bad frame`
-            feed(0);
+            raw[..n].iter().for_each(|&c| feed(c, None)); // the session answers `bad frame`
+            feed(0, frame_t2);
             return;
         };
         let (ty, seq) = (f.ty, f.seq);
@@ -89,7 +90,9 @@ impl Zip {
         self.up_n = self.up_n.wrapping_add(1);
         let mut w = [0u8; MAX_WIRE];
         if let Some(k) = wire::build(ty, seq, &plain[..len], &mut w) {
-            w[..k].iter().for_each(|&c| feed(c));
+            let k = k - 1; // without the delimiter: add it with the outer frame's T2
+            w[..k].iter().for_each(|&c| feed(c, None));
+            feed(0, frame_t2);
         }
     }
 

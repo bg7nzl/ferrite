@@ -42,7 +42,7 @@ struct T {
 
 impl T {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         T { app, t: 1000, s: Sample::new(), lcd: Rec { fb: FrameBuffer::new(), texts: Vec::new() } }
     }

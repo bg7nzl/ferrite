@@ -46,11 +46,17 @@ macro_rules! redraw_box {
     }};
 }
 
+#[cfg(feature = "acars")]
 pub mod acars;
 pub mod activity;
+pub mod ftx;
+pub mod ftx_rec;
+pub mod ftx_map;
+#[cfg(not(target_os = "none"))]
+pub(crate) mod ftx_map_data;
 pub mod advanced;
-pub mod alert;
 pub mod aprs;
+pub mod aprs_map;
 pub mod contacts;
 pub mod browse;
 pub mod chedit;
@@ -85,7 +91,6 @@ pub mod qmenu;
 pub mod quick;
 pub mod recall;
 pub mod save;
-pub mod samecodes;
 pub mod autoreply;
 pub mod sat;
 pub mod scan;
@@ -158,13 +163,14 @@ pub enum Screen {
     KeyTest(keytest::KeyTest),
     Link(link::Link),
     Hf(hf::Hf),
-    Alert(alert::Alert),
     /// A screen not built yet: its name and "coming" (any [`nav::Dest`] without its own screen).
     Coming(coming::Coming),
     // Group C: lists and data
     Log(log::Log),
     Options(opts::Options),
     Aprs(aprs::Aprs),
+    /// The APRS map view (APRS map v2).
+    AprsMap(aprs_map::AprsMap),
     AprsSent(aprs::Sent),
     AprsTraffic(aprs::Traffic),
     Msgs(msgs::Msgs),
@@ -177,7 +183,6 @@ pub enum Screen {
     ScanLists(scanlists::ScanLists),
     Recall(recall::Recall),
     PosEntry(posentry::PosEntry),
-    SameCodes(samecodes::SameCodes),
     AutoReply(autoreply::AutoReply),
     Dtmf(dtmf::DtmfPad),
     /// Satellite mode (chapter 28a): the pass list, pass page and pointing page.
@@ -185,7 +190,11 @@ pub enum Screen {
     /// SSTV pictures (chapter 27a).
     Sstv(sstv::Sstv),
     /// ACARS messages (chapter 27b, on trial).
+    #[cfg(feature = "acars")]
     Acars(acars::Acars),
+    /// FT8 monitor (pure receive).
+    Ftx(ftx::Ftx),
+    FtxRecords(ftx_rec::FtxRecords),
 }
 
 /// Runs `$e` with `$s` bound to the screen's state: the one place that lists every variant.
@@ -226,11 +235,11 @@ macro_rules! each {
             Screen::KeyTest($s) => $e,
             Screen::Link($s) => $e,
             Screen::Hf($s) => $e,
-            Screen::Alert($s) => $e,
             Screen::Coming($s) => $e,
             Screen::Log($s) => $e,
             Screen::Options($s) => $e,
             Screen::Aprs($s) => $e,
+            Screen::AprsMap($s) => $e,
             Screen::AprsSent($s) => $e,
             Screen::AprsTraffic($s) => $e,
             Screen::Msgs($s) => $e,
@@ -243,12 +252,14 @@ macro_rules! each {
             Screen::ScanLists($s) => $e,
             Screen::Recall($s) => $e,
             Screen::PosEntry($s) => $e,
-            Screen::SameCodes($s) => $e,
             Screen::AutoReply($s) => $e,
             Screen::Dtmf($s) => $e,
             Screen::Sat($s) => $e,
             Screen::Sstv($s) => $e,
+            #[cfg(feature = "acars")]
             Screen::Acars($s) => $e,
+            Screen::Ftx($s) => $e,
+            Screen::FtxRecords($s) => $e,
         }
     };
 }
@@ -298,7 +309,7 @@ pub trait View: Copy {
     }
 
     /// Hold MENU is this screen's own key, and comes to [`View::key`]: home (advanced settings, MENU-2), the
-    /// alert (the log), the key test (a key under test), PIN entry (OK however long it is held).
+    /// key test (a key under test), PIN entry (OK however long it is held).
     fn own_hold_menu(self) -> bool {
         false
     }
@@ -320,9 +331,14 @@ pub trait View: Copy {
     /// The knob, +1 per click clockwise.
     fn knob(self, _app: &mut App, _d: i32, _store: &impl ChannelStore) {}
 
-    /// PTT down or up. By default, down transmits from home (KEY-7: from any screen, going home first).
+    /// PTT down or up. By default, down transmits from home (KEY-7: from any screen, going home first); in HF mode,
+    /// on a screen over it (the recent list, the Status page), on HF mode's frequency without going home (HF-23.2:
+    /// home first left HF mode and keyed slot B on PTT B, the Discord report).
     fn ptt(self, app: &mut App, down: bool) {
         if down {
+            if hf::in_hf(app) {
+                return hf::transmit(app);
+            }
             nav::transmit(app);
         }
     }
@@ -427,10 +443,11 @@ impl App {
     pub fn render(&mut self, lcd: &mut impl Panel, live: &LiveAll, dev: &Device, store: &impl ChannelStore) {
         // LINK-19's readback counts the redraws that changed something (what was drawn, as the regions record it).
         let before = (self.drawn.screen, self.drawn.sbar, self.drawn.hash, self.drawn.meter, self.toast.is_some());
+        self.name_scroll.moving = false; // CHANUTF: this frame sets it again if a name is too wide
         self.render_all(lcd, live, dev, store);
         if before != (self.drawn.screen, self.drawn.sbar, self.drawn.hash, self.drawn.meter, self.toast.is_some()) {
             self.frames = self.frames.wrapping_add(1);
-            self.drawn_at = self.now;
+            self.drawn_at = self.now();
         }
     }
 

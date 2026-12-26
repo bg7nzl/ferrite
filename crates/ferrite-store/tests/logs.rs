@@ -4,7 +4,6 @@
 
 use ferrite_app::aprs::AprsCfg;
 use ferrite_app::data::{Contact, Data, Draft, Event, Fix, Message, MsgState, Op, Pos, Src, Station, Sym, Waypoint, WpSrc, AGO_UNKNOWN};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::App;
 use ferrite_core::layout::{EVENT_LOG, WAYPOINTS};
@@ -75,8 +74,11 @@ fn wp(n: u32) -> Waypoint {
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
+}
+
+fn ticks(ms: u64) -> u64 {
+    ms * ferrite_core::utc::TICKS_PER_MS
 }
 
 /// Each event keeps its own read mark across power cycles, newest first (INBOX-7).
@@ -588,7 +590,7 @@ fn messages_read_all_and_delete_all() {
 #[test]
 fn messages_read_from_one_station() {
     let s = mount(SimFlash::new());
-    let entry = |name: &[u8], text: &[u8]| Event { src: Src::Aprs, ago_s: 0, freq: 14_439_000, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) };
+    let entry = |name: &[u8], text: &[u8]| Event { part: 0, src: Src::Aprs, ago_s: 0, freq: 14_439_000, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) };
     for (n, t) in [(&b"VE7GPL-7"[..], &b"one"[..]), (b"VA7IF-7", b"two"), (b"VE7GPL-7", b"three")] {
         s.message_to_us(n, t, b"1", b"");
         s.log(&entry(n, t));
@@ -611,18 +613,18 @@ fn messages_read_from_one_station() {
 /// clock is UTC again.
 #[test]
 fn record_times_are_real_or_unknown() {
-    let a = app();
     let s = mount(SimFlash::new());
-    s.autosave(10_000, &a);
+    s.observe_clock(None, ticks(10_000));
     assert!(s.log(&ev(Src::Pocsag, 1))); // no clock yet
     assert!(s.message_in(true, b"VE3KPW-9", b"no clock", 0));
-    s.autosave(70_000, &a);
+    s.observe_clock(None, ticks(70_000));
     assert_eq!((s.event(0).unwrap().ago_s, s.message(0).unwrap().ago_s), (60, 60));
-    s.set_time(1_800_000_000); // GPS: UTC from here
+    assert!(s.observe_clock(Some(1_800_000_000_000), ticks(70_000))); // GPS: UTC from here
+    assert!(!s.observe_clock(Some(1_800_000_000_000), ticks(70_000)));
     assert_eq!(s.event(0).unwrap().ago_s, 60, "this power-on's record keeps its age when the clock jumps");
     assert!(s.log(&ev(Src::Pocsag, 2)));
     assert!(s.message_in(true, b"VE3KPW-9", b"with clock", 0));
-    s.autosave(100_000, &a);
+    s.observe_clock(Some(1_800_000_030_000), ticks(100_000));
     assert_eq!((s.event(0).unwrap().ago_s, s.event(1).unwrap().ago_s), (30, 90));
     assert_eq!((s.message(0).unwrap().ago_s, s.message(1).unwrap().ago_s), (30, 90));
 
@@ -631,12 +633,13 @@ fn record_times_are_real_or_unknown() {
     assert_eq!((s.event(0).unwrap().ago_s, s.event(1).unwrap().ago_s), (AGO_UNKNOWN, AGO_UNKNOWN));
     assert_eq!((s.message(0).unwrap().ago_s, s.message(1).unwrap().ago_s), (AGO_UNKNOWN, AGO_UNKNOWN));
     // A record stored now, before GPS, has its age.
+    s.observe_clock(None, ticks(0));
     assert!(s.log(&ev(Src::Pocsag, 3)));
-    s.autosave(5_000, &a);
+    s.observe_clock(None, ticks(5_000));
     assert_eq!(s.event(0).unwrap().ago_s, 5);
     // GPS again: the UTC record's age is back (stamped at 1_800_000_000); the old non-UTC one stays unknown;
     // this power-on's keeps its own.
-    s.set_time(1_800_000_500);
+    s.observe_clock(Some(1_800_000_500_000), ticks(5_000));
     assert_eq!(s.event(1).unwrap().ago_s, 500);
     assert_eq!(s.event(2).unwrap().ago_s, AGO_UNKNOWN);
     assert_eq!(s.event(0).unwrap().ago_s, 5);
@@ -667,12 +670,11 @@ fn st(call: &[u8], comment: &[u8], times: u16) -> Station {
 /// list and the reset erase them.
 #[test]
 fn heard_rows_survive_a_restart() {
-    let a = app();
     let s = mount(SimFlash::new());
-    s.set_time(1_800_000_000);
+    s.observe_clock(Some(1_800_000_000_000), ticks(0));
     assert!(s.heard_row(&st(b"VE3KPW-9", b"Mobile", 1)));
     assert!(s.heard_row(&st(b"VA3RTX", b"Home", 4)));
-    s.autosave(30_000, &a);
+    s.observe_clock(Some(1_800_000_030_000), ticks(30_000));
     assert!(s.heard_row(&st(b"VE3KPW-9", b"Moved", 6))); // its newer row
     let s = cycle(s);
     assert_eq!(s.heard_stored(), 3);
@@ -682,7 +684,7 @@ fn heard_rows_survive_a_restart() {
     let want = Station { ago_s: AGO_UNKNOWN, ..st(b"VE3KPW-9", b"Moved", 6) };
     assert!(got[0] == want, "every field back, the via marked used");
     assert_eq!((got[1].call.as_bytes(), got[1].times, got[1].ago_s), (&b"VA3RTX"[..], 4, AGO_UNKNOWN));
-    s.set_time(1_800_000_600);
+    assert!(s.observe_clock(Some(1_800_000_600_000), ticks(60_000)));
     let mut ages = vec![];
     s.heard_rows(50, &mut |x, _| ages.push(x.ago_s));
     assert_eq!(ages, [570, 600], "UTC rows dated once GPS time is back");
@@ -753,7 +755,7 @@ fn the_radio_queue_and_the_mail_badge() {
 fn heard_details_come_from_the_rows() {
     use ferrite_app::radio_data::RadioData;
     let s = FlashStore::mount(SimFlash::new(), RadioData::new());
-    s.set_time(1_800_000_000);
+    s.observe_clock(Some(1_800_000_000_000), 0);
     assert!(s.heard_row(&st(b"VE3KPW-9", b"Mobile", 1)));
     assert!(s.heard_row(&st(b"VA3RTX", b"Home", 4)));
     s.autosave(30_000, &app());
@@ -960,26 +962,27 @@ fn aprs_13_8_message_numbers_go_on_after_power_cycle() {
     assert_eq!(send(&s, b"wrapped", 10), b":VE3KPW-9 :wrapped{1");
 }
 
-/// A long page heard as the radio logs it (DEC-4.5): its first record, then its later parts.
-fn log_long_page(s: &Store, a: &mut App, capcode: u32, text: &[u8]) {
-    use ferrite_core::decoders::{Page, PAGE_TEXT};
-    let mut p = Page { capcode, baud: 1200, function: 3, numeric: false, len: text.len() as u8, text: [0; PAGE_TEXT] };
-    p.text[..text.len()].copy_from_slice(text);
-    let e = a.pager_hit(&p, &ferrite_core::msg::LiveAll::default(), s).expect("shown");
-    assert!(s.log(&e));
-    ferrite_app::pager::log_parts(&e, &p, &mut |c| s.log(c));
+/// A long page logged as the radio stores it (DEC-4.5): its first record, then its later parts.
+fn log_long_page(s: &Store, capcode: u32, text: &[u8]) {
+    use ferrite_app::data::PART_LONG;
+    let head = Event { part: PART_LONG, src: Src::Pocsag, ago_s: 0, freq: 0, slot: 0, unread: true, id: capcode, x: 1200, y: 3, pos: None, name: Buf::new(), text: Buf::from(&text[..64]) };
+    assert!(s.log(&head));
+    for (k, chunk) in text.chunks(64).enumerate().skip(1) {
+        let e = Event { part: k as u8, unread: false, text: Buf::from(chunk), ..head };
+        assert!(s.log(&e));
+    }
 }
 
 /// DEC-4.5: a 240-character page is four records that keep their marks across a power cycle (the flags byte, in
-/// the CRC): the first unread and marked long, three parts read; after a restart the mail badge counts one page,
-/// and its text reads whole. Records without the marks (an event with a position) still read as whole events.
+/// the CRC): the first unread and marked long, three parts read; pages are no longer in the mail badge. Records
+/// without the marks (an event with a position) still read as whole events.
 #[test]
 fn dec_4_5_long_page_stored_as_parts() {
     use ferrite_app::data::PART_LONG;
     let s = mount(SimFlash::new());
     assert!(s.log(&ev(Src::Aprs, 2)));
     let text: Vec<u8> = (0..240usize).map(|i| b'a' + (i % 26) as u8).collect();
-    log_long_page(&s, &mut app(), 1_234_567, &text);
+    log_long_page(&s, 1_234_567, &text);
     let s = cycle(s);
     assert_eq!(s.events(), 5);
     let head = s.event(3).unwrap();
@@ -992,10 +995,7 @@ fn dec_4_5_long_page_stored_as_parts() {
     assert!(old.pos.is_some() && old.part == 0, "a position, no part");
     let mut a = app();
     s.restore(&mut a);
-    assert_eq!(a.badge(), 1, "one unread page");
-    let mut whole = Buf::new();
-    ferrite_app::pager::page_text(&s, 3, &head, &mut whole);
-    assert_eq!(whole.as_bytes(), &text[..]);
+    assert_eq!(a.badge(), 0, "pages aren't in the mail badge");
 }
 
 /// DEC-4.5: when the log wraps, a long page's first record can go (its sector is the oldest) while its later
@@ -1010,7 +1010,7 @@ fn dec_4_5_orphan_parts_after_the_log_wraps() {
     }
     // seq 30, the first sector's last record; its parts 31 and 32 in the next sector
     let text: Vec<u8> = (0..150usize).map(|i| b'A' + (i % 26) as u8).collect();
-    log_long_page(&s, &mut app(), 7_777, &text);
+    log_long_page(&s, 7_777, &text);
     for n in 33..=cap {
         s.log(&ev(Src::Aprs, n)); // seq cap: the first sector again, erased
     }
@@ -1022,4 +1022,135 @@ fn dec_4_5_orphan_parts_after_the_log_wraps() {
     let mut a = app();
     s.restore(&mut a);
     assert_eq!(a.badge(), 0, "no page unread");
+}
+
+/// INBOX-6.1/T7: the raw record layout is unchanged: time at 4..8 little-endian seconds and CLOCK at 125
+/// is 0 for a derived-UTC stamp and 0xFF for a this-boot non-UTC stamp; both read back after a mount.
+#[test]
+fn record_bytes_keep_time_and_clock_semantics() {
+    let s = mount(SimFlash::new());
+    s.observe_clock(None, ticks(2_000));
+    assert!(s.log(&ev(Src::Pocsag, 1)));
+    s.observe_clock(Some(1_800_000_000_123), ticks(3_000));
+    assert!(s.log(&ev(Src::Pocsag, 2)));
+    let raw = |seq: u32| {
+        let mut b = [0u8; 128];
+        let mut f = s.nor();
+        ferrite_store::Nor::read(&mut *f, EVENT_LOG.start + seq * 128, &mut b).unwrap();
+        b
+    };
+    let a = raw(0);
+    let b = raw(1);
+    assert_eq!(u32::from_le_bytes(a[4..8].try_into().unwrap()), 1_790_000_002, "boot timeline stamp");
+    assert_eq!(a[125], 0xFF, "non-UTC CLOCK byte");
+    assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 1_800_000_000, "derived UTC stamp (floor s)");
+    assert_eq!(b[125], 0, "UTC CLOCK byte");
+    // Mount keeps both records and their ages in the new power-on's view.
+    let s = cycle(s);
+    s.observe_clock(Some(1_800_000_010_000), ticks(10_000));
+    assert_eq!(s.event(0).unwrap().ago_s, 10);
+    assert_eq!(s.event(1).unwrap().ago_s, AGO_UNKNOWN, "old boot's non-UTC record has unknown age");
+}
+
+/// T7: deferred jobs carry no time; the Storage task stamps each with the derived view at actual write
+/// execution, not when it was queued.
+#[test]
+fn deferred_jobs_stamp_when_written() {
+    let s = mount(SimFlash::new());
+    s.set_deferred(true);
+    s.observe_clock(Some(1_800_000_000_000), ticks(0));
+    assert!(s.log(&ev(Src::Pocsag, 1)));
+    assert!(s.message_in(true, b"VE3KPW-9", b"late", 0));
+    assert_eq!((s.events(), s.messages()), (0, 0), "still queued");
+    s.observe_clock(Some(1_800_000_100_000), ticks(100_000));
+    while let Some(j) = s.next_job() {
+        assert!(ferrite_store::block(s.run(j)));
+    }
+    assert_eq!((s.events(), s.messages()), (1, 1));
+    s.observe_clock(Some(1_800_000_110_000), ticks(110_000));
+    assert_eq!((s.event(0).unwrap().ago_s, s.message(0).unwrap().ago_s), (10, 10));
+}
+
+/// T7: observing the view every pass (ticks and advancing UTC) does not bump the list version; UTC
+/// becoming known (None -> Some) and an actual record write do.
+#[test]
+fn clock_view_does_not_bump_every_second() {
+    let s = mount(SimFlash::new());
+    let v = s.version();
+    for ms in (0..3_000u64).step_by(100) {
+        assert!(!s.observe_clock(None, ticks(ms)));
+        assert_eq!(s.version(), v, "same unset view at {ms} ms");
+    }
+    assert!(s.observe_clock(Some(1_800_000_000_000), ticks(3_000)));
+    let v = s.version();
+    for ms in (3_100..6_000u64).step_by(100) {
+        assert!(!s.observe_clock(Some(1_800_000_000_000 + (ms - 3_000)), ticks(ms)));
+        assert_eq!(s.version(), v, "same UTC availability at {ms} ms");
+    }
+    assert!(s.log(&ev(Src::Pocsag, 1)));
+    assert_ne!(s.version(), v, "a written record invalidates the lists");
+    let v = s.version();
+    // A manual jump of a whole day (same minute of the day, so the UI's clock_min gate stays put) bumps;
+    // a normal advance after it does not.
+    let jump = 1_800_000_000_000 + 86_400_000;
+    assert!(!s.observe_clock(Some(jump), ticks(6_000)));
+    assert_ne!(s.version(), v, "a discontinuous UTC jump invalidates the derived ages");
+    let v = s.version();
+    assert!(!s.observe_clock(Some(jump + 1_000), ticks(7_000)));
+    assert_eq!(s.version(), v, "a normal advance after the jump does not bump");
+}
+
+/// T7: crossing the 49.7-day u32 millisecond wrap neither pulls UTC back nor resets the boot timeline;
+/// one u64 tick view ages UTC and this-boot non-UTC records together.
+#[test]
+fn clock_ages_do_not_regress_across_u32_wrap() {
+    let s = mount(SimFlash::new());
+    let before = u64::from(u32::MAX) - 5_000;
+    let after = u64::from(u32::MAX) + 5_000;
+    s.observe_clock(None, ticks(before));
+    assert!(s.log(&ev(Src::Pocsag, 1)));
+    s.observe_clock(None, ticks(after));
+    assert!(s.log(&ev(Src::Pocsag, 2)));
+    s.observe_clock(Some(1_800_000_000_000), ticks(before));
+    assert!(s.log(&ev(Src::Pocsag, 3)));
+    s.observe_clock(Some(1_800_000_010_000), ticks(after));
+    assert!(s.log(&ev(Src::Pocsag, 4)));
+    assert_eq!(s.event(0).unwrap().ago_s, 0);
+    assert_eq!(s.event(1).unwrap().ago_s, 10, "UTC age across the u32 ms wrap");
+    assert_eq!(s.event(2).unwrap().ago_s, 0, "boot stamp at the later tick");
+    assert_eq!(s.event(3).unwrap().ago_s, 10, "boot age across the u32 ms wrap");
+    let raw = |seq: u32| {
+        let mut b = [0u8; 128];
+        let mut f = s.nor();
+        ferrite_store::Nor::read(&mut *f, EVENT_LOG.start + seq * 128, &mut b).unwrap();
+        u32::from_le_bytes(b[4..8].try_into().unwrap())
+    };
+    assert_eq!(raw(0) + 10, raw(1), "boot seconds advance monotonically");
+    assert_eq!((raw(2), raw(3)), (1_800_000_000, 1_800_000_010));
+}
+
+/// T7/FR-10: Unset, GPS/derived UTC and a manual jump all replace the store's one view directly; no
+/// independent offset lingers between them.
+#[test]
+fn clock_view_has_no_independent_offset() {
+    let s = mount(SimFlash::new());
+    s.observe_clock(None, ticks(0));
+    assert!(s.log(&ev(Src::Pocsag, 1)));
+    s.observe_clock(Some(1_800_000_000_000), ticks(1_000));
+    assert!(s.log(&ev(Src::Pocsag, 2)));
+    s.observe_clock(Some(1_800_100_000_000), ticks(2_000)); // manual jump
+    assert!(s.log(&ev(Src::Pocsag, 3)));
+    s.observe_clock(Some(1_800_100_020_000), ticks(22_000));
+    assert_eq!(s.event(0).unwrap().ago_s, 20, "the manual UTC is the whole stamp, no old offset");
+    assert_eq!(s.event(1).unwrap().ago_s, 100_020);
+    // Back to unset: stamps return to the boot timeline, not the old UTC offset.
+    s.observe_clock(None, ticks(25_000));
+    assert!(s.log(&ev(Src::Pocsag, 4)));
+    s.observe_clock(None, ticks(30_000));
+    assert_eq!(s.event(0).unwrap().ago_s, 5, "new non-UTC record counts from the boot timeline");
+    assert_eq!(
+        (s.event(1).unwrap().ago_s, s.event(2).unwrap().ago_s, s.event(3).unwrap().ago_s),
+        (AGO_UNKNOWN, AGO_UNKNOWN, 30),
+        "UTC records unknown while unset; this boot's non-UTC record keeps its age"
+    );
 }

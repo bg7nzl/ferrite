@@ -58,7 +58,7 @@ fn working_so50_overhead() {
     assert_eq!(t.app.radio.keyed, Some(crate::sat::SAT_SLOT));
     t.wait(2500);
     let c = sat_cmds(&mut t);
-    assert!(c.contains(&RadioCmd::SatTone { tone: 670, hd: false, power: 0 }), "then the access tone: {c:?} {:?} {:?} {:?}", t.app.radio.keyed, (t.app.sat.arm_until, t.app.now, t.app.sat.sent), t.app.screen());
+    assert!(c.contains(&RadioCmd::SatTone { tone: 670, hd: false, power: 0 }), "then the access tone: {c:?} {:?} {:?} {:?}", t.app.radio.keyed, (t.app.sat.arm_until, t.app.now(), t.app.sat.sent), t.app.screen());
     t.tap(Key::Star);
     assert!(sat_cmds(&mut t).contains(&RadioCmd::SatTone { tone: 670, hd: true, power: 0 }), "* while keyed: half duplex");
     t.app.key_up(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
@@ -483,7 +483,7 @@ fn downlink_retunes_only_past_a_kilohertz() {
             }
         }
         let (_, _, tp, pr) = t.app.sat_cur().expect("the pass");
-        let now = t.app.sat_now().unwrap();
+        let now = (t.app.utc_ms_now().expect("a clock") / 1000) as u32;
         let (want, _) = crate::sat::corrected(&tp, &t.app.sat_data().look(p.sat, now).unwrap_or_default(), &pr);
         assert!(want.abs_diff(last) < crate::sat::DOWN_STEP, "the chip within 1 kHz of Doppler: {want} vs {last}");
     }
@@ -755,4 +755,662 @@ fn remote_ptt_refused_on_the_satellite_screens() {
     assert_eq!(t.app.remote_key(a, crate::remote::BY_CABLE, now, &s), Err("satellites: PTT on the radio"));
     assert!(t.app.radio.keyed.is_none(), "nothing keyed");
     assert!(!sat_cmds(&mut t).iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::SatUp(_))), "nothing transmitted");
+}
+
+/// SAT-10.1, APRS-18 (Discord report, 0.9.14): satellite mode opened with C the active APRS slot: PTT on the pass page
+/// keys the uplink, never opens Send Message.
+#[test]
+fn ptt_on_a_pass_keys_with_c_the_aprs_slot() {
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos + 120);
+    t.app.set_aprs_mode(true);
+    t.app.active = crate::aprs::APRS_SLOT;
+    assert!(t.app.aprs_slot(t.app.active));
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(3000);
+    t.app.sat.cur = Some(p);
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    t.wait(1100);
+    let _ = t.cmds();
+    let s = store();
+    t.app.key_down(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
+    assert!(matches!(t.app.screen(), Screen::Sat(_)), "still on the pass: {:?}", t.app.screen());
+    assert_eq!(t.app.radio.keyed, Some(crate::sat::SAT_SLOT), "the uplink keyed");
+    t.app.key_up(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
+}
+
+/// The App's UTC milliseconds from its one UtcClock at the current tick.
+fn anchored_utc_ms(app: &crate::App) -> u64 {
+    app.utc_at(app.now_tick()).expect("a clock")
+}
+
+/// PM-1/PM-2/PM-5 (audit F-01): a GPS sample's sub-second phase carries through many house steps and second
+/// boundaries; the old whole-second re-anchoring is red against the same `<50 ms` gate.
+#[test]
+fn pre_f01_gps_anchor_preserves_subsecond_phase() {
+    use ferrite_core::utc::GpsTimeSample;
+    let unix = 1_791_383_530u32;
+    let at_ms = 5_300u32; // the sample's second began at this receive tick
+    let mut app = crate::App::new(crate::tests::set());
+    assert!(app.gps_time_sample(GpsTimeSample { utc_ms: u64::from(unix) * 1000, tick: u64::from(at_ms) * 2 }));
+    let mut prev = None;
+    let mut worst = 0u64;
+    for now in (6_000u32..=20_000).step_by(200) {
+        let referenced = u64::from(unix) * 1000 + u64::from(now - at_ms);
+        app.set_now(now);
+        let got = anchored_utc_ms(&app);
+        let err = got.abs_diff(referenced);
+        worst = worst.max(err);
+        assert!(err < 50, "UTC {got} vs {referenced}: {err} ms at {now}");
+        if let Some(p) = prev {
+            assert!(got >= p, "backward at {now}: {p} -> {got}");
+            assert!(got - p <= 250, "a >50 ms jump at {now}: {p} -> {got}");
+        }
+        prev = Some(got);
+    }
+    assert!(worst < 50, "worst error {worst} ms");
+
+    // The old path bound the whole second to the App's current `now`, dropping the sub-second phase: red.
+    let now = 6_000u32;
+    let sec = unix;
+    let referenced = u64::from(unix) * 1000 + u64::from(now - at_ms);
+    let mut coarse = crate::App::new(crate::tests::set());
+    coarse.set_now(now);
+    coarse.sat_clock(Some(sec), true, None);
+    assert!(anchored_utc_ms(&coarse).abs_diff(referenced) >= 50, "the old whole-second anchor must fail the <50 ms gate");
+}
+
+/// PM-1/PM-3 (audit F-01): repeated updates within one UTC second leave the anchor alone; the next second moves it
+/// exactly 1000 ms; GPS sleep carries the last anchor on; an explicit correction is taken.
+#[test]
+fn pre_f01_repeated_updates_do_not_reanchor_or_jump() {
+    let sec = 1_791_383_530u32;
+    let mut app = crate::App::new(crate::tests::set());
+    app.set_now(1_700);
+    app.sat_clock_at(Some((sec, 1_000)), true, None);
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec) * 1000 + 700);
+    // Same second again, even with a different anchor the update says: the anchor does not move.
+    app.set_now(1_800);
+    app.sat_clock_at(Some((sec, 1_400)), true, None);
+    app.set_now(1_999);
+    app.sat_clock_at(Some((sec, 1_900)), true, None);
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec) * 1000 + 999, "same-second updates re-anchored");
+    // The next second advances the anchor exactly 1000 ms.
+    app.set_now(2_700);
+    app.sat_clock_at(Some((sec + 1, 2_000)), true, None);
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec + 1) * 1000 + 700);
+    // A continuous injected sequence: exactly 1000 ms a second, never backward, no jump wider than its step.
+    let mut prev = anchored_utc_ms(&app);
+    for k in 2..=8u32 {
+        let now = 2_700 + (k - 1) * 1_000;
+        app.set_now(now);
+        app.sat_clock_at(Some((sec + k, 2_000 + (k - 1) * 1_000)), true, None);
+        let got = anchored_utc_ms(&app);
+        assert_eq!(got - prev, 1_000, "second {k}: {prev} -> {got}");
+        assert!(got >= prev, "backward at second {k}");
+        prev = got;
+    }
+    // GPS asleep: no update; the last valid anchor keeps running with the monotonic clock (PM-3).
+    app.set_now(12_000);
+    assert_eq!(anchored_utc_ms(&app), prev + (12_000 - 9_700));
+    // An explicit correction (manual reset or a true re-sync) is allowed and is not a backward jump in normal use.
+    app.set_now(13_000);
+    app.sat_clock_at(Some((sec + 40, 13_000)), false, None);
+    assert_eq!(anchored_utc_ms(&app), u64::from(sec + 40) * 1000, "an explicit correction is taken");
+    assert_eq!(app.clock_owner(), ferrite_core::utc::ClockOwner::ManualOverride);
+}
+
+
+/// PIN-11 (ferrite#604): the satellite uplink's own refusal check maps the PIN to Locked too, without changing the
+/// satellite PTT route; nothing keys and no uplink is planned.
+#[test]
+fn pin_refuses_sat_uplink_locked() {
+    use ferrite_core::txplan::Refusal;
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos + 120);
+    t.app.sat.cur = Some(p);
+    let _ = sat_cmds(&mut t);
+    (t.app.set.pin, t.app.set.pin_len, t.app.set.pin_mode) = (1234, 4, 1);
+    t.app.screen = Screen::Pin(crate::screens::pin::Pin::power_on());
+    assert!(t.app.pin_locked());
+    t.app.sat_ptt();
+    assert_eq!(t.app.radio.keyed, None, "nothing keyed behind the PIN");
+    assert!(matches!(t.app.screen(), Screen::TxRefused(r) if r.why == Refusal::Locked), "{:?}", t.app.screen());
+    let c = sat_cmds(&mut t);
+    assert!(!c.iter().any(|c| matches!(c, RadioCmd::Transmit { .. } | RadioCmd::TxPlan { .. })), "{c:?}");
+}
+
+/// SAT-10.1 with another screen over the pass page: PTT still keys the satellite's uplink (SAT_SLOT), with
+/// active A or active C the APRS slot, never opening Send Message or keying a voice slot; the release unkeys
+/// SAT_SLOT and the screen stays up. A remote key-up is still refused as a satellite's PTT.
+#[test]
+fn ptt_on_a_pass_under_another_screen_keys_the_uplink() {
+    for (active, aprs) in [(0u8, false), (crate::aprs::APRS_SLOT, true)] {
+        let p = a_pass(1);
+        let mut t = sat_app(p.aos + 120);
+        if aprs {
+            t.app.set_aprs_mode(true);
+            t.wait(100);
+        }
+        t.app.active = active;
+        if aprs {
+            assert!(t.app.aprs_slot(active), "C is the APRS slot");
+        }
+        t.open(crate::screens::nav::Dest::Satellites);
+        t.wait(3000);
+        t.app.sat.cur = Some(p);
+        t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+        t.wait(1100);
+        let _ = t.cmds();
+        t.app.open(crate::screens::nav::Dest::EventLog);
+        assert!(matches!(t.app.screen(), Screen::Log(_)));
+        let s = store();
+        if active == 0 {
+            let now = t.t;
+            assert_eq!(
+                t.app.remote_key(active, crate::remote::BY_CABLE, now, &s),
+                Err("satellites: PTT on the radio"),
+                "remote PTT refused under the screen too"
+            );
+        }
+        let _ = t.cmds();
+        t.app.key_down(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
+        let c = sat_cmds(&mut t);
+        assert!(matches!(t.app.screen(), Screen::Log(_)), "active {active}: stays on the screen, not Compose/Transmit: {:?}", t.app.screen());
+        assert_eq!(t.app.radio.keyed, Some(crate::sat::SAT_SLOT), "active {active}: the uplink keyed");
+        assert!(c.contains(&RadioCmd::Transmit { slot: crate::sat::SAT_SLOT, on: true }), "{c:?}");
+        assert!(c.iter().any(|c| matches!(c, RadioCmd::TxPlan { .. })), "uplink planned: {c:?}");
+        assert!(
+            !c.iter().any(|c| matches!(c, RadioCmd::Transmit { slot: 0..=2, on: true } | RadioCmd::SatRx(0))),
+            "no voice slot and no downlink stop: {c:?}"
+        );
+        t.app.key_up(Key::Ptt(ferrite_core::keys::PTT_A), t.t + 100, &s);
+        let c = sat_cmds(&mut t);
+        assert!(c.contains(&RadioCmd::Transmit { slot: crate::sat::SAT_SLOT, on: false }), "{c:?}");
+        assert_eq!(t.app.radio.keyed, None);
+        assert!(matches!(t.app.screen(), Screen::Log(_)), "release does not close the screen");
+    }
+}
+
+/// SAT-13/TX-30/TX-50 with another screen over the pass page and C the APRS slot: the covered pass page still
+/// handles the uplink's TX timeout and the Radio task's refusal — unkeying at once while the screen stays up (the
+/// refusal opens TxRefused over it, BACK returns to it); PTT up stays on the screen and never opens Compose.
+#[test]
+fn sat_screen_keeps_keyed_timeout_and_radio_refusal() {
+    use ferrite_core::txplan::Refusal;
+    let p = a_pass(1);
+    let setup = || {
+        let mut t = sat_app(p.aos + 120);
+        t.app.set_aprs_mode(true);
+        t.wait(100);
+        t.app.active = crate::aprs::APRS_SLOT;
+        assert!(t.app.aprs_slot(crate::aprs::APRS_SLOT), "C is the APRS slot");
+        t.open(crate::screens::nav::Dest::Satellites);
+        t.wait(3000);
+        t.app.sat.cur = Some(p);
+        t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+        t.wait(1100);
+        let _ = t.cmds();
+        t.app.open(crate::screens::nav::Dest::EventLog);
+        assert!(matches!(t.app.screen(), Screen::Log(_)));
+        t
+    };
+
+    // TX timeout while the Log stays up: unkey SAT_SLOT, say so, keep the Log.
+    let mut t = setup();
+    let s = store();
+    t.app.key_down(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
+    assert_eq!(t.app.radio.keyed, Some(crate::sat::SAT_SLOT));
+    let _ = t.cmds();
+    t.app.set.tx_timeout = 1; // 30 s
+    t.app.radio.t0 = t.app.now().wrapping_sub(30_000);
+    t.wait(100);
+    let c = sat_cmds(&mut t);
+    assert!(matches!(t.app.screen(), Screen::Log(_)), "timeout keeps the log: {:?}", t.app.screen());
+    assert_eq!(t.app.radio.keyed, None, "timeout unkeyed SAT_SLOT under the screen");
+    assert!(c.contains(&RadioCmd::Transmit { slot: crate::sat::SAT_SLOT, on: false }), "{c:?}");
+    assert!(!c.iter().any(|c| matches!(c, RadioCmd::Transmit { slot: 0..=2, .. })), "no voice slot: {c:?}");
+    assert!(t.app.toast.is_some_and(|x| x.body.as_bytes() == b"release PTT"), "the timeout toast");
+    t.app.key_up(Key::Ptt(ferrite_core::keys::PTT_A), t.t + 100, &s);
+    assert!(matches!(t.app.screen(), Screen::Log(_)), "PTT up leaves the log up");
+    assert_eq!(t.app.radio.keyed, None);
+
+    // The Radio task refused SAT_SLOT while the Log is up: unkey, open TxRefused over the Log, BACK returns.
+    let mut t = setup();
+    let s = store();
+    t.app.key_down(Key::Ptt(ferrite_core::keys::PTT_A), t.t, &s);
+    assert_eq!(t.app.radio.keyed, Some(crate::sat::SAT_SLOT));
+    let _ = t.cmds();
+    t.live.tx.refused = Some(Refusal::Battery);
+    t.live.tx.slot = crate::sat::SAT_SLOT;
+    t.live.tx.refusals = t.app.radio.refusals_seen.wrapping_add(1);
+    t.wait(100);
+    let c = sat_cmds(&mut t);
+    assert_eq!(t.app.radio.keyed, None, "refusal unkeyed SAT_SLOT under the screen");
+    assert!(c.contains(&RadioCmd::Transmit { slot: crate::sat::SAT_SLOT, on: false }), "{c:?}");
+    assert!(
+        !c.iter().any(|c| matches!(c, RadioCmd::Transmit { slot: 0..=2, .. })),
+        "C=APRS was not keyed or opened as Compose: {c:?}"
+    );
+    assert!(matches!(t.app.screen(), Screen::TxRefused(r) if r.slot == crate::sat::SAT_SLOT && r.why == Refusal::Battery), "{:?}", t.app.screen());
+    t.tap(Key::Exit);
+    assert!(matches!(t.app.screen(), Screen::Log(_)), "BACK from TxRefused returns to the log: {:?}", t.app.screen());
+    t.app.key_up(Key::Ptt(ferrite_core::keys::PTT_A), t.t + 100, &s);
+    assert!(matches!(t.app.screen(), Screen::Log(_)), "PTT up leaves the log up: {:?}", t.app.screen());
+}
+
+/// Test-only satellite records (SAT-14.1): the sample's ISS with transponder 4 a receive-only SSTV downlink
+/// (145.800 MHz, the SSTV flag), beside its APRS transponder 3 and voice transponders. `sat::sample()` is untouched.
+fn decode_sats() -> [ferrite_core::sat::Sat; 5] {
+    use ferrite_core::sat::{Kind, Sat, Transponder};
+    let mut s = crate::sat::sample();
+    s[0].tps[4] = Transponder { up: 0, down: 14_580_000, tone: 0, arm: 0, kind: Kind::Beacon };
+    s[0].flags = Sat::SSTV0 << 4;
+    s
+}
+
+fn decode_app(utc: u32) -> T {
+    let mut t = T::new();
+    t.app.set.backlight = 0;
+    t.app.set.extend_tx = true;
+    t.app.radio.tx_built = true;
+    t.app.sat_attach(std::boxed::Box::leak(std::boxed::Box::new(Live::new(crate::sat::SimSats::new(decode_sats())))));
+    t.app.sat_clock(Some(utc), true, Some(HERE));
+    t
+}
+
+/// The test ISS on its pass page, a minute after its rise.
+fn decode_pass() -> T {
+    let p = a_pass(0);
+    let mut t = decode_app(p.aos + 60);
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(3000); // predicted
+    t.app.sat.cur = Some(p);
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    t.wait(1100);
+    t
+}
+
+/// SAT-14.1: the pass page's downlink decoder starts for APRS/SSTV transponders only, holds across PASS/POINT,
+/// stops on another transponder, the pass list and home, and ordinary APRS mode resumes off the satellite.
+#[test]
+fn sat_pass_decoder_lifecycle_and_gates() {
+    use ferrite_core::sat::Decoder;
+    let p = {
+        let mut t = decode_pass();
+        let p = t.app.sat.cur.expect("the pass");
+        // voice transponder: no decoder; APRS mode stays paused on the satellite screen
+        t.app.set.aprs_mode = true;
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), None, "the voice transponder carries none");
+        assert!(!t.app.aprs_decoding() && !t.app.aprs_on(), "SAT-14: APRS mode paused on the satellite screen");
+        assert!(!t.app.sstv_wanted());
+        // APRS transponder 3
+        t.tap(Key::Digit(4));
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), Some(Decoder::Aprs), "the APRS transponder, by its kind");
+        assert!(t.app.sat_aprs() && t.app.aprs_decoding() && !t.app.aprs_on(), "APRS decodes, APRS mode does not run");
+        assert!(!t.app.sstv_wanted());
+        let (_, s, _, pr) = t.app.sat_cur().unwrap();
+        assert_eq!(crate::sat::tp_label(&s, &pr), "APRS");
+        // SSTV transponder 4, by its flag
+        t.tap(Key::Digit(5));
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), Some(Decoder::Sstv), "the SSTV transponder, by its flag");
+        assert!(!t.app.sat_aprs() && !t.app.aprs_decoding());
+        assert!(!t.app.sstv_wanted(), "the UI task has not started the background decoder yet");
+        t.app.sstv_sat_tick(&store());
+        assert!(t.app.sstv_wanted() && t.app.sstv.sat && !t.app.sstv.open, "SSTV's decoder slot, no SSTV screen");
+        let (_, s, _, pr) = t.app.sat_cur().unwrap();
+        assert_eq!(crate::sat::tp_label(&s, &pr), "SSTV", "the pass page names it");
+        // the pointing page keeps the same pass and decoder
+        t.tap(Key::Digit(0));
+        t.wait(200);
+        assert!(matches!(t.app.screen(), Screen::Sat(s) if s.page == 2), "{:?}", t.app.screen());
+        assert_eq!(t.app.sat_decoder(), Some(Decoder::Sstv), "the pointing page keeps it");
+        t.tap(Key::Digit(0));
+        // another transponder stops it
+        t.tap(Key::Digit(1));
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), None, "the voice transponder stops the decoder");
+        t.app.sstv_sat_tick(&store());
+        assert!(!t.app.sstv.sat && !t.app.sstv_wanted());
+        // back to SSTV, then the pass list stops it
+        t.tap(Key::Digit(5));
+        t.wait(200);
+        t.app.sstv_sat_tick(&store());
+        assert!(t.app.sstv.sat && t.app.sstv_wanted());
+        t.tap(Key::Exit);
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), None, "the pass list runs none");
+        t.app.sstv_sat_tick(&store());
+        assert!(!t.app.sstv.sat && !t.app.sstv_wanted());
+        // back to the pass page, then home: stopped, APRS mode resumes
+        t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), Some(Decoder::Sstv));
+        t.app.sstv_sat_tick(&store());
+        assert!(t.app.sstv.sat);
+        t.hold(Key::Exit);
+        t.wait(200);
+        assert_eq!(t.app.sat_decoder(), None, "home");
+        t.app.sstv_sat_tick(&store());
+        assert!(!t.app.sstv.sat && !t.app.sstv_wanted());
+        assert!(t.app.aprs_on() && t.app.aprs_decoding() && !t.app.sat_aprs(), "ordinary APRS resumes on BACK");
+        p
+    };
+    let _ = p;
+}
+
+/// SAT-14.1, PWR-24.4, PIN-11: no downlink decoder in Low Power Mode or behind the power-on PIN, even with the
+/// SSTV transponder's pass page up; the background SSTV request stops too.
+#[test]
+fn sat_decoder_off_in_low_power_and_pin() {
+    use ferrite_core::sat::Decoder;
+    // Low Power Mode
+    let mut t = decode_pass();
+    t.tap(Key::Digit(5));
+    t.wait(200);
+    assert_eq!(t.app.sat_decoder(), Some(Decoder::Sstv));
+    t.app.sstv_sat_tick(&store());
+    assert!(t.app.sstv.sat && t.app.sstv_wanted());
+    t.app.lpm = crate::lpm::LPM_ON;
+    t.app.sat_tick(); // directly, with the pass page and satellite mode still up: the LPM gate alone stops it
+    assert_eq!(t.app.sat_decoder(), None, "Low Power Mode runs no decoder");
+    t.app.sstv_sat_tick(&store());
+    assert!(!t.app.sstv.sat && !t.app.sstv_wanted());
+    t.wait(1100);
+    assert_eq!(t.app.sat_decoder(), None);
+    // PIN: the satellite pass page under a power-on PIN
+    let mut t = decode_pass();
+    let p = t.app.sat.cur.expect("the pass");
+    t.tap(Key::Digit(5));
+    t.wait(200);
+    t.app.sstv_sat_tick(&store());
+    assert_eq!(t.app.sat_decoder(), Some(Decoder::Sstv));
+    assert!(t.app.sstv.sat);
+    (t.app.set.pin, t.app.set.pin_len, t.app.set.pin_mode) = (1234, 4, 1);
+    t.app.back[0] = Some(Screen::Sat(SatScr::pass_of(&p)));
+    t.app.screen = Screen::Pin(crate::screens::pin::Pin::power_on());
+    t.app.sat_tick(); // satellite mode still running, pass page under the PIN: the PIN gate alone stops it
+    assert!(t.app.pin_locked());
+    assert_eq!(t.app.sat_decoder(), None, "nothing decodes behind the power-on PIN");
+    t.app.sstv_sat_tick(&store());
+    assert!(!t.app.sstv.sat && !t.app.sstv_wanted());
+}
+
+/// A store whose picture writes are kept (SSTV-4), every slot blank to start.
+struct Pics {
+    writes: core::cell::RefCell<Vec<(u32, Vec<u8>)>>,
+    rows: core::cell::Cell<u32>,
+}
+
+impl crate::data::Data for Pics {
+    fn data_read(&self, _addr: u32, buf: &mut [u8]) -> bool {
+        buf.fill(0xFF);
+        true
+    }
+    fn picture_write(&self, w: crate::data::DataWrite) -> bool {
+        if let crate::data::DataWrite::Program { addr, len, bytes } = w {
+            self.writes.borrow_mut().push((addr, bytes[..(len as usize).min(bytes.len())].to_vec()));
+        }
+        true
+    }
+    fn picture_row(&self, _addr: u32, _row: &[u8]) -> bool {
+        self.rows.set(self.rows.get() + 1);
+        true
+    }
+    fn picture_erase(&self, _slot: u8) -> bool {
+        true
+    }
+}
+
+struct PicStore(Pics);
+
+impl crate::chan::ChannelStore for PicStore {
+    fn zones(&self) -> crate::chan::ZoneId {
+        store().zones()
+    }
+    fn zone_name(&self, zone: crate::chan::ZoneId) -> Option<crate::chan::Name> {
+        store().zone_name(zone)
+    }
+    fn zone_len(&self, zone: crate::chan::ZoneId) -> u16 {
+        store().zone_len(zone)
+    }
+    fn zone_at(&self, zone: crate::chan::ZoneId, i: u16) -> Option<Channel> {
+        store().zone_at(zone, i)
+    }
+    fn count(&self) -> u16 {
+        store().count()
+    }
+    fn by_number(&self, i: u16) -> Option<Channel> {
+        store().by_number(i)
+    }
+    fn data(&self) -> &dyn crate::data::Data {
+        &self.0
+    }
+}
+
+/// A Robot 36 picture's events as the DSP task hands them over (its lines' pixels don't matter here).
+fn robot36() -> Vec<ferrite_core::sstv::Event> {
+    use ferrite_core::sstv::Event;
+    use ferrite_core::usstv;
+    struct Collect(Vec<Event>);
+    impl usstv::Sink for Collect {
+        fn start(&mut self, m: &'static usstv::Mode) {
+            self.0.push(Event::Start(m.vis));
+        }
+        fn line(&mut self, y: u16, _px: &[u16; ferrite_core::sstv::WIDTH]) {
+            self.0.push(Event::Line(y, 0));
+        }
+        fn end(&mut self, whole: bool) {
+            self.0.push(Event::End(whole));
+        }
+    }
+    struct Card;
+    impl usstv::Picture for Card {
+        fn rgb(&mut self, x: usize, y: usize) -> (u8, u8, u8) {
+            ferrite_core::sstv::test_card(x, y, b"VA7TST\0\0\0\0")
+        }
+    }
+    let mut e = usstv::Encoder::new(usstv::Mode::by_vis(8).unwrap(), 24_000, 8000);
+    let mut audio = std::vec![0i16; 6000];
+    while let Some(s) = e.next(&mut Card) {
+        audio.push(s);
+    }
+    audio.extend([0i16; 6000]);
+    let mut c = Collect(Vec::new());
+    usstv::Decoder::new(24_000).feed(&audio, &mut c);
+    c.0
+}
+
+/// SAT-14.1, SAT-14.2: a picture from the satellite's SSTV transponder goes into RX slot 1 or 2 as one received on
+/// the SSTV screen, its header frequency the listed downlink (145.800 MHz, no Doppler), "Picture saved"; one still
+/// coming in when the pass page closes ends there, saved and marked incomplete (SSTV-2.4).
+#[test]
+fn sat_sstv_picture_lands_in_the_store() {
+    use ferrite_core::sstv::{self, Event, Header};
+    let mut t = decode_pass();
+    t.tap(Key::Digit(5));
+    t.wait(200);
+    let st = PicStore(Pics { writes: core::cell::RefCell::new(Vec::new()), rows: core::cell::Cell::new(0) });
+    t.app.sstv_sat_tick(&st);
+    assert!(t.app.sstv.sat);
+    let ev = robot36();
+    let px = [0u16; sstv::WIDTH];
+    for e in &ev {
+        t.app.sstv_event(*e, &px, &st);
+    }
+    let slot = sstv::FIRST_RX;
+    assert!((sstv::FIRST_RX..sstv::SLOTS).contains(&slot), "only RX slots 1 and 2");
+    {
+        let w = st.0.writes.borrow();
+        let (_, head) = w.iter().find(|(a, _)| *a == sstv::slot_addr(slot)).expect("the header written");
+        let mut b = [0xFFu8; sstv::HEADER_LEN];
+        b[..head.len()].copy_from_slice(head);
+        let h = Header::decode(&b).expect("a received picture's header");
+        assert_eq!((h.vis, h.freq), (8, 14_580_000), "Robot 36, at the downlink as listed");
+        assert_eq!(h.pixels, sstv::PIXEL_RGB332, "received pictures stay RGB332");
+        assert!(st.0.rows.get() >= 240, "its rows: {}", st.0.rows.get());
+        assert!(w.iter().any(|(a, b)| *a == sstv::slot_addr(slot) + 7 && b[0] == 0xFE), "ended whole");
+    }
+    assert!(t.app.toast.is_some_and(|x| x.head.as_bytes() == b"Picture saved"), "the toast");
+    // the next one cut short by leaving the pass page
+    st.0.writes.borrow_mut().clear();
+    let n = ev.iter().position(|e| matches!(e, Event::Line(20, _))).unwrap();
+    for e in &ev[..n] {
+        t.app.sstv_event(*e, &px, &st);
+    }
+    assert!(t.app.sstv.rx.is_some());
+    t.tap(Key::Exit);
+    t.wait(200);
+    t.app.sstv_sat_tick(&st);
+    assert!(t.app.sstv.rx.is_none() && !t.app.sstv_wanted(), "stopped on the pass list");
+    let w = st.0.writes.borrow();
+    let head = w.first().expect("its header").0; // this store reads blank: the same slot again
+    assert!(w.iter().any(|(a, b)| *a == head + 7 && b[0] == 0xFF && b[3] == 20), "saved incomplete, 20 lines: {w:?}");
+}
+
+/// SAT-14.1, SAT-14.2: the SSTV screen opened over a satellite pass page takes the one decoder slot; the
+/// background request gives way without ending the picture or releasing its monitor early, and resumes on return.
+#[test]
+fn sat_sstv_screen_over_pass_does_not_double_open_or_release() {
+    use ferrite_core::sstv::Event;
+    let mut t = decode_pass();
+    t.tap(Key::Digit(5));
+    t.wait(200);
+    let st = PicStore(Pics { writes: core::cell::RefCell::new(Vec::new()), rows: core::cell::Cell::new(0) });
+    t.app.sstv_sat_tick(&st);
+    assert!(t.app.sstv.sat);
+    t.app.monitor &= !1;
+    t.app.sstv_event(Event::Start(8), &[0u16; ferrite_core::sstv::WIDTH], &st);
+    assert!(t.app.sstv.rx.is_some());
+    assert_eq!(t.app.sstv.held, 1, "the picture held the monitor");
+    let _ = t.cmds();
+    t.open(crate::screens::nav::Dest::Sstv);
+    assert!(t.app.sstv.open && matches!(t.app.screen(), Screen::Sstv(_)), "{:?}", t.app.screen());
+    t.app.sstv_sat_tick(&st);
+    assert!(!t.app.sstv.sat, "the manual screen takes the decoder");
+    assert!(t.app.sstv_wanted(), "still one request, not two");
+    assert!(t.app.sstv.rx.is_some(), "the picture in progress is not ended");
+    assert_eq!(t.app.sstv.held, 1, "its monitor is not released early");
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Monitor { on: false, .. })), "no early release command");
+    t.tap(Key::Exit);
+    assert!(!t.app.sstv.open);
+    t.wait(200);
+    assert_eq!(t.app.sat_decoder(), Some(ferrite_core::sat::Decoder::Sstv));
+    t.app.sstv_sat_tick(&st);
+    assert!(t.app.sstv.sat && t.app.sstv_wanted(), "the background decoder resumes after the screen closes");
+}
+
+/// SAT-14.3: APRS heard through a satellite is read as with no callsign set (APRS-8): the station is heard, a
+/// message to us is no inbox message and owes no ack or auto-reply, nothing is digipeated; off the satellite the
+/// same frames are ours as ever.
+#[test]
+fn sat_aprs_frames_are_heard_never_answered() {
+    use crate::aprs_live::uaprs::ax25::{Address, Frame};
+    use crate::aprs_live::{AprsLive, Sending, FRAME_MAX};
+    let mut t = decode_pass();
+    t.app.set_callsign(b"VE3XYZ");
+    t.tap(Key::Digit(4));
+    t.wait(200);
+    assert!(t.app.sat_aprs());
+    assert_eq!(t.app.aprs_rx_call().as_bytes(), b"", "no callsign through the satellite");
+    let mut cfg = crate::aprs::AprsCfg::DEFAULT;
+    cfg.digi = 1; // digipeater on
+    cfg.reply = 1; // auto reply on
+    cfg.reply_text[..2].copy_from_slice(b"OK");
+    // a message to us, with a WIDE1-1 path the digipeater could fill in
+    let mut f = [0u8; FRAME_MAX];
+    let n = Frame::new(Address::from_text(b"VE3KPW-9").unwrap(), Address::from_text(b"APRS").unwrap(), &[Address::from_text(b"WIDE1-1").unwrap()], b":VE3XYZ   :Hi via ISS{12").unwrap().write(&mut f).unwrap();
+    let a = AprsLive::new();
+    let mut out = [0u8; FRAME_MAX];
+    a.tick(9, Sending::All, true, b"", None, &cfg, &mut out); // sending state All, as APRS mode would
+    let rx = a.receive(&f[..n], 100, t.app.aprs_rx_call().as_bytes(), &cfg);
+    assert!(rx.inbound.is_none() && rx.changed && rx.row, "heard in RAM, not an inbox message");
+    assert_eq!(a.stations(), 1, "the station is in the heard list");
+    assert_eq!(a.tick(101, Sending::All, true, b"", None, &cfg, &mut out).len, 0, "no ack, digipeat or reply is owed");
+    assert_eq!(a.reply_now(1000), None, "no auto reply");
+    // a plain status frame with WIDE1-1: no digipeat through the satellite
+    let mut d = [0u8; FRAME_MAX];
+    let dn = Frame::new(Address::from_text(b"VE3OCB-7").unwrap(), Address::from_text(b"APRS").unwrap(), &[Address::from_text(b"WIDE1-1").unwrap()], b">Walking").unwrap().write(&mut d).unwrap();
+    let a = AprsLive::new();
+    let mut out = [0u8; FRAME_MAX];
+    a.tick(9, Sending::All, true, b"", None, &cfg, &mut out);
+    a.receive(&d[..dn], 10, b"", &cfg);
+    assert_eq!(a.tick(10, Sending::All, true, b"", None, &cfg, &mut out).len, 0, "no digipeat through the satellite");
+    // home: the same frames are ours
+    t.hold(Key::Exit);
+    t.wait(200);
+    assert_eq!(t.app.aprs_rx_call(), t.app.aprs_call(), "ours, with its SSID");
+    let b = AprsLive::new();
+    let mut out = [0u8; FRAME_MAX];
+    b.tick(9, Sending::All, true, t.app.aprs_rx_call().as_bytes(), None, &cfg, &mut out);
+    let rx = b.receive(&f[..n], 100, t.app.aprs_rx_call().as_bytes(), &cfg);
+    assert!(rx.inbound.is_some(), "an inbox message off the satellite");
+    assert_eq!(b.tick(101, Sending::All, true, t.app.aprs_rx_call().as_bytes(), None, &cfg, &mut out).what, "Ack", "the ack is owed");
+    assert_eq!(b.reply_now(109), None, "not before its delay");
+    assert_eq!(b.reply_now(110).unwrap().as_bytes(), b"VE3KPW-9", "the auto reply off the satellite");
+    let b = AprsLive::new();
+    let mut out = [0u8; FRAME_MAX];
+    b.tick(9, Sending::All, true, t.app.aprs_rx_call().as_bytes(), None, &cfg, &mut out);
+    b.receive(&d[..dn], 10, t.app.aprs_rx_call().as_bytes(), &cfg);
+    assert_eq!(b.tick(10, Sending::All, true, t.app.aprs_rx_call().as_bytes(), None, &cfg, &mut out).what, "Digipeat", "the digipeat off the satellite");
+}
+
+/// SAT-14.3, KISS-4: KISS and the Heard flash-row persistence are off for satellite APRS frames, and back as ever
+/// off the APRS transponder. The firmware gates its KISS output on `kiss_hears()` and its Heard rows on
+/// `heard_row_stored()` (firmware/src/tasks/aprs.rs).
+#[test]
+fn sat_aprs_gates_kiss_and_heard_rows() {
+    let mut t = decode_pass();
+    // KISS on the cable: its helper hears on ordinary transponders, but no APRS decoder runs while the satellite
+    // screen is open (SAT-14), so no satellite downlink is captured for KISS.
+    t.app.set.kiss_port = 1;
+    t.wait(200);
+    assert!(t.app.kiss_hears(), "KISS hears on an ordinary transponder's helper");
+    assert!(!t.app.aprs_decoding(), "but the ordinary KISS decoder does not run on the satellite screen");
+    t.tap(Key::Digit(5)); // the SSTV transponder
+    t.wait(200);
+    assert!(!t.app.sat_aprs() && t.app.kiss_hears(), "the SSTV transponder's helper");
+    assert!(!t.app.aprs_decoding(), "no APRS decode on an SSTV transponder even with KISS on");
+    t.tap(Key::Digit(4)); // the APRS transponder
+    t.wait(200);
+    assert!(t.app.sat_aprs());
+    assert!(t.app.aprs_decoding(), "the satellite APRS decoder runs");
+    assert!(!t.app.kiss_hears(), "KISS on, but nothing heard through the satellite");
+    assert!(!t.app.heard_row_stored(), "a satellite Heard row stays in RAM");
+    t.tap(Key::Digit(1)); // voice
+    t.wait(200);
+    assert!(!t.app.sat_aprs());
+    assert!(t.app.kiss_hears(), "the voice transponder: KISS hears as ever");
+    assert!(!t.app.aprs_decoding(), "but the ordinary decoder stays off on the satellite screen");
+    assert!(t.app.heard_row_stored(), "ordinary Heard rows are stored");
+    t.tap(Key::Digit(4));
+    t.wait(200);
+    assert!(t.app.sat_aprs() && t.app.aprs_decoding() && !t.app.kiss_hears() && !t.app.heard_row_stored());
+    t.hold(Key::Exit);
+    t.wait(200);
+    assert!(!t.app.sat_aprs());
+    assert!(t.app.aprs_decoding() && t.app.kiss_hears() && t.app.heard_row_stored(), "home: ordinary KISS decoding resumes");
+    // APRS-22's flagged active slot is the same ordinary source: off on the satellite screen, back at home
+    t.app.set.kiss_port = 0;
+    let mut ch = crate::chan::channel(5, crate::chan::NO_ZONE, ferrite_core::freq::mhz(144) + 39_000, "APRS", crate::slot::DEFAULT_CFG);
+    ch.flags |= crate::chan::FLAG_APRS;
+    t.app.slots[0].ch = Some(ch);
+    t.app.slots[0].vfo_mode = false;
+    t.app.active = 0;
+    let p = t.app.sat.cur.expect("the pass");
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    t.wait(200);
+    t.tap(Key::Digit(1)); // the voice transponder
+    t.wait(200);
+    assert!(t.app.aprs_flag_decode(), "the flagged active slot asks for APRS decoding");
+    assert!(!t.app.aprs_decoding(), "the ordinary flagged-slot decoder is off on the satellite screen");
+    t.tap(Key::Digit(4));
+    t.wait(200);
+    assert!(t.app.sat_aprs() && t.app.aprs_decoding(), "the satellite APRS transponder is the one exception");
+    t.hold(Key::Exit);
+    t.wait(200);
+    assert!(t.app.aprs_decoding() && !t.app.sat_aprs(), "home: the flagged active slot decodes as before");
 }

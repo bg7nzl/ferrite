@@ -45,9 +45,23 @@ pub trait Panel {
     fn offscreen(&self) -> bool {
         false
     }
+    /// Clips drawing to the box x0..x1 by y0..y1 (half open), for a region nested in a band: returns the clip to
+    /// give back with [`Panel::restore_clip`]. Panels without a band ignore it.
+    #[inline(always)]
+    fn clip(&mut self, _x0: i32, _x1: i32, _y0: i32, _y1: i32) -> (i32, i32, i32, i32) {
+        (0, W, 0, H)
+    }
+    /// Gives back the clip [`Panel::clip`] returned.
+    #[inline(always)]
+    fn restore_clip(&mut self, _c: (i32, i32, i32, i32)) {}
     /// A canvas recording its drawing to replay into each band (DISP-29): the drawing primitives go there instead.
     #[inline(always)]
     fn rec(&mut self) -> Option<&mut dyn crate::canvas::Record> {
         None
     }
+    /// A long draw that returns to the UI loop between its pages says so at every page boundary (the APRS map):
+    /// the radio feeds its watchdog here, so a page that computes for a long time without writing pixels cannot
+    /// reset it. Panels without a watchdog do nothing.
+    #[inline(always)]
+    fn keep_alive(&self) {}
 }

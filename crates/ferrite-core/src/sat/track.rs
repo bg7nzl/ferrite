@@ -150,6 +150,9 @@ impl<S: SatSource, T: TrackStore> SatData for Tracks<S, T> {
         let i = (0..self.store.passes()).find(|&i| self.store.pass(i).is_some_and(|p| p.sat == sat && t + STEP_S >= p.aos && t < p.los() + STEP_S))?;
         look_at(&self.store, i, t)
     }
+    fn tick_now(&self) -> Option<u32> {
+        self.now
+    }
     fn tick(&mut self, now: Option<u32>, _obs: Option<Observer>, _open: bool, _budget: u32) {
         self.now = now;
         if let (Some(a), Some(t)) = (self.alarm, now) {

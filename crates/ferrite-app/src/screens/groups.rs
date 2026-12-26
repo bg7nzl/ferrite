@@ -90,6 +90,7 @@ const G2: [Entry; 6] = [
     Entry(concat!("Local zone|50 km|", txtc!("A zone of the channels within this range of you, nearest first. Needs a GPS fix or the fixed position (0 6 9)."))),
     Entry(concat!("FM broadcast||", txtc!("Step, AGC, radio monitor, sleep timer."))),
 ];
+#[cfg(feature = "acars")]
 const G3: [Entry; 8] = [
     Entry(concat!("Band scope|60 bars|", txtc!("Bars, step, speed, trigger, waterfall."))),
     Entry(concat!("Frequency counter||", txtc!("Find a nearby transmitter's frequency."))),
@@ -100,17 +101,23 @@ const G3: [Entry; 8] = [
     Entry(concat!("SSTV||", txtc!("Receive and send pictures."))),
     Entry(concat!("ACARS||", txtc!("Aircraft data messages (on trial)."))),
 ];
-const G4: [Entry; 5] = [
-    Entry(concat!("Event log||", txtc!("Every decode and alert."))),
-    Entry(concat!("POCSAG|439.9875|", txtc!("Pager frequency and capcode filter."))),
-    Entry(concat!("DTMF decode|On|", txtc!("DTMF digits heard, on the slot's card."))),
-    Entry(concat!("Popups|On|", txtc!("A 3 s toast for each decode."))),
-    Entry(concat!("Weather alerts|On|", txtc!("SAME and your location codes."))),
+#[cfg(not(feature = "acars"))]
+const G3: [Entry; 7] = [
+    Entry(concat!("Band scope|60 bars|", txtc!("Bars, step, speed, trigger, waterfall."))),
+    Entry(concat!("Frequency counter||", txtc!("Find a nearby transmitter's frequency."))),
+    Entry(concat!("HF mode||", txtc!("Below 64 MHz. Everything else pauses."))),
+    Entry(concat!("Crossband repeater||", txtc!("Repeat one slot's band on another's."))),
+    Entry(concat!("Tone search||", txtc!("Find the CTCSS or DCS in use."))),
+    Entry(concat!("Satellites||", txtc!("Passes, pointing and Doppler for FM satellites."))),
+    Entry(concat!("SSTV||", txtc!("Receive and send pictures."))),
+];
+const G4: [Entry; 1] = [
+    Entry(concat!("FTX||", txtc!("FTX monitor (PoC)."))),
 ];
 const G5: [Entry; 9] = [
     Entry(concat!("Heard||", txtc!("Stations heard, newest first."))),
     Entry(concat!("Messages||", txtc!("Messages sent to you and by you."))),
-    Entry(concat!("APRS mode|Off|", txtc!("Off, Tracker (beacons only), On, KISS or Pager."))),
+    Entry(concat!("APRS mode|Off|", txtc!("Off, Tracker (beacons only), On or KISS."))),
     Entry(concat!("Frequency|144.390|", txtc!("OK types it; # the region's."))),
     Entry(concat!("My station|SSID 9|", txtc!("SSID, symbol, comment, position."))),
     Entry(concat!("Beacon|Off|", txtc!("When to beacon: manual, timed, smart."))),
@@ -165,10 +172,10 @@ const G9: [Entry; 9] = [
 /// The nine groups' items (MENU 0 1 to MENU 0 9).
 pub(crate) const GROUP_ITEMS: [&[Entry]; 9] = [&G1, &G2, &G3, &G4, &G5, &G6, &G7, &G8, &G9];
 /// Short names for the status bar (up to 10 characters).
-const SHORT: [&str; 9] = ["Scan", "Channels", "Tools", "Decoders", "APRS", "GPS", "Display", "Transmit", "System"];
+const SHORT: [&str; 9] = ["Scan", "Channels", "Tools", "FTX", "APRS", "GPS", "Display", "Transmit", "System"];
 
 /// The third-level lists, by group and item.
-pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
+pub(crate) const SUBS: [((u8, u8), &[Entry]); 21] = [
     ((1, 6), &[
         Entry(concat!("Pause time|1 min|", txtc!("# on home pauses watch this long."))),
         Entry(concat!("Direction|Up|", txtc!("Scan up or down."))),
@@ -188,18 +195,6 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Trigger|Off|", txtc!("Over the line: monitor or log."))),
         Entry(concat!("Waterfall row|On|", txtc!("History under the scope."))),
         Entry(concat!("Open band scope||", txtc!("Sweep around the active slot. Home: hold 1."))),
-    ]),
-    ((4, 2), &[
-        Entry(concat!("Pages||", txtc!("Pages heard, newest first."))),
-        Entry(concat!("Decode|Off|", txtc!("Pager mode: takes slot C from APRS."))),
-        Entry(concat!("Frequency|439.9875|", txtc!("The pager channel, any baud; OK types it."))),
-        Entry(concat!("Capcode filter|None|", txtc!("Only this capcode: OK types it, # clears it."))),
-        Entry(concat!("Speed|1200|", txtc!("The channel's baud: ham paging is 1200."))),
-        Entry(concat!("Named only|Off|", txtc!("Only pages from capcodes with a name."))),
-    ]),
-    ((4, 5), &[
-        Entry(concat!("SAME|On|", txtc!("Decode weather alerts."))),
-        Entry(concat!("Location codes|None|", txtc!("Up to 8 FIPS or CLC codes."))),
     ]),
     ((5, 5), &[
         Entry(concat!("SSID|7 Handheld|", txtc!("0-15 after your callsign."))),
@@ -294,7 +289,7 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Shortcuts||", txtc!("What holding each digit on home does."))),
     ]),
     ((9, 2), &[
-        Entry(concat!("Bluetooth|Off|", txtc!("The Bluetooth link to Ferrite Console."))),
+        Entry(concat!("Bluetooth|Off|", txtc!("The Bluetooth link to Cementite Console."))),
         Entry(concat!("Link status||", txtc!("Cable and Bluetooth now."))),
         Entry(concat!("Cable port|Auto|", txtc!("Auto, link or terminal; KISS is 0 5 8."))),
     ]),
@@ -312,7 +307,8 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Calibration||", txtc!("The factory calibration, read only."))),
         Entry(concat!("Terminal colour|Off|", txtc!("ANSI colour on the cable terminal."))),
         Entry(concat!("MCU clock|Dynamic|", txtc!("Fast only while needed, or always."))),
-        // TERM-28: the cable log is in bench builds only; last, so the items above keep their numbers.
+        Entry(concat!("Event log||", txtc!("Every decode and alert."))),
+        // TERM-28: Cable log is bench builds only; after Event log, so the items above keep their numbers.
         #[cfg(feature = "bench")]
         Entry(concat!("Cable log|Off|", txtc!("Plain log on the cable at power on."))),
     ]),
@@ -390,7 +386,6 @@ pub(crate) fn items(g: u8, sub: u8) -> &'static [Entry] {
 /// Why an item can't be used here, if it can't (MENU-14).
 pub(crate) fn greyed(app: &App, p: &[u8]) -> Option<&'static str> {
     match p {
-        [4, 5, ..] if !app.set.wx_region() => Some("US/CA only"), // WX-3
         [5, 6, 1] if app.set.kiss_on() => app.kiss_holds_aprs(), // KISS-10 (0 5 3 stays open: it turns KISS off)
         [8, 8, 5] if !app.radio.tx_built => Some("not in this build"), // TX-48
         [8, 8, 5] if app.remote_in => Some("on the radio only"), // TX-48: never the link's (LINK-19)
@@ -497,7 +492,7 @@ pub(crate) fn all_values() -> std::vec::Vec<([u8; 3], std::vec::Vec<std::string:
 /// that change only on the radio: PIN, region, Extend TX), and for most of them all the menu needs. A new
 /// setting is one row here (and its field, default and place in `persist.rs`).
 #[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
-static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
+static SETTINGS: [Setting; 94 + cfg!(feature = "bench") as usize] = [
     field!([1, 1, 0], special),
     field!([1, 2, 0], special),
     field!([1, 3, 0], scan_prio: u8, Kind::Round(SCAN_PRIOS, prio_text), Nothing),
@@ -516,14 +511,6 @@ static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
     field!([3, 1, 3], special),
     field!([3, 1, 4], scope_trig: u8, Kind::Pick(&SCOPE_TRIGGERS), Nothing),
     field!([3, 1, 5], scope_wf: bool, Kind::Flip(&ON_OFF), Nothing),
-    field!([4, 2, 2], special), // DEC-20: Decode is Pager mode
-    field!([4, 2, 3], special),
-    field!([4, 2, 4], special),
-    field!([4, 2, 5], pocsag_fast: u8, Kind::Pick(&crate::settings::PAGER_SPEEDS), Nothing), // DEC-23
-    field!([4, 2, 6], pocsag_named: bool, Kind::Flip(&ON_OFF), Nothing), // DEC-24.2
-    field!([4, 3, 0], dtmf_rx: bool, Kind::Flip(&ON_OFF), Nothing), // DEC-6
-    field!([4, 4, 0], popups: bool, Kind::Flip(&ON_OFF), Nothing),
-    field!([4, 5, 1], same: bool, Kind::Flip(&ON_OFF), Nothing),
     field!([5, 3, 0], special),
     field!([5, 4, 0], special), // MENU-31: typed as a frequency
     field!([5, 5, 1], special), // APRS-30
@@ -611,7 +598,7 @@ static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
     field!([9, 9, 3], term_colour: bool, Kind::Flip(&ON_OFF), Nothing),
     field!([9, 9, 4], mcu_fixed: bool, Kind::Flip(&["Dynamic", "Fixed"]), Nothing), // PWR-26.5
     #[cfg(feature = "bench")]
-    field!([9, 9, 5], cable_log: bool, Kind::Flip(&ON_OFF), Nothing), // TERM-28: bench builds only
+    field!([9, 9, 6], cable_log: bool, Kind::Flip(&ON_OFF), Nothing), // TERM-28: bench builds only
 ];
 
 fn row(p: &[u8]) -> Option<&'static Setting> {
@@ -770,15 +757,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
                 b.set(b"None");
             }
             s.fixed_on
-        }
-        [4, 5, 2] => {
-            let n = s.same_codes.iter().filter(|&&c| c != 0).count();
-            if n == 0 {
-                b.set(b"None");
-            } else {
-                let _ = ufmt::uwrite!(b, "{} code{}", n, if n == 1 { "" } else { "s" });
-            }
-            n != 0
         }
         [6, 6] => {
             pick(b, &CLOCKS, s.clock);
@@ -954,7 +932,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
         [8, 2] => return wired(app, dev, &[8, 2, 1], b),
         // MENU-12.1 (ferrite#135): these showed the table's text whatever the setting
         [3, 1] => return wired(app, dev, &[3, 1, 1], b),
-        [4, 5] => return wired(app, dev, &[4, 5, 1], b),
         [7, 1] => return wired(app, dev, &[7, 1, 1], b), // DISP-18.2: the row shows the theme
         [7, 3] => return wired(app, dev, &[7, 3, 1], b),
         [7, 5] => return wired(app, dev, &[7, 5, 1], b),
@@ -973,38 +950,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
                 secs(b, t, "Off");
             }
             s.auto_lock != 0
-        }
-        // 0 4 2 (DEC-4, DEC-18): the row in the group shows the frequency while decoding, else Off.
-        [4, 2] => {
-            if s.pocsag_on {
-                b.set(crate::slot::mhz3(s.pocsag_freq).as_bytes());
-            } else {
-                b.set(b"Off");
-            }
-            s.pocsag_on
-        }
-        [4, 2, 1] => {
-            // DEC-22: the unread pages
-            if app.pages_unread > 0 {
-                let _ = uwrite!(b, "{} new", app.pages_unread);
-            }
-            false
-        }
-        [4, 2, 2] => {
-            pick(b, &ON_OFF, s.pocsag_on as u8);
-            s.pocsag_on
-        }
-        [4, 2, 3] => {
-            b.set(crate::slot::mhz3(s.pocsag_freq).as_bytes());
-            s.pocsag_freq != Settings::DEFAULT.pocsag_freq
-        }
-        [4, 2, 4] => {
-            if s.pocsag_cap == 0 {
-                b.set(b"None");
-            } else {
-                let _ = uwrite!(b, "{}", s.pocsag_cap);
-            }
-            s.pocsag_cap != 0
         }
         [9, 2] => {
             b.set(if dev.bt { b"BT connected".as_slice() } else if s.bt { b"BT on" } else { b"BT off" });
@@ -1142,12 +1087,6 @@ pub(crate) fn change(app: &mut App, p: &[u8], d: i32) -> bool {
         [5, 9, 5] => app.edit_aprs(d, |c, d| c.fx25 = crate::aprs::FX25_CHECKS[cycle(c.fx25_index(), d, crate::aprs::FX25_CHECKS.len()) as usize]),
         // APRS-57: the knob turns auto reply on and off; OK opens its page
         [5, 9, 9] => app.edit_aprs(d, |c, _| c.reply ^= 1),
-        // 6.25 kHz steps across the VHF and UHF pager bands.
-        [4, 2, 2] => app.set_pager(!app.set.pocsag_on), // DEC-20
-        [4, 2, 3] => {
-            s.pocsag_freq = (s.pocsag_freq as i64 + d as i64 * 625).clamp(13_600_000, 52_000_000) as ferrite_core::freq::Freq10;
-            app.pager_retune();
-        }
         [7, 4, 2] => *s.brightness_mut() = (s.brightness() as i32 + d).clamp(1, 10) as u8, // DISP-16, DISP-23
         [8, 2] => return change(app, &[8, 2, 1], d),
         // VOX-10: CW ID needs a callsign
@@ -1233,12 +1172,6 @@ pub(crate) fn reset(app: &mut App, p: &[u8]) {
         [5, 9, 4] => app.edit_aprs(0, |c, _| c.tx_level = 1),
         [5, 9, 5] => app.edit_aprs(0, |c, _| c.fx25 = crate::aprs::FX25_DEFAULT),
         [5, 9, 9] => app.edit_aprs(0, |c, _| c.reply &= !1), // APRS-57: off, the rest kept
-        [4, 2, 2] => app.set_pager(false),
-        [4, 2, 3] => {
-            s.pocsag_freq = d.pocsag_freq;
-            app.pager_retune();
-        }
-        [4, 2, 4] => s.pocsag_cap = d.pocsag_cap,
         // # forgets the custom path; a path set to it goes back to the default (APRS-26)
         [5, 9, 2] => app.edit_aprs(0, |c, _| {
             if c.path == crate::aprs::PATH_CUSTOM {
@@ -1472,7 +1405,7 @@ impl Group {
                             let _ = uwrite!(v, "{} skipped", n);
                         }
                     },
-                    [4, 1] if app.log_unread > 0 => {
+                    [9, 9, 5] if app.log_unread > 0 => {
                         let _ = uwrite!(v, "{} new", app.log_unread);
                     }
                     [5, 5] => v.set(b"no callsign"),
@@ -1551,15 +1484,7 @@ pub(crate) fn open_path(app: &mut App, p: &[u8], name: &str, ok: bool) {
             app.text = Buf::from(app.set.pon_text.as_bytes());
             app.open(Dest::Text(super::text::TextFor::PowerOn));
         }
-        // OK types the capcode (DEC-4), the clock (GPS-23) or the custom path (APRS-26); the knob still
-        // changes 0 6 6's format.
-        [4, 2, 4] => {
-            app.text = Buf::new();
-            if app.set.pocsag_cap != 0 {
-                let _ = uwrite!(app.text, "{}", app.set.pocsag_cap);
-            }
-            app.open(Dest::Text(super::text::TextFor::Capcode));
-        }
+        // OK types the clock (GPS-23) or the custom path (APRS-26); the knob still changes 0 6 6's format.
         [6, 6] if ok => {
             app.text = Buf::new();
             app.open(Dest::Text(super::text::TextFor::Clock));
@@ -1575,7 +1500,6 @@ pub(crate) fn open_path(app: &mut App, p: &[u8], name: &str, ok: bool) {
         }
         // MENU-31: a frequency setting opens the frequency entry box; the knob still steps it.
         [5, 4] => super::entry::open_setting(app, super::entry::FreqSet::Aprs),
-        [4, 2, 3] => super::entry::open_setting(app, super::entry::FreqSet::Pager),
         _ => {
             if let Some(d) = nav::menu0(p) {
                 app.open(d);

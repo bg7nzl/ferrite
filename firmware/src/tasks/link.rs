@@ -67,6 +67,10 @@ impl Port {
         let mut got = false;
         while self.rx.room() > 0 {
             let Some(c) = uart::getc(self.uart) else { break };
+            if c == 0 {
+                // FR-2: carry the ISR's T2 with the `0x00` into the UI input ring (in byte order).
+                uart::relay_frame_marker(self.uart);
+            }
             self.flow.got(c);
             self.rx.put(c);
             got = true;
@@ -76,21 +80,28 @@ impl Port {
             self.flow.link();
         } else if !self.may_send() {
             // TX-43: flow control waits too; the receive rings still fill as before.
-        } else if let Some(b) = self.flow.step(waiting) {
-            self.write_now(b);
+        } else {
+            // SAFE-8.7: if the control byte doesn't go, put Flow back and try the same event next turn
+            let was = self.flow;
+            if let Some(b) = self.flow.step(waiting) {
+                if !self.write_now(b) {
+                    self.flow = was;
+                }
+            }
         }
         got
     }
 
     /// One byte of its own (XON, XOFF) straight to the port, never into the middle of one the transmit interrupt
-    /// is writing: it holds the interrupt for that byte.
-    fn write_now(&mut self, b: u8) {
+    /// is writing: it holds the interrupt for that byte. True when the port took it.
+    fn write_now(&mut self, b: u8) -> bool {
         if self.cable {
             uart::tx_hold(self.uart, uart::HOLD_LINK, true);
-            uart::write(self.uart, &[b]);
+            let sent = uart::write(self.uart, &[b]) == 1;
             uart::tx_hold(self.uart, uart::HOLD_LINK, false);
+            sent
         } else {
-            uart::write(self.uart, &[b]);
+            uart::write(self.uart, &[b]) == 1
         }
     }
 
@@ -121,11 +132,16 @@ impl Port {
             if !self.may_send() || !self.cable && !uart::tx_free(self.uart) {
                 break;
             }
-            let Some(b) = self.tx.get() else { break };
-            uart::write(self.uart, &[b]);
+            let Some(b) = self.tx.peek() else { break };
+            // SAFE-8.7: wait for the port first; take the byte out only once it is accepted. A failed write leaves
+            // it (and later bytes) in the queue for the next turn, and never counts as sent.
+            if uart::write(self.uart, &[b]) != 1 {
+                break;
+            }
+            let _ = self.tx.get();
             n += 1;
         }
-        if !self.cable {
+        if !self.cable && n > 0 {
             self.pacer.sent(pace, n, now);
         }
         if n > 0 && self.tx.count() == 0 {
@@ -147,6 +163,7 @@ fn bt_power(on: bool) {
         uart::deinit(UART_BT);
         BT_PWR.write(false);
         BT_IN.clear();
+        uart::clear_frame_t2(UART_BT);
         BT_OUT.clear();
     }
 }

@@ -52,11 +52,8 @@ pub fn key(c: &RadioCmd) -> Option<u16> {
         RadioCmd::ScopeCfg { .. } => 12,
         RadioCmd::SweepHold => 13,
         RadioCmd::Lease => 14,
-        RadioCmd::Same(_) => 15,
         RadioCmd::AprsSlot(_) => 16,
-        RadioCmd::DtmfRx(_) => 17,
         RadioCmd::SlotOff(_) => 18,
-        RadioCmd::Pager(_) => 19,
         RadioCmd::TuneSlot { slot, .. } => 0x100 | slot as u16,
         RadioCmd::SlotParam { slot, param, .. } => 0x200 | (slot as u16) << 5 | param as u16,
         _ => return None,
@@ -219,10 +216,7 @@ mod tests {
             RadioCmd::Mute(1),
             RadioCmd::BcastSlot(Some(1)),
             RadioCmd::ScopeCfg { bars: 1, dwell: 1, strip: true },
-            RadioCmd::Same(true),
             RadioCmd::AprsSlot(1),
-            RadioCmd::DtmfRx(true),
-            RadioCmd::Pager(1200),
             RadioCmd::TuneSlot { slot: 1, freq: 1 },
             RadioCmd::SlotParam { slot: 1, param: Param::Power, value: 1 },
         ];
@@ -236,14 +230,31 @@ mod tests {
         assert_eq!(class(&RadioCmd::Chime { sound: 0, level: 0 }), Class::Drop);
         assert_eq!(class(&RadioCmd::BootSound { at: 0 }), Class::Drop);
         // All of them queue side by side; a second round replaces each in place of none.
-        let mut r = CmdRing::<17>::default();
-        for c in settings {
-            assert_eq!(r.push(c), None);
+        let mut r = CmdRing::<16>::default();
+        for c in &settings {
+            assert_eq!(r.push(*c), None);
         }
-        assert_eq!(r.len(), 17);
+        assert_eq!(r.len(), settings.len());
         assert_eq!(r.push(RadioCmd::Squelch(5)), None, "replaced its own kind, so room was made");
-        assert_eq!(r.len(), 17);
+        assert_eq!(r.len(), settings.len());
         assert_eq!(drain(&mut r).last(), Some(&RadioCmd::Squelch(5)));
+    }
+
+    /// The satellite pulsed carrier is a Keep command with no merge key: a stop can never be dropped ahead of
+    /// other kinds or replace a waiting carrier (or be replaced by a new start). Also the size budget holds.
+    #[test]
+    fn sat_carrier_keep_and_no_key() {
+        let start = RadioCmd::SatCarrier { audio_hz: 1000, power: 1, on_ms: 500, tone: 2 };
+        let stop = RadioCmd::SatCarrier { audio_hz: 0, power: 0, on_ms: 0, tone: 0 };
+        assert_eq!(class(&start), Class::Keep);
+        assert_eq!(key(&start), None);
+        assert_eq!(class(&stop), Class::Keep);
+        assert_eq!(key(&stop), None);
+        assert!(core::mem::size_of::<RadioCmd>() <= 8);
+        let mut r = CmdRing::<8>::new();
+        r.push(start);
+        r.push(stop);
+        assert_eq!(drain(&mut r), [start, stop], "carrier and stop stay in order, neither merged");
     }
 
     /// MODE-6.3: a ring full of Keep commands drops the oldest; an empty one pops nothing.

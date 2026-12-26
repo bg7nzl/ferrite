@@ -12,7 +12,7 @@ fn mdiv(t: ferrite_core::clocktree::Tree) -> u32 {
 const MDIV_MASK: u32 = 7 << 3;
 
 pub fn spi2_init() {
-    modify(CRM_APB1EN, 0, CRM_APB1_SPI2);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_SPI2);
     wr(SPI2 + SPI_CTRL1, 0);
     pin(GPIOB, 13).output(false, Mode::AfPp);
     pin(GPIOB, 14).config(Mode::InPu);

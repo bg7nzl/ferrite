@@ -773,7 +773,7 @@ const Ferrite = (() => {
       }, 5);
     }
     uiPages() {
-      const bar = `bar lock=0 scan=0 watch=0 inbox=0 alert=0 gps=- bt=1 battery=80 low=0 cutoff=0 clock=12:34 utc=0`;
+      const bar = `bar lock=0 scan=0 watch=0 inbox=0 gps=- bt=1 battery=80 low=0 cutoff=0 clock=12:34 utc=0`;
       let t;
       if (this.screen === "Home") {
         t = [`screen Home "Home" title=""`, `state frame=1 ago=0 dark=0 locked=0 active=A keyed=${this.keyed ? "A" : "-"} remote=${this.keyed ? 1 : 0}`, bar,

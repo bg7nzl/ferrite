@@ -35,6 +35,11 @@ SLOW_CALLS = {
     "Radio>::own_step": "chip owner table: a decoder's claim or release, once a tick (TX-49.2)",
     "Radio>::tx_take": "chip owner table: a key-up takes its chip, once per key-up (TX-49.2)",
     "Radio>::tx_release": "chip owner table: transmit lets go, once per unkey (TX-49.2)",
+    "esftx::search::Receiver>::reset": "FT8/FT4 stream receiver reset: once when the slot is installed or retuned",
+    "esftx::search::Receiver>::init_in_place": "FT8/FT4 stream receiver install: once when the slot is taken",
+    "esftx::narrow::NarrowReceiver>::reset": "FT8/FT4 narrow receiver reset: once when the slot is installed, retuned, or handed back",
+    "esftx::narrow::NarrowReceiver>::init_in_place": "FT8/FT4 narrow receiver install: once when the slot is taken",
+    "esftx::narrow::Channel>::new": "FT8/FT4 narrow channel setup: once when the narrow receiver is installed",
 }
 # Slow tables that interrupt context reads on purpose: none of them per sample or per tick. Each entry is (regex,
 # (min, max) size or None, reason). The regex is matched against the reading function and the functions inlined at
@@ -45,7 +50,6 @@ SLOW_TABLES = [
     (r">::end_tone(_heard)?\b", None, "the end tone's step list: once per unkey (on air, then heard on the radio, TONE-8.1)"),
     (r"ferrite_core::txplan::", None, "the transmit plan's band tables: once per key-up"),
     (r"uafsk::fsk::Fsk<.*>::new\b", None, "the AFSK demodulator's set-up: once when a decoder starts"),
-    (r"upocsag::demod::Receiver.*>::(new|batch)\b", None, "POCSAG set-up, and the baud of a batch: once per batch"),
     (r"radio::start_chips", None, "BK4829 start-up registers (bk4829's init): once at power-on"),
     # The Radio task's own body is its start-up (the Radio struct's first state) and the wait loop; the per-tick work
     # is in Radio::tick / cmd / run, checked like everything else. Small tables only: a large one is a real table.
@@ -60,7 +64,7 @@ SLOW_TABLES = [
 # (the side PTT bit and its length) read as a .slow_rodata address once the txeq merge grew that part, a false slow
 # table; txtest's pulse-shape taps, a false pointer into .slow_text. Nov 25, 2026: the SSTV test card's glyph rows,
 # a false 2 KB slow table once ACARS's receiver moved the layout.
-NUMBER_TABLES = re.compile(r"^(udsp::trig::(SIN|COS)|ferrite_core::stuck::NAMES|ferrite_core::txtest::(RRC|GAUSS)|ferrite_core::sstv::GLYPHS)\b")
+NUMBER_TABLES = re.compile(r"^(udsp::trig::(SIN|COS)|ferrite_core::stuck::NAMES|ferrite_core::txtest::(RRC|GAUSS)|ferrite_core::sstv::GLYPHS|ufx25::gf::(EXP|LOG))\b")
 
 # The tasks run by the interrupt executors (main.rs).
 IRQ_TASKS = re.compile(r"TaskStorage.*7ferrite5tasks(5radio|3dsp|5input)11___task_task.*4poll")

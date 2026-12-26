@@ -168,4 +168,29 @@ fn overlong_numbers_are_refused() {
     assert_eq!(n.lat_e7, 490_100_000);
     assert_eq!(feed(&mut n, "GNGGA,000000.00,99968438368563,S,17959.99999,E,2,12,99.9,-420.5,M,,M,,", false), 1);
     assert_eq!(n.lat_e7, 490_100_000, "past i32: kept, not wrapped");
+    // 14 digits fit the scaled i64, but deg * 1e7 + the minutes overflow it: checked, old fix kept, no panic.
+    assert_eq!(feed(&mut n, "GPRMC,183414.00,A,92233720368547,N,12305.40000,W,0.0,,290926,,,A", false), 1);
+    assert_eq!(n.lat_e7, 490_100_000, "minute addition overflow: kept, not wrapped");
+    assert_eq!(feed(&mut n, "GNGGA,183415.00,92233720368547,N,92233720368547,E,2,12,0.9,10.0,M,,M,,", false), 1);
+    assert_eq!((n.lat_e7, n.lon_e7), (490_100_000, -1_230_900_000), "both coordinates kept");
+}
+
+/// A field with no digits (`"."`) is refused, so a bad coordinate leaves the last good fix; `"0"` and `"0.0"`
+/// remain numbers.
+#[test]
+fn dot_field_is_not_zero_and_keeps_the_last_good_fix() {
+    let mut n = Nmea::new();
+    assert_eq!(feed(&mut n, "GPRMC,183413.00,A,4900.60000,N,12305.40000,W,0.0,,290926,,,A", false), 1);
+    assert_eq!((n.lat_e7, n.lon_e7), (490_100_000, -1_230_900_000));
+    assert!(n.valid && n.has_fix());
+    assert_eq!(feed(&mut n, "GPRMC,183414.00,A,.,N,.,W,0.0,,290926,,,A", false), 1);
+    assert_eq!((n.lat_e7, n.lon_e7), (490_100_000, -1_230_900_000), "RMC '.' keeps the old position");
+    assert!(n.valid && n.has_fix());
+    assert_eq!(feed(&mut n, "GNGGA,183415.00,.,N,.,W,2,12,0.9,10.0,M,,M,,", false), 1);
+    assert_eq!((n.lat_e7, n.lon_e7), (490_100_000, -1_230_900_000), "GGA '.' keeps the old position");
+    assert_eq!(n.quality, 2);
+    assert!(n.has_fix());
+    // A dot is no number at all, while a zero with or without a fraction still is.
+    assert_eq!(feed(&mut n, "GPRMC,183416.00,A,0,N,0.0,E,0.0,,290926,,,A", false), 1);
+    assert_eq!((n.lat_e7, n.lon_e7), (0, 0));
 }

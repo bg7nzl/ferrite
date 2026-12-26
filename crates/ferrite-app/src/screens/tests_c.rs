@@ -21,7 +21,7 @@ struct T {
 
 impl T {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         T { app, t: 1000, s: Sample::new(), fb: FrameBuffer::new() }
     }
@@ -115,7 +115,7 @@ fn aprs_heard_in_and_out() {
 #[test]
 fn menu_paths_reach_the_lists() {
     // MENU 0 5 2 from home: advanced, group 5, then 2 (MENU-5)
-    for (path, name) in [([5, 2], "APRS messages"), ([4, 1], "Event log"), ([2, 1], "Channel browser"), ([2, 3], "Zones"), ([1, 4], "Range presets"), ([1, 5], "Skip list"), ([6, 2], "GPS position"), ([6, 7], "Waypoints"), ([5, 1], "APRS heard")] {
+    for (path, name) in [([5, 2], "APRS messages"), ([2, 1], "Channel browser"), ([2, 3], "Zones"), ([1, 4], "Range presets"), ([1, 5], "Skip list"), ([6, 2], "GPS position"), ([6, 7], "Waypoints"), ([5, 1], "APRS heard")] {
         let mut t = T::new();
         t.hold(Key::Menu);
         t.tap(Key::Digit(path[0]));
@@ -131,31 +131,35 @@ fn menu_paths_reach_the_lists() {
     t.tap(Key::Digit(1));
     t.tap(Key::Digit(1));
     assert_eq!(t.name(), "Settings group", "MENU 0 2 6 1");
+    // MENU 0 9 9 5: the Event log, now in System › Advanced
+    let mut t = T::new();
+    t.hold(Key::Menu);
+    t.tap(Key::Digit(9));
+    t.tap(Key::Digit(9));
+    t.tap(Key::Digit(5));
+    assert_eq!(t.name(), "Event log", "MENU 0 9 9 5");
 }
 
 #[test]
 fn event_log_reads_filters_and_goes() {
     let mut t = T::new();
-    t.app.log_unread = 3;
+    t.app.log_unread = 1;
     t.open(Dest::EventLog);
     let unread = |s: &Sample| (0..s.events()).filter(|&i| s.event(i).unwrap().unread).count();
-    assert_eq!(unread(&t.s), 3);
-    t.tap(Key::Down); // the pager message
-    t.tap(Key::Menu);
+    assert_eq!(unread(&t.s), 1);
+    t.tap(Key::Menu); // the newest APRS message
     assert_eq!(t.name(), "Event detail");
-    assert_eq!(unread(&t.s), 2, "opening it reads it");
-    assert_eq!(t.app.log_unread, 2);
+    assert_eq!(unread(&t.s), 0, "opening it reads it");
+    assert_eq!(t.app.log_unread, 0);
     t.tap(Key::Exit);
     assert_eq!(t.name(), "Event log");
     // INBOX-9: filter by source; ▲▼ stay inside it
-    for _ in 0..3 {
-        t.tap(Key::Right); // APRS, Pager, SAME
-    }
+    t.tap(Key::Right); // APRS
     let Screen::Log(l) = t.app.screen() else { panic!() };
-    assert_eq!(t.s.event(l.cur.sel).unwrap().src, crate::data::Src::Same);
+    assert_eq!(t.s.event(l.cur.sel).unwrap().src, crate::data::Src::Aprs);
     t.tap(Key::Down);
     let Screen::Log(l) = t.app.screen() else { panic!() };
-    assert_eq!(t.s.event(l.cur.sel).unwrap().src, crate::data::Src::Same, "only one SAME event: it stays");
+    assert_eq!(t.s.event(l.cur.sel).unwrap().src, crate::data::Src::Aprs, "only APRS events: it stays");
     // INBOX-10: # Go tunes the active slot to it, and home
     t.cmds();
     t.tap(Key::Hash);
@@ -173,9 +177,9 @@ fn log_options_clear_after_asking() {
     assert_eq!(t.name(), "Options");
     t.tap(Key::Down);
     t.tap(Key::Menu); // "Clear the log": asks
-    assert_eq!(t.s.events(), 6);
+    assert_eq!(t.s.events(), 2);
     t.tap(Key::Exit); // keeps it
-    assert_eq!(t.s.events(), 6);
+    assert_eq!(t.s.events(), 2);
     t.tap(Key::Menu);
     t.tap(Key::Menu);
     assert_eq!(t.s.events(), 0);
@@ -1194,14 +1198,43 @@ fn fixed_position_from_the_gps_fix() {
     t.s.fix.set(Some(crate::data::Fix { age_s: crate::gpsdata::FIXED_AGE, pos: crate::data::Pos { lat: 1, lon: 2 }, ..f }));
     t.tap(Key::Menu);
     assert_eq!(t.app.set.fixed, was, "only a real fix is kept");
-    // APRS-31: the beacon's source
-    let gps = Some(crate::data::Fix { pos: crate::data::Pos { lat: 5, lon: 6 }, ..f });
-    assert_eq!(t.app.beacon_fix(gps).unwrap().pos, crate::data::Pos { lat: 5, lon: 6 }, "GPS: the fix");
+    // APRS-31: the beacon's source: Fixed/GPS x On/Auto/Off, and the phone's fresh position
+    use crate::settings::{GPS_AUTO, GPS_OFF, GPS_ON};
+    let real = Some(crate::data::Fix { pos: crate::data::Pos { lat: 5, lon: 6 }, age_s: 1, phone: false, ..f });
+    let standin = Some(crate::data::Fix { pos: crate::data::Pos { lat: 9, lon: 9 }, age_s: crate::gpsdata::FIXED_AGE, phone: false, ..f });
+    let phone = Some(crate::data::Fix { pos: crate::data::Pos { lat: 7, lon: 8 }, age_s: 1, phone: true, ..f });
+    // Fixed source: the fixed position, fix or not
+    t.app.set.fixed_on = true;
     t.app.set.aprs_fixed = true;
-    let b = t.app.beacon_fix(gps).unwrap();
-    assert_eq!((b.pos, b.age_s), (was, crate::gpsdata::FIXED_AGE), "Fixed: the fixed position, even with a fix");
+    for gps in [None, real, standin, phone] {
+        let b = t.app.beacon_fix(gps).unwrap();
+        assert_eq!((b.pos, b.age_s), (was, crate::gpsdata::FIXED_AGE), "Fixed source: the fixed position");
+    }
+    // GPS source with the receiver On or Auto: a real fix only; no fixed stand-in, no phone (even with fixed_on)
+    t.app.set.aprs_fixed = false;
+    for mode in [GPS_ON, GPS_AUTO] {
+        t.app.settings_mut().gps = mode;
+        assert_eq!(t.app.beacon_fix(real).unwrap().pos, crate::data::Pos { lat: 5, lon: 6 }, "real fix");
+        assert!(t.app.beacon_fix(standin).is_none(), "GPS on/Auto: no fixed stand-in");
+        assert!(t.app.beacon_fix(phone).is_none(), "GPS on/Auto: no phone, even with fixed_on");
+        t.app.set.fixed_on = false;
+        assert!(t.app.beacon_fix(phone).is_none(), "no fixed: no phone");
+        assert!(t.app.beacon_fix(standin).is_none(), "no fixed: no stand-in");
+        t.app.set.fixed_on = true;
+    }
+    // GPS Off: the fixed position stands in when fixed_on; the phone is never sent
+    t.app.settings_mut().gps = GPS_OFF;
+    t.app.set.fixed_on = true;
+    assert_eq!(t.app.beacon_fix(real).unwrap().pos, crate::data::Pos { lat: 5, lon: 6 }, "GPS off, real fix still sent");
+    for gps in [None, standin, phone] {
+        let b = t.app.beacon_fix(gps).unwrap();
+        assert_eq!((b.pos, b.age_s), (was, crate::gpsdata::FIXED_AGE), "GPS off: the fixed position stands in");
+    }
     t.app.set.fixed_on = false;
-    assert_eq!(t.app.beacon_fix(gps).unwrap().pos, crate::data::Pos { lat: 5, lon: 6 }, "no fixed position: the fix");
+    assert!(t.app.beacon_fix(phone).is_none(), "GPS off, no fixed: phone not sent");
+    assert!(t.app.beacon_fix(standin).is_none(), "GPS off, no fixed: no stand-in");
+    assert_eq!(t.app.beacon_fix(real).unwrap().pos, crate::data::Pos { lat: 5, lon: 6 }, "real fix");
+    t.app.settings_mut().gps = GPS_AUTO;
     assert_eq!(crate::screens::nav::menu0(&[5, 5, 5]), Some(Dest::PositionEntry));
 }
 
@@ -1665,7 +1698,7 @@ fn group_rows_show_live_values() {
         let d = wired(&t.app, &dev, p, &mut b);
         (d, b.as_bytes().to_vec())
     };
-    for (g, item) in [([3u8, 1], [3u8, 1, 1]), ([4, 5], [4, 5, 1]), ([7, 3], [7, 3, 1]), ([7, 5], [7, 5, 1]), ([8, 5], [8, 5, 3])] {
+    for (g, item) in [([3u8, 1], [3u8, 1, 1]), ([7, 3], [7, 3, 1]), ([7, 5], [7, 5, 1]), ([8, 5], [8, 5, 3])] {
         let (d, before) = val(&t, &g);
         assert_eq!(d, Some(false), "{g:?} at its default");
         change(&mut t.app, &item, 1);

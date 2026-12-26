@@ -128,7 +128,7 @@ right: Filter by source; open one for its details, or tune straight to it. || Th
 setup: press BACK; home
 script:
   wait 600ms
-  menu 0 4 1
+  menu 0 9 9 5
   wait 1800ms
   press RIGHT
   wait 1000ms

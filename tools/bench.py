@@ -2918,7 +2918,6 @@ CLASSES = [
     ("crates/ferrite-core/src/vox.rs", "rf", "VOX"),
     ("crates/ferrite-core/src/ssb.rs", "rf", "SSB"),
     ("crates/ferrite-core/src/xb.rs", "rf", "crossband"),
-    ("crates/ferrite-core/src/same*.rs", "rf", "SAME"),
     ("crates/ferrite-core/src/decoders.rs", "rf", "decoders"),
     ("crates/ferrite-core/src/stuck.rs", "rf", "the PTT check"),
     ("crates/ferrite-core/src/gpspower.rs", "rf", "GPS power"),

@@ -59,6 +59,11 @@ pub trait SatData {
     /// Time, the observer (SAT-5), whether the satellite screen is open, and a budget of work: predicting runs
     /// here, in slices, while the screen is open (SAT-6); closed, only an alarm's pass is kept up to date.
     fn tick(&mut self, now: Option<u32>, obs: Option<Observer>, open: bool, budget: u32);
+    /// The prediction time last given to [`SatData::tick`] (the simulator's prediction-only fallback when
+    /// the real UTC clock is unset; None when no prediction time was provided or no clock exists).
+    fn tick_now(&self) -> Option<u32> {
+        None
+    }
     /// More of the prediction under way, after the tick (the radio predicts in time slices between keys and
     /// redraws, SAT-6): up to `budget` propagations.
     fn work(&mut self, _budget: u32) {}
@@ -206,6 +211,9 @@ impl<S: SatSource> SatData for Live<S> {
     }
     fn look(&self, sat: u8, t: u32) -> Option<Look> {
         self.tracker(sat)?.look(t).ok()
+    }
+    fn tick_now(&self) -> Option<u32> {
+        if self.no_clock { None } else { self.expect }
     }
     #[inline(never)]
     fn tick(&mut self, now: Option<u32>, obs: Option<Observer>, open: bool, budget: u32) {

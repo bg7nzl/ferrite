@@ -17,7 +17,7 @@ bench *args:
 blade script *args:
     PY={{py}} tools/bench-blade/{{script}} "${@:2}"
 
-# The cable log while the radio runs (Cable log on, 0 9 9 5): just cablelog 60 log.txt
+# The cable log while the radio runs (Cable log on, 0 9 9 6): just cablelog 60 log.txt
 cablelog seconds file:
     {{py}} tools/cablelog.py {{seconds}} {{file}}
 

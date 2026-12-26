@@ -222,10 +222,10 @@ impl View for Tones {
             (Key::Hash, Short) if self.row >= 2 => set_ch(app, self.row, 0), // Global
             (Key::Digit(d), Short) if self.row < 2 => {
                 // nt 0: a new number (▲▼ and ◀▶ start one; the old digits stayed and overflowed: found by fuzzing)
-                if s.nt == 0 || s.nt >= 4 || app.now.wrapping_sub(s.at) > TYPE_MS {
+                if s.nt == 0 || s.nt >= 4 || app.now().wrapping_sub(s.at) > TYPE_MS {
                     (s.typed, s.nt) = (0, 0);
                 }
-                (s.typed, s.nt, s.at) = (s.typed * 10 + d as u16, s.nt + 1, app.now);
+                (s.typed, s.nt, s.at) = (s.typed * 10 + d as u16, s.nt + 1, app.now());
                 let t = get(app, rx);
                 let dcs = (t & DCS_FLAG != 0).then_some(t & DCS_INV);
                 if let Some(t) = typed_tone(s.typed, dcs) {
@@ -309,7 +309,7 @@ impl View for Tones {
             });
         }
         let mut typed = Buf::<32>::new();
-        if self.nt > 0 && app.now.wrapping_sub(self.at) <= TYPE_MS {
+        if self.nt > 0 && app.now().wrapping_sub(self.at) <= TYPE_MS {
             let _ = ufmt::uwrite!(typed, "Typed {}", self.typed);
         }
         if app.dirty(R_NOTE, Mix::new().h(&typed).get()) {

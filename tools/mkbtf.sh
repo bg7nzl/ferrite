@@ -43,9 +43,10 @@ case "$2" in
         name="$name-${2#clock-}"
         case "$build" in *--features*) build="$build,$2" ;; *) build="$build --features $2" ;; esac ;;
     no-vt100)
-        # decision 342: without the terminal's full-screen pages (the command line stays), to compare sizes
+        # decision 342: without the terminal's full-screen pages (the command line stays), to compare sizes.
+        # Link compression stays on; turn it off only if this image no longer fits.
         name="$name-novt100"
-        case "$build" in *--features*) build="$build,sat-predict --no-default-features" ;; *) build="$build --features sat-predict --no-default-features" ;; esac ;;
+        case "$build" in *--features*) build="$build,sat-predict,lz --no-default-features" ;; *) build="$build --features sat-predict,lz --no-default-features" ;; esac ;;
     *) echo "unknown clock or variant: $2" >&2; exit 2 ;;
 esac
 [ "$elf" != ferrite ] && [ -n "$2" ] && { echo "the reader and the restorer have no clock builds" >&2; exit 2; }
@@ -56,6 +57,9 @@ if [ "$elf" = ferrite ]; then
     echo "$check" | tail -1
     # SAFE-8.3 (ferrite#73): the interrupt tasks' stack budgets, the same way.
     check=$(python3 tools/stackcheck.py 2>&1) || { echo "$check"; exit 1; }
+    echo "$check" | tail -1
+    # APRS-56.7 (ferrite#566): registers changed at more than one priority go through modify_shared.
+    check=$(python3 tools/regcheck.py 2>&1) || { echo "$check"; exit 1; }
     echo "$check" | tail -1
 fi
 bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin
@@ -76,7 +80,14 @@ shasum -a 256 "target/$name.btf"
 if [ "$elf" = ferrite ]; then
     bid=$(python3 tools/ffw.py build-id "target/$name.bin")
     rm -rf "target/parts/$name"
-    cargo run -q -p ferrite-sim --bin ferrite-mkparts -- --build "$bid" "target/parts/$name" > /dev/null
+    # User receive/tx packs match firmware without `acars`: no ACARS help strings, no airline table.
+    # Bench packs (`bringup`, `tx-bench`) keep both.
+    parts_feat=""
+    case "$1" in
+        bringup|tx-bench) ;;
+        *) parts_feat="--no-default-features" ;;
+    esac
+    cargo run -q -p ferrite-sim --bin ferrite-mkparts $parts_feat -- --build "$bid" "target/parts/$name" > /dev/null
     ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
     kind=${name#ferrite}; kind=${kind#-}
     python3 tools/ffw.py pack "target/$name.ffw" --btf "target/$name.btf" --parts "target/parts/$name" \

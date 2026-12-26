@@ -17,7 +17,7 @@ struct A {
 
 impl A {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         app.set.backlight = 0;
         while app.pop_cmd().is_some() {}
         let mut a = A { app, s: Sample::new(), t: 1000, live: LiveAll::default() };
@@ -251,6 +251,29 @@ fn ptt_on_aprs_slot_composes_and_ptt_sends() {
     a.app.key_up(Key::Ptt(1), a.t + 100, &a.s);
 }
 
+/// APRS-18.1 (ferrite#554): with the keypad locked, PTT on the APRS slot opens nothing (compose couldn't be used or
+/// left until unlocked); the locked toast instead, the screen kept, no voice. Keypad, All keys but PTT and All
+/// alike; unlocked, PTT opens it again.
+#[test]
+fn locked_ptt_on_aprs_slot_opens_nothing() {
+    for lock in [crate::settings::Lock::Keypad, crate::settings::Lock::AllButPtt, crate::settings::Lock::All] {
+        let mut a = A::new();
+        a.mode(true);
+        a.app.active = 2;
+        a.app.open(crate::screens::nav::Dest::AprsHeard);
+        a.app.lock = Some(lock);
+        a.cmds();
+        let before = a.app.screen().name();
+        a.press(Key::Ptt(0), 100);
+        assert_eq!(a.app.screen().name(), before, "{lock:?}: the screen kept");
+        assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "no voice");
+        // Unlocked, PTT opens it again (APRS-18).
+        a.app.lock = None;
+        a.press(Key::Ptt(0), 100);
+        assert_ne!(a.app.screen().name(), before, "{lock:?}: unlocked, PTT opens it");
+    }
+}
+
 /// Beacon mode and power (0 5 6 1, 0 5 6 3, APRS-17.1); a mode paused by the old "Beacon on/off" (decision 375
 /// removed it) reads as off.
 #[test]
@@ -336,6 +359,14 @@ fn smart_beacons() {
     assert!(beacon_due(&c, last, 40, fix(here, 60, 180)), "a 90 degree turn after 30 s");
     assert!(!beacon_due(&c, last, 20, fix(here, 60, 180)), "not within 30 s of the last");
     assert!(beacon_due(&c, last, 1800, None), "no fix: the slow rate");
+    // A cached fix after losing sky (>10 s old) doesn't keep its frozen speed or trigger turns.
+    let stale_fast = fix(here, 80, 180).map(|f| Fix { age_s: 20, ..f });
+    assert!(!beacon_due(&c, last, 40, stale_fast), "stale fix: no turn from frozen speed/heading");
+    assert!(!beacon_due(&c, last, 180, stale_fast), "stale fix: not at the fast rate");
+    // Starting straight from a parked beacon doesn't fire a false turn against parked heading noise.
+    let parked = Some(LastBeacon::new(0, fix(here, 0, 0)));
+    assert!(!beacon_due(&c, parked, 40, fix(here, 20, 180)), "parked heading ignored on departure");
+    assert!(beacon_due(&c, parked, 180, fix(here, 20, 180)), "departing reaches the moving rate");
 }
 
 /// The simulator's APRS task: retries on APRS-13's schedule, an ack from a heard station on the second try,
@@ -346,16 +377,16 @@ fn engine_timeline() {
     let draft = |to: &[u8]| Draft { to: Buf::from(to), text: Buf::from(b"Test".as_slice()) };
     s.request(Op::Draft(draft(b"VE3KPW-9")));
     assert!(s.request(Op::Send));
-    let n = s.aprs_tick(0, true, true);
+    let n = s.aprs_tick(0, true, true, s.fix());
     assert_eq!(n.tx, Some("Message"));
     assert_eq!(s.message(0).unwrap().state, MsgState::Pending);
     for t in 1..30 {
-        assert!(s.aprs_tick(t, true, true).tx != Some("Message"), "{t}");
+        assert!(s.aprs_tick(t, true, true, s.fix()).tx != Some("Message"), "{t}");
     }
-    assert_eq!(s.aprs_tick(30, true, true).tx, Some("Message"));
+    assert_eq!(s.aprs_tick(30, true, true, s.fix()).tx, Some("Message"));
     assert_eq!(s.message(0).unwrap().state, MsgState::Retrying(2));
     for t in 31..34 {
-        s.aprs_tick(t, true, true);
+        s.aprs_tick(t, true, true, s.fix());
     }
     assert_eq!(s.message(0).unwrap().state, MsgState::Acked, "a heard station acks the second try");
 
@@ -365,7 +396,7 @@ fn engine_timeline() {
     s.request(Op::Send);
     let mut tries = Vec::new();
     for t in 0..800 {
-        let n = s.aprs_tick(t, true, true);
+        let n = s.aprs_tick(t, true, true, s.fix());
         if n.tx == Some("Message") {
             tries.push(t);
         }
@@ -384,11 +415,11 @@ fn engine_timeline() {
     // A timed beacon waits while the relay is the other way, then goes.
     let s = Sample::new();
     s.request(Op::AprsCfg(AprsCfg { beacon: 2, ..AprsCfg::DEFAULT })); // every 1 min
-    assert_eq!(s.aprs_tick(0, true, false).tx, None);
+    assert_eq!(s.aprs_tick(0, true, false, s.fix()).tx, None);
     assert!(s.beacon().waiting);
     let mut sent = None;
     for t in 1..10 {
-        let n = s.aprs_tick(t, true, true);
+        let n = s.aprs_tick(t, true, true, s.fix());
         if n.tx == Some("Beacon") {
             sent = Some(t);
             break;
@@ -399,7 +430,7 @@ fn engine_timeline() {
     assert_eq!(s.beacon().next_s, Some(60));
     // Off: nothing goes.
     for t in 100..400 {
-        assert_eq!(s.aprs_tick(t, false, true).tx, None);
+        assert_eq!(s.aprs_tick(t, false, true, s.fix()).tx, None);
     }
 }
 
@@ -410,12 +441,12 @@ fn card_text() {
     a.mode(true);
     a.app.set_aprs(AprsCfg { beacon: 2, ..*a.app.aprs_cfg() });
     a.tick();
-    a.s.aprs_tick(0, true, false);
+    a.s.aprs_tick(0, true, false, a.app.beacon_fix(a.s.fix()));
     let mut b = Buf::<28>::new();
     a.app.set_vfo(0, 1_407_400); // A on HF holds the relay
     a.app.beacon_text(&a.s, &mut b);
     assert_eq!(b.as_bytes(), b"Beacon waiting: HF");
-    a.s.aprs_tick(1, true, true);
+    a.s.aprs_tick(1, true, true, a.app.beacon_fix(a.s.fix()));
     a.app.beacon_text(&a.s, &mut b);
     assert!(b.as_bytes().starts_with(b"Beacon in "), "{:?}", core::str::from_utf8(b.as_bytes()));
     let mut l = Buf::<80>::new();
@@ -503,7 +534,7 @@ fn beacon_after_voice_on_release() {
         let mut any = false;
         for _ in 0..3 {
             a.wait(1000);
-            any |= a.s.aprs_tick(a.t / 1000, true, true).tx == Some("Beacon");
+            any |= a.s.aprs_tick(a.t / 1000, true, true, a.app.beacon_fix(a.s.fix())).tx == Some("Beacon");
         }
         any
     };
@@ -658,7 +689,7 @@ fn a_message_to_you_plays_the_message_sound() {
     a.cmds();
     a.app.notify_message(b"VE7GPL", b"hello");
     assert!(a.cmds().contains(&RadioCmd::Chime { sound: CHIME_DEFAULT, level: 11 }), "APRS-6.2: Max by default");
-    a.app.notify(b"Pager", b"a page", false);
+    a.app.notify(b"APRS", b"a packet");
     assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Chime { .. })), "only messages to you");
     a.app.set_aprs(AprsCfg { sound: 0, ..*a.app.aprs_cfg() });
     a.app.notify_message(b"VE7GPL", b"again");
@@ -896,13 +927,7 @@ fn aprs_mode_selector_off_tracker_on_kiss() {
     assert_eq!((a.app.set.kiss_port, a.app.set.kiss_via), (1, 1), "0 5 8 moves KISS to the cable");
     change(&mut a.app, &[5, 3], 1);
     a.tick();
-    // DEC-20, APRS-29.3: Pager after KISS, the same switch as 0 4 2 2
-    assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Pager".into(), Some(Holder::Pager), 0));
-    assert!(a.app.set.pocsag_on && !a.app.set.aprs_mode && !a.app.set.tracker);
-    change(&mut a.app, &[5, 3], 1);
-    a.tick();
     assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Off".into(), None, 0));
-    assert!(!a.app.set.pocsag_on, "leaving Pager turns Decode off");
     assert_eq!(a.app.set.kiss_via, 1, "the port is kept");
     // A beacon mode of the user's own stays when leaving Tracker.
     a.app.set_aprs(AprsCfg { beacon: 3, ..*a.app.aprs_cfg() }); // every 2 min
@@ -910,24 +935,6 @@ fn aprs_mode_selector_off_tracker_on_kiss() {
     assert_eq!(a.app.aprs_cfg().beacon, 3, "already automatic: kept");
     change(&mut a.app, &[5, 3], 1);
     assert_eq!(a.app.aprs_cfg().beacon, 3);
-}
-
-/// MODE-5.1, DEC-20: Pager mode's C blocks home's strip as APRS's does: C active on the single + scope layout, no
-/// sweep (the pager decoder would hear nothing); A active, the strip sweeps and # pauses it, as beside APRS.
-#[test]
-fn pager_slot_blocks_the_strip_like_aprs() {
-    use crate::screens::activity::Mode;
-    let mut a = A::new();
-    a.app.set_pager(true);
-    a.app.set_layout(1);
-    a.app.active = APRS_SLOT;
-    a.wait(700);
-    assert!(a.app.pager_on(), "Pager mode holds C");
-    assert!(a.app.strip_blocked() && !a.app.strip_pausable());
-    assert_ne!(a.app.radio.mode, Mode::Strip, "no sweep around the pager slot");
-    a.app.active = 0;
-    a.wait(700);
-    assert!(!a.app.strip_blocked() && a.app.strip_pausable(), "A active: the strip sweeps, # can pause it");
 }
 
 /// KISS-2, KISS-3, TX-50 (the 0.9.9 report "KISS TX over Bluetooth": counted as sent, never heard): a client's

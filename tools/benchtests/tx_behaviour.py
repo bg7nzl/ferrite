@@ -1762,7 +1762,7 @@ class FakeRadio(bench.FakeRadio):
         lines = [f'screen {self.screen} "{self.screen}" title="x"',
                  f"state frame=1 ago=0 dark={self._dark()} locked={int(self.locked)} active={'ABC'[self.active]} "
                  f"keyed={L} remote={int(bool(k))} mode=off fm=0",
-                 f"bar lock={int(self.locked)} scan=0 watch=1 inbox=0 alert=0 gps=off bt=0 battery=80 low=0 cutoff=0 "
+                 f"bar lock={int(self.locked)} scan=0 watch=1 inbox=0 gps=off bt=0 battery=80 low=0 cutoff=0 "
                  "clock=- utc=0"]
         if self.toast:
             lines.append(f'toast "{self.toast[0]}" "{self.toast[1]}"')

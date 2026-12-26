@@ -1,5 +1,5 @@
 //! End-to-end journeys through features, chapter by chapter: setup, channels, tuning, scans, tones, broadcast,
-//! HF, the scope, alerts, APRS, GPS and Bluetooth. The harness is `common`; a rule counts as covered when its ID
+//! HF, the scope, APRS, GPS and Bluetooth. The harness is `common`; a rule counts as covered when its ID
 //! is in a test's doc comment.
 
 mod common;
@@ -178,15 +178,6 @@ fn hf_options() {
     r.run("menu 0 3 3; wait 8s; expect screen \"HF mode\"");
     r.run("hold OK; expect text \"Step\"; expect text \"Bandwidth\"; expect text \"AGC\"; expect text \"Recent list\"");
     assert!(!r.text().contains("LNA") && !r.text().contains("Fine tune"), "HF-35: hidden until SSB");
-}
-
-/// A weather alert takes the screen; a message only shows a toast (WX-9).
-#[test]
-fn alerts_take_the_screen_messages_toast() {
-    let mut r = Radio::new();
-    r.event(Event::Message).expect_screen("Home");
-    r.run("menu 0 0").event(Event::Alert);
-    r.expect_screen("Alert");
 }
 
 /// The heard list: newest first with callsign, distance, bearing and age; a station without a position shows a

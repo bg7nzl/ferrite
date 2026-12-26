@@ -6,8 +6,8 @@ use crate::persist::{Persist, Sink, SliceSource};
 use ferrite_core::watch::{self, Watch};
 
 /// The settings record's bytes after its flag byte (the `then` fields: the power-on message, the subtone level,
-/// the scan resume and priority check, the Transmit group's tones, the GPS settings, the KISS port, the pager
-/// settings, and whatever comes next), found by toggling a flag: the byte that changes is the flag byte. Tests that
+/// the scan resume and priority check, the Transmit group's tones, the GPS settings, the KISS port,
+/// and whatever comes next), found by toggling a flag: the byte that changes is the flag byte. Tests that
 /// cut a record back to an older one use it, so a new field doesn't need its count in every test.
 pub(super) fn then_len() -> usize {
     struct V(Vec<u8>);
@@ -116,7 +116,7 @@ fn muted_active_slot_lets_watched_be_heard() {
 }
 
 /// The two flag bits that were Follow's (decision 81) keep scan inputs' bit in place: old records still load it.
-/// TERM-28: the first is Cable log (0 9 9 5), off by default, toggled from the menu and kept across a save.
+/// TERM-28: the first is Cable log (0 9 9 6), off by default, toggled from the menu and kept across a save.
 #[test]
 fn flags_round_trip_around_the_spare_bits() {
     struct V(Vec<u8>);
@@ -141,17 +141,17 @@ fn flags_round_trip_around_the_spare_bits() {
         let b = load(&save(&a));
         assert_eq!((b.show_hidden, b.chan_only, b.scan_tx, b.cable_log, b.aprs_fixed), (h, c, x, false, false));
     }
-    // TERM-28: Cable log is off by default, 0 9 9 5 toggles it, and it keeps its bit.
+    // TERM-28: Cable log is off by default, 0 9 9 6 toggles it, and it keeps its bit.
     assert!(!d.cable_log);
     let b = load(&save(&crate::settings::Settings { cable_log: true, ..d }));
     assert!(b.cable_log && b.scan_tx == d.scan_tx && b.chan_only == d.chan_only);
-    // The menu item is in bench builds only (TERM-28); a user build has no 0 9 9 5.
+    // The menu item is in bench builds only (TERM-28); a user build has no 0 9 9 6.
     let mut t = T::new();
     let bench = cfg!(feature = "bench");
-    assert_eq!(crate::screens::groups::change(&mut t.app, &[9, 9, 5], 1), bench);
+    assert_eq!(crate::screens::groups::change(&mut t.app, &[9, 9, 6], 1), bench);
     assert_eq!(t.app.set.cable_log, bench);
     if bench {
-        assert!(crate::screens::groups::change(&mut t.app, &[9, 9, 5], 1));
+        assert!(crate::screens::groups::change(&mut t.app, &[9, 9, 6], 1));
         assert!(!t.app.set.cable_log);
     }
     // A record saved with Follow's bits set (Follow off, a change from its old default): ignored.
@@ -214,7 +214,7 @@ fn squelch_setting_from_a_0_9_4_record_is_chip() {
         full.load(&mut SliceSource(&v.0));
         assert!(full.sq_soft, "this build's record keeps Software");
         let mut b = crate::settings::Settings::DEFAULT;
-        b.load(&mut SliceSource(&v.0[..v.0.len() - 9])); // 0.9.4's ended before 0 9 5's byte, 0.9.6's Tracker and KISS port, its mark, 0 4 2 5, ACARS's frequency, the tool, 0 7 1 2 and 0 7 3 4
+        b.load(&mut SliceSource(&v.0[..v.0.len() - 9 - crate::persist::FTX_SETTINGS_TAIL])); // 0.9.4's ended before 0 9 5's byte, 0.9.6's Tracker and KISS port, its mark, 0 4 2 5, ACARS's frequency, the tool, 0 7 1 2, 0 7 3 4 and the FT8 tail
         assert!(!b.sq_soft, "0.9.4 with {}: Chip", if old_chip { "Chip" } else { "Software" });
         assert_eq!((b.sat_min_el, b.decode_log), (23, true), "the fields before it in place");
     }

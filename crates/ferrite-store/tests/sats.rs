@@ -118,8 +118,7 @@ fn choices_survive_a_resync() {
 
 fn app() -> ferrite_app::App {
     let set: &'static mut ferrite_app::settings::Settings = Box::leak(Box::new(ferrite_app::settings::Settings::DEFAULT));
-    let alert: &'static mut ferrite_app::screens::alert::AlertInfo = Box::leak(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-    ferrite_app::App::new(set, alert)
+    ferrite_app::App::new(set)
 }
 
 /// SAT-21's wear: a sync of 32 satellites over a full list rewrites each of the region's sectors once (its scratch
@@ -223,16 +222,20 @@ impl ferrite_app::term::Sink for Wire {
 }
 
 /// The cable's other end on a real store: one request, polled until its answer (status, the rest).
-fn ask(app: &mut ferrite_app::App, link: &mut Session, s: &Store, now: &mut u32, ty: u8, p: &[u8]) -> (u8, Vec<u8>) {
+/// `tick` is the real monotonic u64 tick at the frame's delimiter (T2) and at each poll's commit (T3).
+fn ask(app: &mut ferrite_app::App, link: &mut Session, s: &Store, now: &mut u32, tick: &mut u64, ty: u8, p: &[u8]) -> (u8, Vec<u8>) {
     let mut w = [0u8; MAX_WIRE];
     let n = wire::build(ty, 7, p, &mut w).unwrap();
+    let t2 = Some(*tick);
     for &c in &w[..n] {
-        link.feed(c, *now);
+        link.feed(c, *now, if c == 0 { t2 } else { None });
     }
     let mut out = Wire(Vec::new());
     for _ in 0..8 {
         *now += 10;
-        link.poll(app, s, &Device::default(), &LiveAll::default(), *now, &mut out);
+        *tick = tick.wrapping_add(20);
+        let t3 = *tick;
+        link.poll(app, s, &Device::default(), &LiveAll::default(), *now, &|| t3, &mut out);
         if !out.0.is_empty() {
             break;
         }
@@ -261,42 +264,121 @@ fn over_the_link() {
     let mut a = app();
     let mut link = Session::new(true);
     let mut now = 1_000;
-    let (st, _) = ask(&mut a, &mut link, &s, &mut now, msg::HELLO, &[ferrite_core::link::PROTOCOL, b'T']);
+    let mut tick = 10_000u64;
+    let (st, _) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::HELLO, &[ferrite_core::link::PROTOCOL, b'T']);
     assert_eq!(st, 0);
     let list: Vec<Sat> = (0..3).map(|i| sat(27_600 + i, 846_000_000)).collect();
-    assert_eq!(ask(&mut a, &mut link, &s, &mut now, msg::WRITE_MANY, &many(what::SAT, &[(wire::ADD, &[])])).0, 0);
+    assert_eq!(ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(wire::ADD, &[])])).0, 0);
     for (k, x) in list.iter().enumerate() {
         let r = ferrite_core::sat::wire::encode(x);
-        let (st, ans) = ask(&mut a, &mut link, &s, &mut now, msg::WRITE_MANY, &many(what::SAT, &[(k as u16, &r)]));
+        let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(k as u16, &r)]));
         assert_eq!((st, ans.first().copied()), (0, Some(1)), "{ans:?}");
     }
     let info = Info { decl: Some(162), stamp: 1_793_500_000, written: 1_793_541_600 };
-    assert_eq!(ask(&mut a, &mut link, &s, &mut now, msg::WRITE_MANY, &many(what::SAT_INFO, &[(0, &info.encode())])).0, 0);
+    assert_eq!(ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT_INFO, &[(0, &info.encode())])).0, 0);
     assert_eq!(s.sat_info(), Some(info));
     assert_eq!(StoreSats(&s).count(), 3);
     // READ_MANY: index, length, record for each held
     let mut q = vec![what::SAT];
     q.extend_from_slice(&0u16.to_le_bytes());
     q.extend_from_slice(&32u16.to_le_bytes());
-    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, msg::READ_MANY, &q);
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::READ_MANY, &q);
     assert_eq!(st, 0);
     assert_eq!((ans[2], ans[3], ans[4] as usize), (0, 0, wire::SAT_LEN));
     assert_eq!(ferrite_core::sat::wire::decode(&ans[5..5 + wire::SAT_LEN]), Ok(list[0]));
     // SAT-13: a 10 m downlink is refused with its reason
     let mut bad = list[1];
     bad.tps[0].down = 2_940_000;
-    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, msg::WRITE_MANY, &many(what::SAT, &[(1, &ferrite_core::sat::wire::encode(&bad))]));
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(1, &ferrite_core::sat::wire::encode(&bad))]));
     assert_eq!(st, wire::Status::Invalid as u8);
     assert!(String::from_utf8_lossy(&ans).contains("SAT-13"));
     // the same again: nothing written
     let ops = s.nor().ops;
-    ask(&mut a, &mut link, &s, &mut now, msg::WRITE_MANY, &many(what::SAT, &[(1, &ferrite_core::sat::wire::encode(&list[1]))]));
+    ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(1, &ferrite_core::sat::wire::encode(&list[1]))]));
     assert_eq!(s.nor().ops, ops);
-    // LINK-65: the clock
-    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, msg::CLOCK, &1_793_541_600u32.to_le_bytes());
+    // LINK-65/FR-5/FR-7: the legacy 4-byte CLOCK setting enters the one UtcClock manual entry immediately
+    // (no housekeeping wait), into ManualOverride/source 2.
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::CLOCK, &1_793_541_600u32.to_le_bytes());
     assert_eq!((st, &ans[..]), (0, &[&1_793_541_600u32.to_le_bytes()[..], &[2]].concat()[..]));
-    assert_eq!(a.take_clock_set(), Some(1_793_541_600), "for the clock's owner, as 0 6 6");
-    assert_eq!(ask(&mut a, &mut link, &s, &mut now, msg::CLOCK, &5u32.to_le_bytes()).0, wire::Status::BadArg as u8);
-    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, msg::CLOCK, &[]);
-    assert_eq!((st, ans.len(), ans[4]), (0, 5, 0), "no clock yet in this App");
+    assert_eq!(a.clock_source(), 2, "ManualOverride in the App's UtcClock");
+    assert_eq!(a.clock_owner(), ferrite_core::utc::ClockOwner::ManualOverride);
+    assert_eq!(ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::CLOCK, &5u32.to_le_bytes()).0, wire::Status::BadArg as u8);
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::CLOCK, &[]);
+    assert_eq!((st, ans.len(), ans[4]), (0, 5, 2), "the clock is now set, source Manual");
+    let read_now = u32::from_le_bytes([ans[0], ans[1], ans[2], ans[3]]);
+    assert!((1_793_541_600..1_793_541_610).contains(&read_now), "old CLOCK reads the manual clock now: {read_now}");
+}
+
+/// FR-7/SAT-3 regression without the old Console's write path: under fresh GPS protection the legacy 4-byte
+/// `CLOCK` answers Ok but leaves the UTC clock and source unchanged; SAT clear, records, SAT_INFO and
+/// READ_MANY then all succeed and read back the full list.
+#[test]
+fn legacy_clock_then_satellites_under_gps_protection() {
+    use ferrite_core::utc::{ClockOwner, GpsTimeSample};
+    let s = mount(SimFlash::new());
+    let mut a = app();
+    let mut link = Session::new(true);
+    let mut now = 1_000u32;
+    let mut tick = 10_000u64;
+    let (st, _) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::HELLO, &[ferrite_core::link::PROTOCOL, b'T']);
+    assert_eq!(st, 0);
+    // A fresh legal RMC at the tick the CLOCK frame will have as its receive tick T2.
+    let gps_tick = tick;
+    let gps_utc_ms = 1_793_542_000_000u64;
+    a.set_tick(gps_tick);
+    assert!(a.gps_time_sample(GpsTimeSample { utc_ms: gps_utc_ms, tick: gps_tick }));
+    assert_eq!((a.clock_owner(), a.clock_source()), (ClockOwner::GpsOwned, 1));
+    let probe = gps_tick + 100;
+    let before = a.clock_snapshot_at(probe);
+    assert_eq!(before.utc_ms, Some(gps_utc_ms + 50));
+    assert!(before.protected);
+
+    // Old 4-byte CLOCK setting in the protection window: Ok, clock and source unchanged.
+    let set_ms = 1_793_600_000_000u64;
+    let set_s = (set_ms / 1000) as u32;
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::CLOCK, &set_s.to_le_bytes());
+    assert_eq!(st, wire::Status::Ok as u8);
+    assert_eq!((a.clock_owner(), a.clock_source()), (ClockOwner::GpsOwned, 1));
+    assert_eq!(a.clock_snapshot_at(probe), before, "protected old CLOCK did not change the UTC/source");
+    assert_eq!(ans[4], 1, "answer reports GPS-owned source");
+    // The legacy clock read also reports the true GPS source.
+    let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::CLOCK, &[]);
+    assert_eq!((st, ans.len(), ans[4]), (0, 5, 1));
+
+    // The old client's satellite write sequence still goes through whole.
+    let list: Vec<Sat> = (0..2).map(|i| sat(27_700 + i, 846_000_000)).collect();
+    let info = Info { decl: Some(-120), stamp: 1_793_500_000, written: 1_793_541_600 };
+    assert_eq!(ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(wire::ADD, &[])])).0, 0);
+    for (k, x) in list.iter().enumerate() {
+        let r = ferrite_core::sat::wire::encode(x);
+        let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT, &[(k as u16, &r)]));
+        assert_eq!((st, ans.first().copied()), (0, Some(1)), "record {k}");
+    }
+    assert_eq!(ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::WRITE_MANY, &many(what::SAT_INFO, &[(0, &info.encode())])).0, 0);
+    assert_eq!(s.sat_info(), Some(info));
+    // Each answer carries as many whole records as fit; follow `next` until the whole range is read.
+    let (mut first, mut got) = (0u16, Vec::new());
+    while first < ferrite_core::link::SATS_MAX {
+        let mut q = vec![what::SAT];
+        q.extend_from_slice(&first.to_le_bytes());
+        q.extend_from_slice(&32u16.to_le_bytes());
+        let (st, ans) = ask(&mut a, &mut link, &s, &mut now, &mut tick, msg::READ_MANY, &q);
+        assert_eq!(st, 0);
+        let next = u16::from_le_bytes([ans[0], ans[1]]);
+        let mut at = 2;
+        while at < ans.len() {
+            let idx = u16::from_le_bytes([ans[at], ans[at + 1]]);
+            let len = ans[at + 2] as usize;
+            assert_eq!(len, wire::SAT_LEN);
+            got.push((idx, ans[at + 3..at + 3 + len].to_vec()));
+            at += 3 + len;
+        }
+        assert!(next > first, "the page moves on");
+        first = next;
+    }
+    assert_eq!(got.len(), list.len(), "all satellites read back over the link");
+    for (k, x) in list.iter().enumerate() {
+        assert_eq!(got[k].0, k as u16);
+        assert_eq!(ferrite_core::sat::wire::decode(&got[k].1), Ok(*x), "sat {k}");
+    }
 }

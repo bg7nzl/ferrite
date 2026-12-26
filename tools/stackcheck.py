@@ -34,7 +34,7 @@ TASKS = {
     "input": "5tasks5input11___task_task26___task_task_inner_function0E4poll",
 }
 # Paths that run only when a decoder or the PC's audio stream is changed, or for SSTV, ACARS and DSC alone.
-DSP_RARE = ["7Decoder3set", "8set_sstv", "9set_acars", "7set_dsc", "8set_afsk", "6Stream3set", "9push_sstv", "10push_acars", "8push_dsc"]
+DSP_RARE = ["7Decoder3set", "8set_sstv", "9set_acars", "7set_dsc", "8set_afsk", "6Stream3set", "9push_sstv", "10push_acars", "8push_dsc", "11resume_nrrw"]
 
 # --nested: the handlers on each NVIC level (firmware/src/main.rs: PRIO_*; hal::uart 3, hal::audio 5,
 # afskbk 4), lowest priority first; each level's worst is its deepest handler, the executors' with their task.

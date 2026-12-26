@@ -7,7 +7,6 @@
 
 use ferrite_app::chan::{channel, ChanWrite, ChannelStore, NO_ZONE};
 use ferrite_app::data::{Data, Event, NoData, Op, Pos, Src, Waypoint, WpSrc};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
@@ -22,8 +21,7 @@ const RATED: u32 = 100_000;
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn event(n: u32) -> Event {
@@ -178,8 +176,8 @@ fn a_console_position_import() {
 }
 
 /// LINK-54 – LINK-56 (decision 327): Console writing the lists. 256 waypoints (of the 2,032 the store holds) added and 16 DTMF memories with names
-/// set on a blank store, and 16 pager names (DEC-24), are programmed only (no erase); one waypoint replaced, one
-/// deleted, one DTMF memory and one pager name renamed
+/// set on a blank store are programmed only (no erase); one waypoint replaced, one
+/// deleted, one DTMF memory renamed
 /// each rewrite one sector once (through the scratch ring); a quick message saves the APRS record (one erase of one
 /// of its two copies), as the radio's own editors do. The link writes nothing for a record as stored.
 #[test]
@@ -194,24 +192,19 @@ fn console_writes_the_lists() {
     for i in 0..16u8 {
         assert!(s.request(Op::Dtmf(i, Dtmf::parse(b"*79#"))));
         assert!(s.request(Op::DtmfName(i, Buf::from(b"Link on"))));
-        // DEC-24, LINK-75: the pager names likewise
-        assert!(s.request(Op::PagerName(i, ferrite_app::pager::PagerName::check(1000 + i as u32, b"Pager").ok())));
     }
     assert_eq!(s.nor().erases, before, "added to blank flash: programmed only");
-    assert_eq!(s.pager_name_of(1015).map(|n| n.as_bytes().to_vec()), Some(b"Pager".to_vec()));
     assert_eq!((s.waypoints(), s.waypoint(0), s.waypoint(255)), (256, Some(wp(255)), Some(wp(0))));
     let before = s.nor().erases.clone();
     assert!(s.request(Op::PutWaypoint(10, wp(1000))));
     assert_eq!((s.waypoint(10), s.waypoint(9), s.waypoint(11), s.waypoints()), (Some(wp(1000)), Some(wp(246)), Some(wp(244)), 256), "in its place");
     assert!(s.request(Op::PutWaypoint(10, wp(1000))), "as stored: nothing to do");
     assert!(s.request(Op::DtmfName(3, Buf::from(b"IRLP 3500"))));
-    assert!(s.request(Op::PagerName(3, ferrite_app::pager::PagerName::check(1003, b"Fire hall").ok())));
     let w = worst(&before, &s.nor().erases);
     let most = w.iter().filter(|(s, _)| region(*s) == "other").map(|x| x.1).max().unwrap_or(0);
     println!("a waypoint replaced and a DTMF name changed: {w:?}");
     assert!(most <= 1, "a list sector took {most} erases: {w:?}");
     assert_eq!(s.dtmf_name(3).as_bytes(), b"IRLP 3500");
-    assert_eq!(s.pager_name(3).map(|n| n.name.as_bytes().to_vec()), Some(b"Fire hall".to_vec()));
     let before = s.nor().erases.clone();
     assert!(s.request(Op::Quick(0, Some(Buf::from(b"At the club")))));
     let n: u32 = worst(&before, &s.nor().erases).iter().filter(|(s, _)| region(*s) != "scratch ring").map(|x| x.1).sum();

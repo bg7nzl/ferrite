@@ -139,7 +139,8 @@ fn quiet_write_session_ends() {
     assert_eq!(pc.ask(msg::BEGIN, &2u16.to_le_bytes()).0, 0);
     assert_eq!(pc.link.progress(), Some(0));
     pc.now += SESSION_MS + 10;
-    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &mut Wire(Vec::new()));
+    let tick = pc.tick;
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| tick, &mut Wire(Vec::new()));
     assert_eq!(pc.link.progress(), None);
     assert_eq!(pc.ask(msg::BEGIN, &[1]).0, Status::BadArg as u8, "BEGIN needs its count");
 }
@@ -205,9 +206,9 @@ fn gps_over_the_link_waits_for_the_answer() {
 fn overlong_frame_dropped() {
     let mut pc = Pc::new(true);
     for _ in 0..(MAX_WIRE + 20) {
-        pc.link.feed(0x55, pc.now);
+        pc.link.feed(0x55, pc.now, None);
     }
-    pc.link.feed(0, pc.now);
+    pc.link.feed(0, pc.now, Some(pc.tick));
     assert!(pc.link.ready(), "nothing waits for an answer");
     assert_eq!(pc.ask(msg::INFO, &[]).0, 0);
 }
@@ -220,7 +221,9 @@ fn stream(pc: &mut Pc, seq: u8, p: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut out = Wire(Vec::new());
     for _ in 0..16 {
         pc.now += 10;
-        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &mut out);
+        pc.tick = pc.tick.wrapping_add(20);
+        let tick = pc.tick;
+        pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &LiveAll::default(), pc.now, &|| tick, &mut out);
     }
     out.0.split_mut(|&b| b == 0).filter(|f| !f.is_empty()).map(|f| {
         let f = wire::parse(f).unwrap();

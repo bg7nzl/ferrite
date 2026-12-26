@@ -195,7 +195,7 @@ fn name_typed() {
     assert_eq!(step(ChField::Name, c, 1).unwrap(), c, "the knob leaves a name");
 }
 
-/// CHAN-32, CHAN-26, CHAN-23: an HF channel is HF mode's mode and simplex; USB, LSB and CW only below 64 MHz.
+/// CHAN-32, CHAN-26, CHAN-23: an HF channel is HF mode's mode, simplex below 18 MHz; USB, LSB and CW only below 64 MHz.
 #[test]
 fn hf_rules() {
     let mut c = ch(mhz(7) + 10_000);
@@ -207,6 +207,67 @@ fn hf_rules() {
     let mut v = ch(mhz(146));
     v.cfg.mode = 3;
     assert_eq!(check_edit(&v), Err(Refusal::NotHf));
+}
+
+/// CHAN-26.4: from 18 MHz a channel takes an offset or split with RX and TX in 18-64 MHz (a 10 m repeater at
+/// 29.620 / 29.520, a 6 m one 1 MHz down, a CB pair 27.105 / 27.115, a split within 10 m); a TX across 64 MHz is the
+/// relay's refusal (TX-37), one below 18 MHz HfTxRange, reverse checked both ways; below 18 MHz still simplex.
+#[test]
+fn hf_repeaters() {
+    let mut c = ch(mhz(29) + 62_000);
+    c.cfg.mode = 0;
+    c.cfg.offset = -10_000;
+    assert_eq!(check_edit(&c), Ok(()), "10 m repeater");
+    assert_eq!(c.cfg.tx_of(c.rx), mhz(29) + 52_000);
+    c.cfg.reverse = true;
+    assert_eq!(check_edit(&c), Ok(()), "reversed: RX on 29.520");
+    c.cfg.reverse = false;
+    (c.rx, c.cfg.offset) = (mhz(53) + 15_000, -100_000);
+    assert_eq!(check_edit(&c), Ok(()), "6 m repeater");
+    (c.rx, c.cfg.split, c.cfg.offset) = (mhz(28) + 50_000, true, (mhz(28) + 40_000) as i32);
+    assert_eq!(check_edit(&c), Ok(()), "a split within 10 m");
+    (c.rx, c.cfg.offset) = (mhz(27) + 10_500, (mhz(27) + 11_500) as i32);
+    assert_eq!(check_edit(&c), Ok(()), "CB-style pair");
+    // Exact bounds: TX at 18.000 MHz is in range, 10 Hz below it is not.
+    (c.rx, c.cfg.split, c.cfg.offset) = (mhz(18) + 10_000, false, -10_000);
+    assert_eq!(c.cfg.tx_of(c.rx), mhz(18));
+    assert_eq!(c.rx, mhz(18) + 10_000);
+    assert_eq!(check_edit(&c), Ok(()), "TX exactly 18 MHz");
+    (c.rx, c.cfg.offset) = (mhz(18) + 10_000, -10_001);
+    assert_eq!(check_edit(&c), Err(Refusal::HfTxRange), "TX 10 Hz below 18 MHz");
+    // TX at 64.000 MHz crosses the relay boundary; 10 Hz below it is in range.
+    (c.rx, c.cfg.offset) = (mhz(63) + 90_000, 10_000);
+    assert_eq!(c.cfg.tx_of(c.rx), mhz(64));
+    assert_eq!(check_edit(&c), Err(Refusal::Relay), "TX exactly 64 MHz");
+    (c.rx, c.cfg.offset) = (mhz(63) + 90_000, 9_999);
+    assert_eq!(check_edit(&c), Ok(()), "TX 10 Hz below 64 MHz");
+    c.cfg.split = true;
+    c.cfg.offset = (mhz(146) + 52_000) as i32;
+    assert_eq!(check_edit(&c), Err(Refusal::Relay), "TX across 64 MHz");
+    c.cfg.offset = (mhz(14) + 20_000) as i32;
+    assert_eq!(check_edit(&c), Err(Refusal::HfTxRange), "TX below 18 MHz");
+    (c.rx, c.cfg.split, c.cfg.offset) = (mhz(18) + 5_000, false, -10_000);
+    assert_eq!(check_edit(&c), Err(Refusal::HfTxRange), "a shift down past 18 MHz");
+    c.cfg.offset = 10_000;
+    c.cfg.reverse = true;
+    assert_eq!(check_edit(&c), Ok(()));
+    (c.rx, c.cfg.offset, c.cfg.reverse) = (mhz(63) + 95_000, 10_000, false);
+    assert_eq!(check_edit(&c), Err(Refusal::Relay), "a shift up past 64 MHz");
+    let mut h = ch(mhz(7) + 10_000);
+    (h.cfg.mode, h.cfg.offset) = (2, -10_000);
+    assert_eq!(check_edit(&h), Err(Refusal::HfSimplex), "below 18 MHz");
+    let mut line = Buf::<64>::new();
+    Refusal::HfTxRange.line(&mut line);
+    assert_eq!(line.as_bytes(), b"Offset: TX outside 18 to 64 MHz");
+}
+
+/// CHAN-26.4, CHAN-22: a split's TX steps by the knob within 18-64 MHz on an 18-64 MHz channel, never across.
+#[test]
+fn hf_split_step() {
+    let mut c = ch(mhz(29) + 62_000);
+    (c.cfg.mode, c.cfg.split, c.cfg.offset) = (0, true, (mhz(63) + 99_000) as i32);
+    let n = step(ChField::Tx, c, 100).unwrap();
+    assert!(n.cfg.offset < mhz(64) as i32, "{}", n.cfg.offset);
 }
 
 /// CHAN-26, CHAN-26.1, CHAN-26.2, VFO-14 (ferrite#84): an 18-64 MHz channel (CB, chip 1 through the relay) takes

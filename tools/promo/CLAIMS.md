@@ -61,7 +61,6 @@ Every claim in `preview.story`, `compare.story` and `unique.story` (Oct 25, 2026
 
 - SSB, USB, LSB and CW on HF: not built (the old preview claimed it; removed).
 - Receive audio to the PC: built (decisions 288, 290) but not yet checked on a radio.
-- SAME weather alerts: built on the BK4829 (ch 23) but not tried on a live alert.
 - Anything about nicFW's APRS messaging, FX.25 or heard-list persistence: its APRS page wasn't in the wiki copy we read.
 - Stock idle current: never measured, so no stock power comparison.
 - Faster screens than stock: no stock timings measured.

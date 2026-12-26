@@ -169,47 +169,6 @@ fn dtmf_memories_over_the_link() {
     assert_eq!((pc.st.dtmf(free), pc.st.dtmf_name(free)), (None, Buf::new()));
 }
 
-fn pager_rec(cap: u32, name: &[u8]) -> Vec<u8> {
-    let mut r = cap.to_le_bytes().to_vec();
-    let mut n = [0u8; 12];
-    n[..name.len()].copy_from_slice(name);
-    r.extend_from_slice(&n);
-    r
-}
-
-/// LINK-75, DEC-24 (decision 514): the pager names by `READ_MANY` (only those set) and `WRITE_MANY` (set, renamed,
-/// cleared with an empty record), checked as the radio keeps them: a capcode 1 to 2,097,151, a name of 1 to 12
-/// printable characters, a capcode named at another index refused.
-#[test]
-fn link_75_pager_names_over_the_link() {
-    use crate::pager::NAMES;
-    let mut pc = Pc::new(true);
-    assert!(all(&mut pc, what::PAGER_NAME).is_empty(), "none at first");
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(0, pager_rec(1_234_567, b"Fire hall 3")), (5, pager_rec(2_097_151, b"ABCDEFGHIJKL"))]), (0, std::vec![2]));
-    assert_eq!(all(&mut pc, what::PAGER_NAME), std::vec![(0, pager_rec(1_234_567, b"Fire hall 3")), (5, pager_rec(2_097_151, b"ABCDEFGHIJKL"))]);
-    assert_eq!(pc.st.pager_name_of(1_234_567).unwrap().as_bytes(), b"Fire hall 3");
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(0, pager_rec(1_234_567, b"Fire hall 3"))]).0, 0, "the same again");
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(0, pager_rec(1_234_567, b"Station 3"))]).0, 0, "renamed");
-    assert_eq!(pc.st.pager_name(0).unwrap().name.as_bytes(), b"Station 3");
-    for (r, why) in [
-        (pager_rec(0, b"x"), "capcode: 1 to 2097151"),
-        (pager_rec(2_097_152, b"x"), "capcode: 1 to 2097151"),
-        (pager_rec(42, b""), "name: 1 to 12"),
-        (pager_rec(42, &[b'a', 0x7F]), "name: 1 to 12"),
-        (pager_rec(2_097_151, b"Again"), "capcode: named already"),
-    ] {
-        let (s, a) = pc.write_many(what::PAGER_NAME, &[(1, r)]);
-        assert_eq!(s, Status::Invalid as u8, "{why}");
-        assert!(std::str::from_utf8(&a[1..]).unwrap().contains(why), "{why}: {a:?}");
-    }
-    assert!(pc.st.pager_name(1).is_none(), "nothing written by a refusal");
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(1, std::vec![1, 2, 3])]).0, Status::BadArg as u8);
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(NAMES as u16, pager_rec(9, b"x"))]).0, Status::NotFound as u8);
-    // cleared; the capcode can then go to another index
-    assert_eq!(pc.write_many(what::PAGER_NAME, &[(5, Vec::new()), (1, pager_rec(2_097_151, b"Moved"))]), (0, std::vec![2]));
-    assert_eq!(all(&mut pc, what::PAGER_NAME).iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1]);
-}
-
 /// LINK-35.2: a radio says `LISTS` (128); `WRITE_MANY` and `READ_MANY` of quick messages, waypoints and DTMF memories
 /// answer, `READ` and `WRITE` of them don't (they go whole, several to a frame).
 #[test]

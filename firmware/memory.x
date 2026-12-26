@@ -69,6 +69,29 @@ SECTIONS
   /* The drawing primitives stay fast, ahead of the slow part: text, glyphs, masks, fills and the panel's pixel
    * runs run once per pixel, and from slow flash they made large redraws crawl on the radio (Oct 12, 2026). Matched
    * here first, so .slow_text's ferrite_ui pattern doesn't take them. */
+  /* esftx tiers: P0-P3 run inside DSP `push` (per sample, per FFT row, per hop). P4 is the UI decode
+   * hot path: NRRW search and stream/NRRW LDPC. P5 is setup and less frequent decode post-processing. */
+  .esftx_fast : ALIGN(4)
+  {
+    *(.esftx.p0.text .esftx.p0.text.*)
+    *(.esftx.p1.text .esftx.p1.text.*)
+    *(.esftx.p2.text .esftx.p2.text.*)
+    *(.esftx.p3.text .esftx.p3.text.*)
+    *(.esftx.p4.text .esftx.p4.text.*)
+    *(.esftx.p0.rodata .esftx.p0.rodata.*)
+    *(.esftx.p1.rodata .esftx.p1.rodata.*)
+    *(.esftx.p2.rodata .esftx.p2.rodata.*)
+    *(.esftx.p3.rodata .esftx.p3.rodata.*)
+    *(.esftx.p4.rodata .esftx.p4.rodata.*)
+    /* Generic `decode_step` code is instantiated and inlined into these UI frames, rather than carrying
+     * an esftx section of its own. Keep the whole search/LDPC loop with P4. */
+    *(.text.*7ferrite5tasks3ftx13decode_narrow*);
+    *(.text.*7ferrite5tasks3ftx12decode_cands*);
+    *(.text.*5esftx6narrow14NarrowReceiver11decode_step*);
+    *(.text.*5esftx6narrow14NarrowReceiver6decode*);
+    *(.text.*5esftx6narrow6Worker*);
+  } > FLASH
+
   .fast_ui : ALIGN(4)
   {
     __sfast_ui = .;
@@ -112,6 +135,8 @@ SECTIONS
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
     /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
     *(.rodata.*5acars6sample6FRAMES*);
+    /* esftx P5 tables: setup and less frequent decode post-processing. P4's hot decode tables stay fast. */
+    *(.esftx.p5.rodata .esftx.p5.rodata.*)
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
@@ -129,6 +154,7 @@ SECTIONS
     *(.text.*11ferrite_app?*);
     *(.text.*10ferrite_ui?*);
     *(.text.*13ferrite_store?*);
+    *(.text.*12ferrite_core7ftx_qso?*);
     *(.text.*7ferrite5tasks2ui*);
     /* The APRS task (run by the UI task) and the APRS library it parses and builds frames with; the modem
      * (uafsk) stays fast: the DSP task runs it. `5uaprs?*`, not `5uaprs*`: a core generic made for uaprs ends in
@@ -156,6 +182,10 @@ SECTIONS
      * patch streamed by the Radio task, once per switch to a sideband (HF-19). */
     *(.text.*12ferrite_core4part*);
     *(.text.*7ferrite5store9part_read*);
+    /* The APRS tile map (APRS map v2): reading the image, the projection, the fills, the labels and the paged
+     * job. Only the UI task runs it, a page at a time between its other work. */
+    *(.text.*12ferrite_core4tmap?*);
+    *(.text.*7ferrite5store5alloc*);
     *(.text.*4core3str7pattern*);
     *(.text.*4core3str8converts9from_utf8*);
     *(.text.*12ferrite_core4freq6format*);
@@ -181,6 +211,24 @@ SECTIONS
     *(.text.*5Radio10scope_tick*);
     /* The backlight's PWM (DISP-23): set by the UI task only, once a pass. */
     *(.text.*3hal9backlight*);
+    /* FT8 outer orchestration and message/tone helpers: thread mode only (the UI task's `tasks::ftx`).
+     * esftx's per-sample receiver stays in zero-wait flash. LDPC, packing and the waterfall painter do not. */
+    *(.text.*7ferrite5tasks3ftx*);
+    *(.text.*5esftx7message?*);
+    *(.text.*5esftx6encode?*);
+    *(.text.*5esftx3fec?*);
+    *(.text.*5esftx3osd?*);
+    *(.esftx.p5.text .esftx.p5.text.*)
+    /* NRRW setup runs on the UI task. P4 search/LDPC and the outer decode loops stay in zero-wait flash. */
+    *(.text.*5esftx6narrow14NarrowReceiver12start_decode*);
+    *(.text.*5esftx8callsign?*);
+    *(.text.*12ferrite_core6wfdisp8color_of*);
+    *(.text.*12ferrite_core6wfdisp12colorize_row*);
+    *(.text.*12ferrite_core6wfdisp9row_index*);
+    *(.text.*12ferrite_core6wfdisp11scroll_step*);
+    *(.text.*5ftxwf7UiState*);
+    *(.text.*5ftxwf8take_row*);
+    *(.text.*5ftxwf5clear*);
     . = ALIGN(4);
     __eslow_text = .;
   } > FLASH
@@ -197,7 +245,13 @@ SECTIONS
 /* Nov 25, 2026 (Alex, decision 460): raised to 212 KB. ACARS's receiver (ACARS-11: the per-sample MSK demodulator
  * in the DSP task and the ACARS mode in the Radio task's tick) took tx-bench to 182.6 KB, past 180; the zero-wait
  * room is 244 KB, so 212 leaves room for the next features and still trips well before it runs out. */
-__fast_budget = 212K;
+/* Dec 20, 2026 (bg7nzl): raised to 224 KB. The FTX GFSK transmit path (the Radio task's sub-tone set-up, carrier
+ * plan and 2 ms update loop, and the two pulse tables) took the tx build to 217.6 KB, past 213; the zero-wait
+ * room is 244 KB, so 224 leaves room for the next features and still trips well before it runs out. */
+/* Dec 21, 2026 (bg7nzl): raised to 240 KB. FTX's P4 search/LDPC and the two outer UI decode loops run in
+ * zero-wait flash: NRRW has only the slot tail for that work, and slow-flash fetch made it overrun the next
+ * capture. P5 setup and OSD stay slow. The physical 244 KB boundary remains the hard limit below. */
+__fast_budget = 240K;
 ASSERT(__efast_ui - ORIGIN(FLASH) <= __fast_budget, "fast flash over its budget (__fast_budget in memory.x): move code to the slow part or raise the budget");
 
 /* The fast part (code and the other constants) must end inside the zero-wait region (0x08000000 + 256 KB). */

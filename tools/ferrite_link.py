@@ -90,7 +90,7 @@ USED, READ_MANY, WRITE_MANY, LOG_READ = 0x15, 0x17, 0x18, 0x40  # LINK-39 - LINK
 STREAM, STREAM_MORE = 0x19, 0x1A  # LINK-50
 CAP_LZ, CAP_AUDIO, CAP_LINE_CMDS = 1, 2, 4  # LINK-35.2: HELLO's caps byte, after the build byte (decision 385)
 Z = 0x7D  # LINK-51: a compressed frame (| 0x80 for an answer): the inner type, the frame count, the coded payload
-LOG_SOURCES = ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS"]  # LINK-42's source byte
+LOG_SOURCES = ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS", "FTX"]  # LINK-42's source byte
 SUBSCRIBE, EVENT, HEARD, MSGS, MSG_SEND, MSG_STOP = 0x50, 0x51, 0x52, 0x53, 0x54, 0x55  # LINK-43 - LINK-49
 MSG_DELETE = 0x59  # LINK-52
 MSG_READ = 0x5A  # LINK-52.1
@@ -102,14 +102,16 @@ POSITION = 7  # LINK-53: a channel's position by number, <ii lat, lon in 1e-7 de
 DATA_READ, DATA_WRITE = 0x61, 0x62  # LINK-59, LINK-60 (decision 333): the SPI data range raw (writes: the cable only)
 CLOCK = 0x63  # LINK-65 (decision 340): set or read the radio's clock
 SSB_WRITE = 0x64  # LINK-73 (decision 457): the SSB patch into a radio on Ferrite (Console sends it)
+MAP_INFO = 0x65  # APRS map v2 §10: the tile map image's state, version, ntiles, generation, total_len and error
+MAP_WRITE = 0x66  # APRS map v2 §10: the tile map image written through its own path (the USB cable only)
 STATE, TUNE = 0x34, 0x35  # LINK-67, LINK-68 (decision 373): the radio state record, a slot tuned by command
+TIME_SYNC, TIME_SET = 0x67, 0x68  # FR-2/FR-4: read-only time measurement at T2/T3, and manual UTC set
 BEACON = 0x36  # LINK-69: a beacon now, as the radio's own
 PHONE_POS = 0x37  # LINK-72: the phone's position (GPS-3.1: used locally, never beaconed)
 QUICK, WAYPOINT, DTMF = 8, 9, 10  # LINK-54 - LINK-56: flags + text; name(16) <ii lat, lon, source; len + symbols + name
 WP_ADD = 0xFFFF  # LINK-55: WRITE_MANY's index for a new waypoint
 PRESET_SKIPS = 11  # LINK-58: a range preset's skipped frequencies, <I each (10 Hz), 0-48; b"" clears
-PAGER_NAME = 17  # LINK-75: a pager name, <I capcode + name (12, 0-padded); b"" clears
-ONE_FRAME = (CHANNEL, ZONE, PRESET, CONTACT, POSITION, QUICK, WAYPOINT, DTMF, PRESET_SKIPS, PAGER_NAME)  # READ_MANY/WRITE_MANY only; READ/WRITE are for SETTINGS and APRS (LINK-21)
+ONE_FRAME = (CHANNEL, ZONE, PRESET, CONTACT, POSITION, QUICK, WAYPOINT, DTMF, PRESET_SKIPS)  # READ_MANY/WRITE_MANY only; READ/WRITE are for SETTINGS and APRS (LINK-21)
 # SUBSCRIBE's mask and flags, EVENT's kinds (Appendix G)
 SUB_HEARD, SUB_MSGS, SUB_UI, SUB_LOG, RENEW = 1, 2, 4, 8, 1
 EV_HEARD, EV_MSG, EV_MSG_STATE, EV_UI, EV_LOG = 1, 2, 3, 4, 5
@@ -125,7 +127,7 @@ KEY_CODES = {"MENU": 6, "OK": 6, "BACK": 9, "EXIT": 9, "UP": 7, "DOWN": 8, "LEFT
              "8": 19, "9": 20, "STAR": 13, "*": 13, "HASH": 21, "#": 21, "SIDE1": 0, "PF1": 0, "SIDE2": 1, "PF2": 1}
 ACTIONS = {"short": KEY_SHORT, "long": KEY_LONG, "down": KEY_DOWN, "up": KEY_UP}
 STATUS = ["ok", "bad frame", "unknown type", "bad argument", "refused", "not authorised (send AUTH: --pin)",
-          "pending (asking on the radio)", "busy", "not found", "invalid", "cancelled"]
+          "pending (asking on the radio)", "busy", "not found", "invalid", "cancelled", "gps locked"]
 MODES = ["FM", "NFM", "AM"]
 
 

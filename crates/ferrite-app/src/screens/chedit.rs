@@ -7,7 +7,7 @@
 
 use super::edit::other_slots;
 use super::entry::{Entry, EntryFor};
-use super::forms::field_box;
+use super::forms::{field_box, field_box_channel};
 use super::nav::Dest;
 use super::shared::*;
 use super::text::TextFor;
@@ -243,9 +243,15 @@ impl View for ChEdit {
             lcd.fill(190, 23, 2, 20, BG);
             w::tag(lcd, 232, 25, b"EDIT", BLUE, BG);
         }
-        if app.dirty(R_NOTE, Mix::new().h(&ch.name).h(&(cell == NAME)).get()) {
+        let name_vx = 7 + 14 + text4_width(b"Name", &UI_12);
+        // same box as field_box_channel: x=7, w=226, cursor=false
+        let name_avail = (7 + 226 - name_vx - 4).max(0);
+        let name_total = crate::name_draw::width(&ch, cx.store, ferrite_core::name::SIZE_12);
+        let name_key = Mix::new().n(ch.num as u32).h(&ch.name[..]).get();
+        let name_shift = if cell == NAME { app.name_scroll.offset(name_key, name_total, name_avail, app.now()) } else { 0 };
+        if app.dirty(R_NOTE, Mix::new().h(&ch.name).h(&(cell == NAME)).n(name_shift as u32).get()) {
             // 20 tall, as the zone box: the 46 px digits reach up to row 68 (ferrite#33: the box touched them)
-            field_box(lcd, 7, 46, 226, 20, b"Name", ch.name(), cell == NAME, false);
+            field_box_channel(lcd, 7, 46, 226, 20, b"Name", &ch, cx.store, cell == NAME, false, name_shift, name_total);
         }
         // Regions: the grid takes 1-12, so the frequency uses R_SUB.
         // VFO-18.2: on the airband with the 8.33 kHz step, the channel name (VFO-18.3: unless 0 7 3 4 says frequency)

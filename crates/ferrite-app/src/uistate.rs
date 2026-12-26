@@ -10,7 +10,7 @@
 //!   something, the time since the last, the backlight off, the key lock, the active slot, the slot transmitting,
 //!   remote PTT, the exclusive mode running (MODE-1: off, scope, strip, tone, counter, fm, hf, xb) and whether
 //!   broadcast FM plays.
-//! - `bar lock=0 scan=0 watch=0 inbox=0 alert=0 gps=fix bt_on=1 bt=0 battery=80 low=0 cutoff=0 dry=0 lpm=0 vox=0 clock=14:32 utc=0 call=""`: the status bar
+//! - `bar lock=0 scan=0 watch=0 inbox=0 gps=fix bt_on=1 bt=0 battery=80 low=0 cutoff=0 dry=0 lpm=0 vox=0 clock=14:32 utc=0 call=""`: the status bar
 //!   (`call` the callsign drawn in the clock's place with no time, SBAR-2); while locked `lockmode=keypad`,
 //!   `allbutptt` or `all` follows `lock=1` (KEY-14).
 //! - `toast "head" "body"` or `popup "head" "body"` while one shows; `qmenu "PTT A" "Reverse" "off"` per row of the
@@ -299,6 +299,20 @@ fn kn(l: &mut Line, key: &str, n: u32) {
     let _ = uwrite!(l, " {}={}", key, n);
 }
 
+/// SAFE-8.5: the name of a given-up clock switch's step (`hal::clock::STUCK`: 11 the safe tick, `12 + Step as u8`
+/// a switch step in [`ferrite_core::clocktree::Step`]'s declared order).
+fn clock_stuck_name(stuck: u8) -> &'static str {
+    const STEPS: [&str; 9] = [
+        "clock.autostep", "clock.crystal", "clock.apb", "clock.plloff", "clock.dividers", "clock.pllconfig", "clock.lock",
+        "clock.pll", "clock.autostepoff",
+    ];
+    match stuck {
+        11 => "clock.tick",
+        12..=20 => STEPS[(stuck - 12) as usize],
+        _ => "?",
+    }
+}
+
 /// MHz with five decimals (10 Hz steps): "146.52000".
 fn mhz(l: &mut Line, f: Freq10) {
     let frac = f % 100_000;
@@ -341,7 +355,9 @@ fn keyed_remote_mode(app: &App, live: &LiveAll, l: &mut Line) {
         Mode::Hf => b"hf",
         Mode::Xb => b"xb",
         Mode::Sat => b"sat",
+        #[cfg(feature = "acars")]
         Mode::Acars => b"acars",
+        Mode::Ftx => b"ftx",
     });
 }
 
@@ -391,7 +407,7 @@ fn describe<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
     if let Some(l) = d.ln() {
         l.push(b"state");
         kn(l, "frame", app.frames);
-        kn(l, "ago", app.now.wrapping_sub(app.drawn_at));
+        kn(l, "ago", app.now().wrapping_sub(app.drawn_at));
         kn(l, "dark", app.dark() as u32);
         kn(l, "locked", app.locked() as u32);
         let _ = uwrite!(l, " active={}", letter(app.active) as char);
@@ -427,8 +443,11 @@ fn describe<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
             kn(l, "noise", dc[2]);
             kn(l, "fx25_failed", dc[3]);
             kn(l, "dropped", dc[4]);
+            if dc[18] != 0 {
+                kn(l, "capture_restarts", dc[18]); // APRS-56.7: in every build
+            }
             // APRS-56.4: bench builds only (decision 363); a tx build leaves them 0 and they aren't printed
-            if dc[5..].iter().any(|&n| n != 0) {
+            if dc[5..18].iter().any(|&n| n != 0) {
                 kn(l, "capture_ms", dc[5]); // PWR-26.9.1: squelch open to capture, last and longest
                 kn(l, "capture_max", dc[6]);
                 kn(l, "captures", dc[7]); // APRS-56.4: the path's later stages
@@ -473,7 +492,6 @@ fn describe<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         kn(l, "scan", b.scan as u32);
         kn(l, "watch", b.watch as u32);
         kn(l, "inbox", b.inbox as u32);
-        kn(l, "alert", b.alert as u32);
         l.push(match b.gps {
             GpsState::Off => b" gps=off".as_slice(),
             GpsState::Searching => b" gps=searching",
@@ -504,6 +522,10 @@ fn describe<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         kn(l, "switches", m.switches);
         kn(l, "held_us", m.held_us);
         kn(l, "why", m.why as u32);
+        // SAFE-8.5: only when a switch was given up (the local step's name)
+        if m.stuck != 0 {
+            let _ = uwrite!(l, " clock_stuck={}", clock_stuck_name(m.stuck));
+        }
         // SELF-9.1, SELF-9.3: the CPU over the last 10 s, awake at 24 MHz and at the build's speed, the time at 24
         for (k, v) in [("cpu", cx.dev.cpu_pct), ("cpu24", cx.dev.cpu_speeds[0]), ("cpu120", cx.dev.cpu_speeds[1]), ("at24", cx.dev.cpu_speeds[2])] {
             if let Some(v) = v {
@@ -745,7 +767,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
                 slot_word(l, t.slot);
                 kn(l, "remote", app.remote_keyed() as u32);
                 kn(l, "dial", t.dial as u32);
-                kn(l, "secs", app.now.wrapping_sub(app.radio.t0) / 1000);
+                kn(l, "secs", app.now().wrapping_sub(app.radio.t0) / 1000);
                 kn(l, "dry", app.dry_tx() as u32); // TX-48: "Dry TX: no RF" shown
             }
         }
@@ -783,7 +805,10 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         Screen::Hf(h) => hf_lines(app, cx, h, d),
         Screen::Sat(s) => sat_lines(app, &s, d),
         Screen::Sstv(s) => sstv_lines(app, cx, &s, d),
+        #[cfg(feature = "acars")]
         Screen::Acars(a) => acars_lines(app, cx, &a, d),
+        Screen::Ftx(s) => ftx_lines(app, cx, &s, d),
+        Screen::FtxRecords(s) => ftx_rec_lines(cx.store.data(), &s, d),
         Screen::Pin(p) => {
             // PIN-2, PIN-3: the heading, a star per digit typed (never the digits), the wait or attempts left
             if let Some(l) = d.ln() {
@@ -973,6 +998,7 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
     }
 }
 
+#[cfg(feature = "acars")]
 /// ACARS (chapter 27b, ACARS-9): `acars page=list n=10 sel=0 freq=131.550 [slot=A] [scan=131.725] strip=0 airlines=10 text=0 radio=1` (text:
 /// only messages with text listed, ACARS-4.2; slot: on the active slot's frequency, ACARS-3.1; scan: a scan on that frequency, ACARS-12; radio: the decoder listening on the frequency, ACARS-11); on a
 /// message's page also its fields: ` flight="AC0115" reg="C-FIUA" label="H1" up=0 crc=1 blocks=2 data=0 line=0`
@@ -1014,6 +1040,110 @@ fn acars_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::acars::Acars
         kn(l, "blocks", m.blocks as u32);
         kn(l, "data", m.is_data() as u32);
         kn(l, "line", s.line as u32);
+    }
+}
+
+/// FT8 (MENU 0 4 1): `ftx n=0 sel=0 freq=14.074 band=20m sb=USB proto=FT8 mode=STRM center=1200 seq=1 radio=1`, then one
+/// `row` per list line. A title is `row 0 "" "14:23:00 20m RX" grey`; a decode is `"+0.5 +05 1482"` and its text,
+/// with `sel` on the cursor.
+fn ftx_lines<S: ChannelStore>(app: &App, cx: &Cx<S>, s: &screens::ftx::Ftx, d: &mut Desc) {
+    ftx_readback(app, d, s, cx.store.data(), app.ftx_dsp_cfg(cx.live, cx.store).is_some());
+}
+
+fn ftx_readback(app: &App, d: &mut Desc, s: &screens::ftx::Ftx, data: &dyn crate::data::Data, radio: bool) {
+    let live = data.ftx();
+    let n = live.map_or(0, |a| a.len());
+    // SAT with the gates clear reports the live transponder dial; ground (and a gated SAT item) keeps the
+    // standard table dial.
+    let freq = crate::ftx::sat_dial(app, s).unwrap_or_else(|| crate::ftx::rx_freq(s));
+    let name = crate::ftx::band_label(s);
+    if let Some(l) = d.ln() {
+        l.push(b"ftx");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        let mut f = Buf::<16>::new();
+        screens::lists::mhz_text(freq, &mut f);
+        kq(l, "freq", f.as_bytes());
+        kq(l, "band", name.as_bytes());
+        kq(l, "sb", b"USB"); // FTX is always USB; satellite LSB uplink is the transponder mirror's job
+        kq(l, "proto", match s.proto() {
+            ferrite_core::msg::FtxProto::Ft8 => b"FT8".as_slice(),
+            ferrite_core::msg::FtxProto::Ft4 => b"FT4",
+        });
+        kq(l, "mode", match s.mode {
+            ferrite_core::msg::FtxMode::Stream => b"STRM".as_slice(),
+            ferrite_core::msg::FtxMode::Narrow => b"NRRW",
+        });
+        let center = if s.mode == ferrite_core::msg::FtxMode::Narrow {
+            crate::ftx::center_hz(s.mode, s.win)
+        } else if s.ft4 {
+            crate::ftx::FT4_CENTER_HZ
+        } else {
+            crate::ftx::center_hz(s.mode, s.win)
+        };
+        kn(l, "center", center as u32);
+        kn(l, "seq", s.seq as u32);
+        kn(l, "radio", radio as u32);
+    }
+    for i in 0..n {
+        match live.and_then(|a| a.at(i)) {
+            Some(crate::ftx::Item::Title(text, len)) => row(d, 0, b"", &text[..len as usize], i == s.cur.sel, false, true),
+            Some(crate::ftx::Item::Heard(h)) => {
+                let mut left = Buf::<20>::new();
+                let mut dt = [0u8; 4];
+                crate::ftx::dt_text(h.dt, &mut dt);
+                left.push(&dt);
+                left.push(b" ");
+                let sn = h.snr.clamp(-99, 99);
+                left.push(if sn < 0 { b"-" } else { b"+" });
+                let a = sn.unsigned_abs();
+                if a < 10 {
+                    left.push(b"0");
+                }
+                let _ = uwrite!(left, "{} {}", a, h.hz);
+                row(d, 0, left.as_bytes(), h.text(), i == s.cur.sel, false, false);
+            }
+            Some(crate::ftx::Item::Tx { hz, text, len }) => {
+                let mut left = Buf::<20>::new();
+                let _ = uwrite!(left, "TX {}", hz);
+                row(d, 0, left.as_bytes(), &text[..len as usize], i == s.cur.sel, false, false);
+            }
+            None => {}
+        }
+    }
+}
+
+fn ftx_rec_lines(data: &dyn crate::data::Data, s: &screens::ftx_rec::FtxRecords, d: &mut Desc) {
+    let n = data.ftx_qsos();
+    if let Some(l) = d.ln() {
+        l.push(b"ftxrec");
+        kn(l, "n", n as u32);
+        kn(l, "sel", s.cur.sel as u32);
+        kn(l, "detail", s.detail as u32);
+    }
+    if s.detail {
+        if let Some(r) = data.ftx_qso(s.cur.sel) {
+            if let Some(l) = d.ln() {
+                l.push(b"qso");
+                kq(l, "my", r.my_call.as_bytes());
+                kq(l, "peer", r.peer_call.as_bytes());
+                kn(l, "stage", r.stage as u32);
+                kn(l, "complete", r.complete as u32);
+                kn(l, "start", r.start_time);
+                kn(l, "end", r.end_time);
+            }
+        }
+    } else {
+        for i in 0..n.min(16) {
+            if let Some(r) = data.ftx_qso(i) {
+                let mut left = Buf::<16>::new();
+                let _ = uwrite!(left, "TX{}", r.stage);
+                if !r.complete {
+                    left.push(b"*");
+                }
+                row(d, 0, left.as_bytes(), r.peer_call.as_bytes(), i == s.cur.sel, false, false);
+            }
+        }
     }
 }
 
@@ -1116,7 +1246,7 @@ fn sat_lines(app: &App, s: &screens::sat::SatScr, d: &mut Desc) {
         return;
     }
     let Some((p, sat, t, pr)) = app.sat_cur() else { return };
-    let now = app.sat_now().unwrap_or(0);
+    let now = app.sat_pred_now().unwrap_or(0);
     if let Some(l) = d.ln() {
         l.push(b"pass ");
         q(l, sat.name());
@@ -1384,7 +1514,7 @@ fn card<S: ChannelStore>(app: &App, cx: &Cx<S>, s: u8, d: &mut Desc) {
     kq(l, "head", head.as_bytes());
     let state = app.state(s, cx.live).0;
     kq(l, "state", state.as_bytes());
-    // TSRCH-13, DEC-6.1: the tone hint or the DTMF heard as the card draws it ("Heard 88.5", "DTMF 101#")
+    // TSRCH-13: the tone hint as the card draws it ("Heard 88.5")
     let mut h = Buf::<24>::new();
     if screens::shared::wide_state(state, &lv, cfg.rx_tone, &mut h) {
         kq(l, "hint", h.as_bytes());
@@ -1413,7 +1543,7 @@ fn card<S: ChannelStore>(app: &App, cx: &Cx<S>, s: u8, d: &mut Desc) {
         // the stations heard; C's own VFO (AM, say) is put aside meanwhile, so its chips would mislead.
         let data = cx.store.data();
         let mut last = Buf::<80>::new();
-        match app.aprs_card(data).filter(|k| matches!(k.holder, crate::aprs::Holder::Mode | crate::aprs::Holder::Pager)) {
+        match app.aprs_card(data).filter(|k| k.holder == crate::aprs::Holder::Mode) {
             // LINK-19.4: APRS mode's bottom line as drawn (the last heard since power-on, APRS-17.2)
             Some(k) => last.push(k.line.as_bytes()),
             None => crate::aprs::last_text(data, &mut last),
@@ -1422,12 +1552,11 @@ fn card<S: ChannelStore>(app: &App, cx: &Cx<S>, s: u8, d: &mut Desc) {
         app.beacon_text(data, &mut beacon);
         // APRS-29.2: Tracker decodes nothing, so its card has no last heard and no counts (its rows are `line=`)
         let tracker = app.aprs_holder() == Some(crate::aprs::Holder::Beacon);
-        let pager = app.aprs_holder() == Some(crate::aprs::Holder::Pager); // DEC-20.2: `last` is the newest page
         if !tracker {
             kq(l, "last", last.as_bytes());
         }
         kq(l, "beacon", beacon.as_bytes());
-        if !tracker && !pager {
+        if !tracker {
             let (boot, hour, _) = app.heard_counts(data);
             kn(l, "heard", boot as u32); // APRS-17.2: the card's counts, since power-on and in the last hour
             kn(l, "hour", hour as u32);
@@ -1454,7 +1583,6 @@ fn card<S: ChannelStore>(app: &App, cx: &Cx<S>, s: u8, d: &mut Desc) {
                     kn(l, "frames", heard as u32);
                 }
                 crate::aprs::Holder::Beacon => kq(l, "line", k.line.as_bytes()),
-                crate::aprs::Holder::Pager => kn(l, "pages", app.pages_boot as u32), // DEC-20.2
                 // LINK-19.4: which count the small card shows now (APRS-17.2: "14 heard", 1 "3 /hr")
                 crate::aprs::Holder::Mode => kn(l, "turn", 0), // APRS-17.2.1: the small card no longer flips
             }
@@ -1531,7 +1659,10 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Value(_) => "Value",
         Screen::Tones(_) => "Tones",
         Screen::Sstv(_) => "Sstv",
+        #[cfg(feature = "acars")]
         Screen::Acars(_) => "Acars",
+        Screen::Ftx(_) => "Ftx",
+        Screen::FtxRecords(_) => "FtxRecords",
         Screen::Text(_) => "Text",
         Screen::Save(_) => "Save",
         Screen::Confirm(_) => "Confirm",
@@ -1553,11 +1684,11 @@ pub fn id(s: Screen) -> &'static str {
         Screen::KeyTest(_) => "KeyTest",
         Screen::Link(_) => "Link",
         Screen::Hf(_) => "Hf",
-        Screen::Alert(_) => "Alert",
         Screen::Coming(_) => "Coming",
         Screen::Log(_) => "Log",
         Screen::Options(_) => "Options",
         Screen::Aprs(_) => "Aprs",
+        Screen::AprsMap(_) => "AprsMap",
         Screen::AprsSent(_) => "AprsSent",
         Screen::AprsTraffic(_) => "AprsTraffic",
         Screen::Msgs(_) => "Msgs",
@@ -1570,7 +1701,6 @@ pub fn id(s: Screen) -> &'static str {
         Screen::ScanLists(_) => "ScanLists",
         Screen::Recall(_) => "Recall",
         Screen::PosEntry(_) => "PosEntry",
-        Screen::SameCodes(_) => "SameCodes",
         Screen::AutoReply(_) => "AutoReply",
         Screen::Dtmf(_) => "Dtmf",
         Screen::Sat(s) => screens::sat::page_id(&s),

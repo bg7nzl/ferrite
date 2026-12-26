@@ -11,6 +11,7 @@
 use crate::font4::{Font4, Mask4};
 use crate::gfx::Gfx;
 use crate::panel::Panel;
+use crate::thunk::Draw;
 
 /// Pixels in one band: 240 x 8.
 pub const BAND_PX: usize = 1920;
@@ -22,8 +23,10 @@ pub struct Band<'a> {
     x: i32,
     y: i32,
     w: i32,
-    h: i32,
     win: (i32, i32, i32, i32),
+    /// Effective clip box (x0, x1, y0, y1), already intersected with the band's rectangle: a nested region's
+    /// drawing stays inside its own rectangle (set in [`Panel::clip`]).
+    clip: (i32, i32, i32, i32),
     cur: (i32, i32),
     fwd: Option<&'a mut dyn Panel>,
     /// A canvas drawn inside another's band: everything goes to `fwd`, the outer band.
@@ -38,11 +41,12 @@ impl Band<'_> {
     fn run(&mut self, n: u32) -> (Option<(usize, usize, usize)>, u32) {
         let (x, y) = self.cur;
         let (x0, _, x1, _) = self.win;
+        let (cx0, cx1, cy0, cy1) = self.clip;
         let take = ((x1 - x + 1).max(1) as u32).min(n);
         let mut inside = None;
-        if y >= self.y && y < self.y + self.h {
-            let a = x.max(self.x);
-            let b = (x + take as i32).min(self.x + self.w);
+        if y >= cy0 && y < cy1 {
+            let a = x.max(cx0);
+            let b = (x + take as i32).min(cx1);
             if b > a {
                 inside = Some((((y - self.y) * self.w + (a - self.x)) as usize, (a - x) as usize, (b - a) as usize));
             }
@@ -143,7 +147,7 @@ impl Panel for Band<'_> {
         match &self.fwd {
             Some(p) if self.thru => p.rows(),
             Some(_) => (0, crate::panel::H),
-            None => (self.y, self.y + self.h),
+            None => (self.clip.2, self.clip.3),
         }
     }
 
@@ -162,6 +166,26 @@ impl Panel for Band<'_> {
         }
     }
 
+    fn clip(&mut self, x0: i32, x1: i32, y0: i32, y1: i32) -> (i32, i32, i32, i32) {
+        match &mut self.fwd {
+            Some(p) if self.thru => p.clip(x0, x1, y0, y1),
+            Some(_) => (0, crate::panel::W, 0, crate::panel::H),
+            None => {
+                let old = self.clip;
+                self.clip = (old.0.max(x0), old.1.min(x1), old.2.max(y0), old.3.min(y1));
+                old
+            }
+        }
+    }
+
+    fn restore_clip(&mut self, c: (i32, i32, i32, i32)) {
+        match &mut self.fwd {
+            Some(p) if self.thru => p.restore_clip(c),
+            Some(_) => {}
+            None => self.clip = c,
+        }
+    }
+
     /// A canvas recording its region (DISP-29): what is drawn through this band goes into the recording.
     fn rec(&mut self) -> Option<&mut dyn Record> {
         match &mut self.fwd {
@@ -173,7 +197,18 @@ impl Panel for Band<'_> {
 
 /// Inside another canvas's band: draw straight into it (a second band on the stack would cost 3.75 KB more).
 fn thru(lcd: &mut dyn Panel) -> Band<'_> {
-    Band { buf: &mut [], x: 0, y: 0, w: 0, h: 0, win: (0, 0, 0, 0), cur: (0, 0), fwd: Some(lcd), thru: true, mask: None }
+    Band {
+        buf: &mut [],
+        x: 0,
+        y: 0,
+        w: 0,
+        win: (0, 0, 0, 0),
+        clip: (0, crate::panel::W, 0, crate::panel::H),
+        cur: (0, 0),
+        fwd: Some(lcd),
+        thru: true,
+        mask: None,
+    }
 }
 
 /// A band that passes everything straight to `lcd`, the panel or another band, and is what `lcd` is (on screen
@@ -187,26 +222,27 @@ pub fn direct(lcd: &mut dyn Panel) -> Band<'_> {
 /// `SINGLE_PASS`, DISP-29 on (the default): regions record their drawing once, and a new screen paints each pixel once. Off (the
 /// bench's `lcd paint old`, TERM-40): as before Oct 23, 2026, the drawing runs once per band and a new screen is
 /// cleared first, to compare the two by eye on the radio.
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", test)))]
 static SINGLE_PASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-// On the host each test thread has its own, so a test comparing the two can't change another's drawing.
-#[cfg(feature = "std")]
+// On the host (and in its tests) each test thread has its own, so a test comparing the two can't change another's
+// drawing.
+#[cfg(any(feature = "std", test))]
 std::thread_local! {
     static SINGLE_PASS: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
 }
 
 /// [`SINGLE_PASS`]: on (the default) or off (`lcd paint old`).
 pub fn single_pass() -> bool {
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", test))]
     return SINGLE_PASS.with(|c| c.get());
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(any(feature = "std", test)))]
     SINGLE_PASS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn set_single_pass(on: bool) {
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", test))]
     SINGLE_PASS.with(|c| c.set(on));
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(any(feature = "std", test)))]
     SINGLE_PASS.store(on, core::sync::atomic::Ordering::Relaxed)
 }
 
@@ -261,6 +297,8 @@ const OP_MASK: u8 = 4;
 /// A nested [`banded`] region (x, y, w, h, bg), its drawing up to the matching [`OP_END`].
 const OP_BAND: u8 = 5;
 const OP_END: u8 = 6;
+/// A 4-bit RLE glyph from the user font pack (`CHANNEL_UTF8.md`; `Gfx::glyph_mask`).
+const OP_GLYPH: u8 = 7;
 const PTR: usize = core::mem::size_of::<usize>();
 
 impl Record for Rec<'_> {
@@ -331,6 +369,20 @@ impl dyn Record + '_ {
         self.put_i(&[x, y, w, h]);
         self.put(&bg.to_le_bytes());
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn glyph(&mut self, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: u16, bg: u16) {
+        let (Ok(w8), Ok(h8), Ok(n)) = (u8::try_from(w), u8::try_from(h), u16::try_from(bits.len())) else {
+            return self.fail();
+        };
+        self.put(&[OP_GLYPH]);
+        self.put_i(&[x, y]);
+        self.put(&[w8, h8]);
+        self.put(&fg.to_le_bytes());
+        self.put(&bg.to_le_bytes());
+        self.put(&n.to_le_bytes());
+        self.put(bits);
+    }
 }
 
 /// Recording: the primitives come here through [`Panel::rec`]; anything that writes pixels itself can't be
@@ -362,6 +414,8 @@ enum Op<'a> {
     Rounded(bool, i32, i32, i32, i32, i32, u16),
     Text(i32, i32, &'a [u8], &'static Font4, u16, u16, i32, i32),
     Mask(i32, i32, &'static Mask4, u16, Option<(&'static Mask4, u16)>, u16),
+    /// A user glyph's RLE bitmap (`Gfx::glyph_mask`).
+    Glyph(i32, i32, u8, u8, &'a [u8], u16, u16),
     /// A nested region and its recording.
     Band(i32, i32, i32, i32, u16, &'a [u8]),
 }
@@ -414,6 +468,13 @@ impl<'a> Rd<'a> {
                 let m2 = (p2 != 0).then(|| (unsafe { &*(p2 as *const Mask4) }, c2));
                 Op::Mask(x, y, m1, c1, m2, self.u16())
             }
+            OP_GLYPH => {
+                let (x, y) = (self.i(), self.i());
+                let (w, h) = (self.u8(), self.u8());
+                let (fg, bg) = (self.u16(), self.u16());
+                let n = self.u16() as usize;
+                Op::Glyph(x, y, w, h, self.bytes(n), fg, bg)
+            }
             OP_BAND => {
                 let (x, y, w, h, bg) = (self.i(), self.i(), self.i(), self.i(), self.u16());
                 let start = self.0;
@@ -443,6 +504,7 @@ fn replay(rec: &[u8], p: &mut dyn Panel, bands: bool, at: &mut RleCache) {
                 out(y0.max(top), y1.min(top + f.line_h as i32))
             }
             Op::Mask(_, y, m1, ..) => out(y, y + m1.h as i32),
+            Op::Glyph(_, y, _, h, ..) => out(y, y + h as i32),
         };
         if skip {
             continue;
@@ -471,10 +533,13 @@ fn replay(rec: &[u8], p: &mut dyn Panel, bands: bool, at: &mut RleCache) {
                 }
             },
             Op::Mask(x, y, m1, c1, m2, bg) => p.mask4(x, y, m1, c1, m2, bg),
+            Op::Glyph(x, y, w, h, bits, fg, bg) => p.glyph_mask(x, y, w as i32, h as i32, bits, fg, bg),
             Op::Band(x, y, w, h, bg, inner) if bands => band_rec(p, x, y, w, h, bg, inner),
             Op::Band(x, y, w, h, bg, inner) => {
                 p.fill(x, y, w, h, bg);
+                let old = p.clip(x, x + w, y, y + h);
                 replay(inner, p, false, at);
+                p.restore_clip(old);
             }
         }
     }
@@ -512,8 +577,8 @@ impl RleCache {
 /// once, recorded, and the recording is replayed into each band (DISP-29); a drawing too big to record runs once
 /// per band. On the host (`std`) a last pass hands the text hints to the panel, for the simulator's screen reading.
 #[inline]
-pub fn banded<P: Panel>(lcd: &mut P, x: i32, y: i32, w: i32, h: i32, bg: u16, mut draw: impl FnMut(&mut Band)) {
-    region(lcd, x, y, w, h, bg, &mut draw);
+pub fn banded<P: Panel, F: FnMut(&mut Band)>(lcd: &mut P, x: i32, y: i32, w: i32, h: i32, bg: u16, mut draw: F) {
+    region(lcd, x, y, w, h, bg, Draw::new(&mut draw));
 }
 
 /// [`banded`] for part of the screen drawn again (a box gone, the screen under it repainted): the drawing covers
@@ -529,14 +594,14 @@ pub fn banded_part<P: Panel>(lcd: &mut P, x: i32, y: i32, w: i32, h: i32, bg: u1
 /// [`banded`]'s body, one copy for every caller: generic, it was copied into each call site, and DISP-29's recording
 /// branch made those copies 18 KB of slow flash (Oct 23, 2026).
 #[inline(never)]
-fn region(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw: &mut dyn FnMut(&mut Band)) {
+fn region(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, mut draw: Draw) {
     if w <= 0 || h <= 0 {
         return;
     }
     if let Some(r) = lcd.rec() {
         // inside a recording: the region, its drawing, its end (DISP-29)
         r.band(x, y, w, h, bg);
-        draw(&mut thru(lcd));
+        draw.run(&mut thru(lcd));
         if let Some(r) = lcd.rec() {
             r.put(&[OP_END]);
         }
@@ -544,7 +609,10 @@ fn region(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw: &m
     }
     if lcd.offscreen() {
         Gfx::fill(lcd, x, y, w, h, bg);
-        return draw(&mut thru(lcd));
+        let old = lcd.clip(x, x + w, y, y + h);
+        draw.run(&mut thru(lcd));
+        lcd.restore_clip(old);
+        return;
     }
     band_out(lcd, x, y, w, h, bg, draw);
 }
@@ -552,12 +620,12 @@ fn region(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw: &m
 /// What a region's bands draw: its recording, or the drawing itself once per band.
 enum Src<'a> {
     Rec(&'a [u8]),
-    Draw(&'a mut dyn FnMut(&mut Band)),
+    Draw(Draw<'a>),
 }
 
 /// [`banded`]'s bands: the buffer, and the recording at its start, live in this frame alone.
 #[inline(never)]
-fn band_out(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw: &mut dyn FnMut(&mut Band)) {
+fn band_out(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, mut draw: Draw) {
     let mut buf = [0u16; BAND_PX];
     // SAFETY: the first REC_MAX_PX pixels as bytes (u8 has no alignment, and any bytes are valid u16s after).
     let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), REC_MAX_PX * 2) };
@@ -565,7 +633,7 @@ fn band_out(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw: 
     if !rec.over {
         ran();
         let t0 = crate::prof::now();
-        draw(&mut thru(&mut rec));
+        draw.run(&mut thru(&mut rec));
         crate::prof::add(crate::prof::REC, t0);
     }
     let n = if rec.over { 0 } else { rec.n };
@@ -624,12 +692,12 @@ fn bands(lcd: &mut dyn Panel, px: &mut [u16], x: i32, y: i32, w: i32, h: i32, bg
         px[..n].fill(bg);
         crate::prof::add(crate::prof::PUSH, t0);
         {
-            let mut band = Band { buf: &mut px[..n], x, y: by, w, h: bh, win: (0, 0, 0, 0), cur: (0, 0), fwd: None, thru: false, mask: None };
+            let mut band = Band { buf: &mut px[..n], x, y: by, w, win: (0, 0, 0, 0), clip: (x, x + w, by, by + bh), cur: (0, 0), fwd: None, thru: false, mask: None };
             match &mut src {
                 Src::Rec(r) => replay(r, &mut band, false, &mut at),
                 Src::Draw(d) => {
                     ran();
-                    d(&mut band)
+                    d.run(&mut band)
                 }
             }
         }
@@ -643,10 +711,10 @@ fn bands(lcd: &mut dyn Panel, px: &mut [u16], x: i32, y: i32, w: i32, h: i32, bg
     crate::prof::add(crate::prof::BANDS, tb);
     if cfg!(feature = "std") {
         // the text hints: windows and hints to the panel, pixels nowhere
-        let mut band = Band { buf: &mut [], x, y, w, h, win: (0, 0, 0, 0), cur: (0, 0), fwd: Some(lcd), thru: false, mask: None };
+        let mut band = Band { buf: &mut [], x, y, w, win: (0, 0, 0, 0), clip: (0, crate::panel::W, 0, crate::panel::H), cur: (0, 0), fwd: Some(lcd), thru: false, mask: None };
         match &mut src {
             Src::Rec(r) => replay(r, &mut band, false, &mut RleCache::default()),
-            Src::Draw(d) => d(&mut band),
+            Src::Draw(d) => d.run(&mut band),
         }
     }
 }
@@ -685,7 +753,8 @@ pub fn fresh(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, bg: u16, draw:
 }
 
 /// The background of [`fresh`]: `bg` wherever no opaque primitive of `rec` paints, rows of runs merged into
-/// rectangles while they repeat.
+/// rectangles while they repeat. A glyph paints only its ink pixels, so its box is not opaque: the background
+/// (or an earlier fill) stays under the pixels it does not cover.
 #[inline(never)]
 fn cover(lcd: &mut dyn Panel, rec: &[u8], x: i32, y: i32, w: i32, h: i32, bg: u16) {
     const WORDS: usize = (crate::panel::W as usize).div_ceil(32);
@@ -732,7 +801,7 @@ fn cover(lcd: &mut dyn Panel, rec: &[u8], x: i32, y: i32, w: i32, h: i32, bg: u1
                     mark(ax + rad, ay, aw - 2 * rad, ah);
                     mark(ax, ay + rad, aw, ah - 2 * rad);
                 }
-                Op::Rounded(true, ..) => {}
+                Op::Rounded(true, ..) | Op::Glyph(..) => {}
                 Op::Text(tx, baseline, s, f, _, _, ty0, ty1) => {
                     let top = baseline - f.ascent as i32;
                     let (a, b) = (ty0.max(top), ty1.min(top + f.line_h as i32));
@@ -784,27 +853,33 @@ fn next_bit(b: &[u32], mut c: i32, end: i32, set: bool) -> i32 {
 }
 
 /// As [`banded`], for a shape drawn over what is already on screen (a popup with rounded corners): only the
-/// pixels `draw` paints go to the panel, a run at a time, so the rest keeps what was under it.
+/// pixels `draw` paints go to the panel, a run at a time, so the rest keeps what was under it. Inside a recording
+/// (`fresh` or an outer `banded`) it does not clip to its own rectangle: its primitives go into the outer
+/// recording and on replay are clipped only by that outer region.
 #[inline]
-pub fn banded_over<P: Panel>(lcd: &mut P, x: i32, y: i32, w: i32, h: i32, mut draw: impl FnMut(&mut Band)) {
-    over(lcd, x, y, w, h, &mut draw);
+pub fn banded_over<P: Panel, F: FnMut(&mut Band)>(lcd: &mut P, x: i32, y: i32, w: i32, h: i32, mut draw: F) {
+    over(lcd, x, y, w, h, Draw::new(&mut draw));
 }
 
-/// [`banded_over`]'s body, one copy for every caller (as [`region`]).
+/// [`banded_over`]'s body, one copy for every caller (as [`region`]). Inside a recording it keeps no clip of its
+/// own: the drawing is recorded into the outer region and clipped only to that outer region on replay.
 #[inline(never)]
-fn over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, draw: &mut dyn FnMut(&mut Band)) {
+fn over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, mut draw: Draw) {
     if w <= 0 || h <= 0 {
         return;
     }
     if lcd.offscreen() {
-        return draw(&mut thru(lcd));
+        let old = lcd.clip(x, x + w, y, y + h);
+        draw.run(&mut thru(lcd));
+        lcd.restore_clip(old);
+        return;
     }
     band_over(lcd, x, y, w, h, draw);
 }
 
 /// [`banded_over`]'s bands: the buffer and mask live in this frame alone.
 #[inline(never)]
-fn band_over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, draw: &mut dyn FnMut(&mut Band)) {
+fn band_over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, mut draw: Draw) {
     let w = w.min(BAND_PX as i32);
     let rows = (BAND_PX as i32 / w).max(1);
     let mut buf = [0u16; BAND_PX];
@@ -816,8 +891,8 @@ fn band_over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, draw: &mut dyn
         mask.fill(0);
         {
             let mut band =
-                Band { buf: &mut buf[..n], x, y: by, w, h: bh, win: (0, 0, 0, 0), cur: (0, 0), fwd: None, thru: false, mask: Some(&mut mask) };
-            draw(&mut band);
+                Band { buf: &mut buf[..n], x, y: by, w, win: (0, 0, 0, 0), clip: (x, x + w, by, by + bh), cur: (0, 0), fwd: None, thru: false, mask: Some(&mut mask) };
+            draw.run(&mut band);
         }
         for r in 0..bh {
             let mut c = 0;
@@ -839,8 +914,8 @@ fn band_over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, draw: &mut dyn
         by += bh;
     }
     if cfg!(feature = "std") {
-        let mut band = Band { buf: &mut [], x, y, w, h, win: (0, 0, 0, 0), cur: (0, 0), fwd: Some(lcd), thru: false, mask: None };
-        draw(&mut band);
+        let mut band = Band { buf: &mut [], x, y, w, win: (0, 0, 0, 0), clip: (0, crate::panel::W, 0, crate::panel::H), cur: (0, 0), fwd: Some(lcd), thru: false, mask: None };
+        draw.run(&mut band);
     }
 }
 
@@ -848,7 +923,7 @@ fn band_over(lcd: &mut dyn Panel, x: i32, y: i32, w: i32, h: i32, draw: &mut dyn
 mod tests {
     use super::*;
     use crate::fb::FrameBuffer;
-    use crate::gfx::Gfx;
+    use crate::gfx::{blend, Gfx};
 
     /// DISP-25: a blank-then-draw region drawn through the bands ends as drawn directly, with every pixel written
     /// once and no flicker.
@@ -986,5 +1061,161 @@ mod tests {
         banded(&mut fb, 0, 0, 10, -1, 0xFFFF, |b| b.fill(0, 0, 10, 10, 0xFFFF));
         banded_over(&mut fb, 0, 0, 10, 0, |b| b.fill(0, 0, 10, 10, 0xFFFF));
         assert!(fb.writes.iter().all(|&w| w == 0));
+    }
+
+    /// Inks past a nested region's rectangle on every side (fill, text, glyph masks).
+    fn nested_shapes(p: &mut dyn Panel, ix: i32, iy: i32, iw: i32, ih: i32) {
+        p.fill(ix - 10, iy + 6, iw + 20, 12, 0xF800);
+        p.text4_rows(ix - 10, iy + 46, &[b'W'; 48], &NAME_22, 0xFFE0, 0x0841, iy, iy + ih);
+        let bits = [0x6F; 20];
+        p.glyph_mask(ix - 10, iy + 60, 48, 20, &bits, 0x07E0, 0x0841);
+        p.glyph_mask(ix + iw - 30, iy + 60, 48, 20, &bits, 0x001F, 0x0841);
+    }
+
+    /// A nested region (depth 2) clips text, glyph masks and fills to its own rectangle, not its parent's, and
+    /// ends as clearing and drawing with that clip does: recorded and per band.
+    #[test]
+    fn nested_banded_clips_to_its_own_region() {
+        let (ox, oy, ow, oh) = (10, 20, 220, 140);
+        let (ix, iy, iw, ih) = (24, 36, 180, 90);
+        let (outer_bg, inner_bg) = (0x0841, 0x2104);
+        for single in [true, false] {
+            set_single_pass(single);
+            let mut want = noisy();
+            Gfx::fill(&mut want as &mut dyn Panel, ox, oy, ow, oh, outer_bg);
+            Gfx::fill(&mut want as &mut dyn Panel, ix, iy, iw, ih, inner_bg);
+            let mut tmp = FrameBuffer::new();
+            Gfx::fill(&mut tmp as &mut dyn Panel, ix, iy, iw, ih, inner_bg);
+            nested_shapes(&mut tmp as &mut dyn Panel, ix, iy, iw, ih);
+            for y in iy..iy + ih {
+                for x in ix..ix + iw {
+                    let i = (y * 240 + x) as usize;
+                    want.px[i] = tmp.px[i];
+                }
+            }
+            let mut fb = noisy();
+            banded(&mut fb, ox, oy, ow, oh, outer_bg, |b| {
+                banded(b, ix, iy, iw, ih, inner_bg, |b| nested_shapes(b, ix, iy, iw, ih));
+            });
+            assert_same(&fb, &want, if single { "single pass" } else { "per band" });
+            for y in oy..oy + oh {
+                for x in ox..ox + ow {
+                    let inside = (ix..ix + iw).contains(&x) && (iy..iy + ih).contains(&y);
+                    if !inside {
+                        assert_eq!(fb.at(x, y), outer_bg, "single {single}: leaked at {x},{y}");
+                    }
+                }
+            }
+        }
+        set_single_pass(true);
+    }
+
+    /// A nested [`banded_over`] clips what it paints to its own rectangle too: outside it the parent's drawing
+    /// stays as it was.
+    #[test]
+    fn nested_banded_over_clips_to_its_own_region() {
+        let (ox, oy, ow, oh) = (10, 20, 220, 140);
+        let (ix, iy, iw, ih) = (24, 36, 180, 90);
+        let outer_c = 0x001F;
+        for single in [true, false] {
+            set_single_pass(single);
+            let mut want = noisy();
+            Gfx::fill(&mut want as &mut dyn Panel, ox, oy, ow, oh, outer_c);
+            let mut tmp = FrameBuffer::new();
+            tmp.px.copy_from_slice(&want.px);
+            nested_shapes(&mut tmp as &mut dyn Panel, ix, iy, iw, ih);
+            for y in iy..iy + ih {
+                for x in ix..ix + iw {
+                    let i = (y * 240 + x) as usize;
+                    want.px[i] = tmp.px[i];
+                }
+            }
+            let mut fb = noisy();
+            banded_over(&mut fb, ox, oy, ow, oh, |b| {
+                b.fill(ox, oy, ow, oh, outer_c);
+                banded_over(b, ix, iy, iw, ih, |b| nested_shapes(b, ix, iy, iw, ih));
+            });
+            assert_same(&fb, &want, if single { "over single" } else { "over per band" });
+            for y in oy..oy + oh {
+                for x in ox..ox + ow {
+                    let inside = (ix..ix + iw).contains(&x) && (iy..iy + ih).contains(&y);
+                    if !inside {
+                        assert_eq!(fb.at(x, y), outer_c, "single {single}: over leaked at {x},{y}");
+                    }
+                }
+            }
+        }
+        set_single_pass(true);
+    }
+
+    /// Depth 3: an inner region's ink stays in its own rectangle, the parent's clip comes back after it, and
+    /// the outer clip comes back after the middle one.
+    #[test]
+    fn deep_nesting_saves_and_restores_each_clip() {
+        let (r1, r2, r3) = ((10, 20, 220, 140), (30, 40, 160, 80), (50, 55, 60, 30));
+        let (bg1, bg2, bg3) = (0x0841, 0x2104, 0x39E7);
+        for single in [true, false] {
+            set_single_pass(single);
+            let mut fb = noisy();
+            banded(&mut fb, r1.0, r1.1, r1.2, r1.3, bg1, |b| {
+                banded(b, r2.0, r2.1, r2.2, r2.3, bg2, |b| {
+                    banded(b, r3.0, r3.1, r3.2, r3.3, bg3, |b| {
+                        b.fill(0, 20, 240, 160, 0xFF00);
+                    });
+                    b.fill(r2.0, 100, r2.2, 10, 0x001F);
+                });
+                b.fill(r1.0, 130, r1.2, 10, 0xF800);
+            });
+            let mut want = noisy();
+            Gfx::fill(&mut want as &mut dyn Panel, r1.0, r1.1, r1.2, r1.3, bg1);
+            Gfx::fill(&mut want as &mut dyn Panel, r2.0, r2.1, r2.2, r2.3, bg2);
+            Gfx::fill(&mut want as &mut dyn Panel, r3.0, r3.1, r3.2, r3.3, bg3);
+            Gfx::fill(&mut want as &mut dyn Panel, r3.0, r3.1, r3.2, r3.3, 0xFF00);
+            Gfx::fill(&mut want as &mut dyn Panel, r2.0, 100, r2.2, 10, 0x001F);
+            Gfx::fill(&mut want as &mut dyn Panel, r1.0, 130, r1.2, 10, 0xF800);
+            assert_same(&fb, &want, if single { "depth 3 single" } else { "depth 3 per band" });
+            for y in r1.1..r1.1 + r1.3 {
+                for x in r1.0..r1.0 + r1.2 {
+                    let in2 = (r2.0..r2.0 + r2.2).contains(&x) && (r2.1..r2.1 + r2.3).contains(&y);
+                    let in3 = (r3.0..r3.0 + r3.2).contains(&x) && (r3.1..r3.1 + r3.3).contains(&y);
+                    if !in2 && !(130..140).contains(&y) {
+                        assert_eq!(fb.at(x, y), bg1, "single {single}: outer leak at {x},{y}");
+                    }
+                    if in2 && !in3 && !(100..110).contains(&y) {
+                        assert_eq!(fb.at(x, y), bg2, "single {single}: middle leak at {x},{y}");
+                    }
+                }
+            }
+            assert_eq!(fb.at(r1.0 + 1, 135), 0xF800, "outer clip restored");
+            assert_eq!(fb.at(r2.0 + 1, 105), 0x001F, "middle clip restored");
+            assert_eq!(fb.at(r3.0 + 1, r3.1 + 1), 0xFF00, "inner fill clipped to r3");
+        }
+        set_single_pass(true);
+    }
+
+    /// Overlapping packed glyphs at the top level and inside a nested region: at the top level (the panel path)
+    /// the later glyph's box writes bg under its zero coverage, as before T4; inside the nested band only its
+    /// covered pixels go in, so the earlier glyph's ink is kept. `fresh` matches clearing the region and drawing.
+    #[test]
+    fn fresh_glyphs_keep_earlier_ink_and_match_clear_then_draw() {
+        fn shapes<P: Panel>(p: &mut P, bg: u16, inner_bg: u16) {
+            let a = [0x40, 0x00, 0x41];
+            let b = [0x00, 0x40, 0x01];
+            p.glyph_mask(10, 30, 4, 1, &a, 0xF800, bg);
+            p.glyph_mask(11, 30, 4, 1, &b, 0x07E0, bg);
+            banded(p, 40, 30, 40, 20, inner_bg, |n| {
+                n.glyph_mask(50, 40, 4, 1, &a, 0xF800, inner_bg);
+                n.glyph_mask(51, 40, 4, 1, &b, 0x07E0, inner_bg);
+            });
+        }
+        let (bg, inner_bg) = (0x0841, 0x1041);
+        let mut want = noisy();
+        Gfx::fill(&mut want as &mut dyn Panel, 0, 20, 240, 280, bg);
+        shapes(&mut want, bg, inner_bg);
+        let mut fb = noisy();
+        assert!(fresh(&mut fb, 0, 20, 240, 280, bg, &mut |b: &mut Band| shapes(b, bg, inner_bg)));
+        assert_same(&fb, &want, "fresh glyphs");
+        assert_eq!(fb.at(13, 30), crate::theme::map_bg(bg), "top-level later glyph's zero coverage writes bg");
+        assert_eq!(fb.at(53, 40), blend(inner_bg, 0xF800, 15), "nested earlier ink kept");
     }
 }

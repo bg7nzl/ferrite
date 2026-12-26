@@ -418,7 +418,6 @@ fn main() {
     shot!(2500, "counter");
     home(&mut app, &mut t);
     // FM broadcast and HF mode: group D's shots.
-    // The alert: group D's shot, as in the mock-up.
     // Squelch: SIDE1 held, the knob turned.
     app.key_down(Key::Side(1), t, &store);
     app.knob(1, t, &store);
@@ -469,7 +468,6 @@ fn main() {
     let shots: &[Shot] = &[
         ("event-log", Dest::EventLog, &[(Key::Down, 100)]),
         ("event-detail", Dest::EventLog, &[(Key::Down, 100), (Key::Down, 100), (Key::Menu, 100)]),
-        ("event-detail-pager", Dest::EventLog, &[(Key::Down, 100), (Key::Menu, 100)]),
         ("event-log-options", Dest::EventLog, &[(Key::Menu, 800)]),
         ("aprs-heard", Dest::AprsHeard, &[]),
         ("aprs-station", Dest::AprsHeard, &[(Key::Menu, 100)]),

@@ -184,7 +184,7 @@ impl Rig<Sample> {
 
 impl<S: ChannelStore + Apply> Rig<S> {
     fn with(store: S) -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         let dev = Device { battery_mv: 7900, clock_min: Some(14 * 60 + 32), ..Default::default() };
         Rig { app, store, term: Term::new(), vt: Vt::new(80, 24), dev, live: LiveAll::default(), now: 1000 }
@@ -274,10 +274,10 @@ fn auto_starts_on_enter_with_the_banner() {
     assert_eq!(r.term.page(), Page::Splash);
     assert!(r.vt.asked_size, "asks the terminal's size (TERM-15)");
     let top = r.vt.line(0);
-    assert!(top.starts_with(" Ferrite 0.9.10") && top.contains("RT-950 Pro") && top.contains("cable 115200"), "{top}");
+    assert!(top.starts_with(" Cementite 0.9.10") && top.contains("RT-950 Pro") && top.contains("cable 115200"), "{top}");
     assert!(top.ends_with("14:32"), "the clock at the far right: {top}");
     assert!(r.vt.rev[0].iter().all(|&v| v), "the top line is reverse video, full width");
-    assert!(r.vt.has("FERRITE 0.9.10 - free firmware for the RT-950 Pro"));
+    assert!(r.vt.has("CEMENTITE 0.9.10 - free firmware for the RT-950 Pro"));
     assert!(r.vt.has("Press Enter for the menu, ? for help"));
     assert!(r.vt.line(23).contains("Enter Menu"), "keys on the bottom line");
     // No ASCII art: nothing but the banner's three lines in the body.
@@ -304,7 +304,7 @@ fn cable_port_setting_decides() {
 #[test]
 fn main_menu_and_leaving() {
     let mut r = Rig::main();
-    assert!(r.vt.has("Ferrite terminal"));
+    assert!(r.vt.has("Cementite terminal"));
     let n = r.store.count();
     assert!(r.vt.has(&std::format!("2  Channels      {n} used of 4000")), "{}", r.vt.text());
     assert!(r.vt.has("8  About"));
@@ -325,7 +325,7 @@ fn main_menu_and_leaving() {
     assert_eq!(r.term.page(), Page::Main);
     r.send(b"\x03");
     assert_eq!(r.term.page(), Page::Off);
-    assert!(r.vt.has("Ferrite terminal closed"));
+    assert!(r.vt.has("Cementite terminal closed"));
     r.send(b"\r");
     assert_eq!(r.term.page(), Page::Splash);
 }
@@ -776,13 +776,12 @@ fn command_line_set_and_get() {
     assert_eq!(r.app.settings().aprs_share, 1, "{}", r.bottom());
     r.cmd("set 0 5 9 7 APRS first");
     assert_eq!(r.app.settings().aprs_share, 0, "{}", r.bottom());
-    // Typed values: the pager capcode (DEC-4), the custom APRS path (APRS-26), Popups (DEC-7).
-    r.cmd("set 0 4 2 4 1234567");
-    assert_eq!(r.app.set.pocsag_cap, 1_234_567);
-    r.cmd("set 0 4 2 4 none");
-    assert_eq!(r.app.set.pocsag_cap, 0);
-    r.cmd("set 0 4 2 4 9999999");
-    assert!(r.bottom().contains("a capcode up to 2097151"), "{}", r.bottom());
+    // Typed values: the custom APRS path (APRS-26). The old pager capcode and Popups rows are gone.
+    for bad in ["set 0 4 2 4 1234567", "set 0 4 2 4 none", "set 0 4 2 4 9999999", "set 0 4 4 off"] {
+        r.cmd(bad);
+        assert!(r.bottom().contains("menu number from MENU"), "{bad}: {}", r.bottom());
+    }
+    assert_eq!((r.app.set.spare_pager_cap, r.app.set.spare_popups), (0, true));
     r.cmd("set 0 5 9 2 wide2-2");
     assert_eq!(r.app.aprs_cfg().custom_text(), b"WIDE2-2");
     assert_eq!(r.app.aprs_cfg().path, crate::aprs::PATH_CUSTOM);
@@ -790,8 +789,6 @@ fn command_line_set_and_get() {
     assert!(r.bottom().contains("one or two entries"), "{}", r.bottom());
     r.cmd("set 0 5 9 2 None");
     assert!(r.app.aprs_cfg().custom_text().is_empty());
-    r.cmd("set 0 4 4 off");
-    assert!(!r.app.set.popups);
     // A wired value (the backlight timeout) is matched too, and a wrong one lists the choices and changes
     // nothing (on the radio, Oct 12, 2026, it listed them run together and left the timeout one step on).
     r.cmd("set 0 7 4 1 10 s");
@@ -954,7 +951,7 @@ fn command_channels() {
     assert!(r.raw().contains("ch 300 \"Test\" 146.60000 offset=-0.60000 mode=NFM tone=100.0 power=mid zone=1 squelch=6 skip"), "{}", r.raw());
     r.send(b"\r");
     assert_eq!(r.term.con, Con::Off);
-    assert!(r.vt.has("Ferrite terminal"), "the page again");
+    assert!(r.vt.has("Cementite terminal"), "the page again");
     r.cmd("ch 300 delete");
     assert!(r.store.by_num(299).is_none());
     // Clearing every channel needs their count typed.
@@ -984,7 +981,7 @@ fn command_lists() {
 fn dump_format() {
     let r = Rig::main();
     let d = dump(&r.app, &r.store, &r.dev);
-    assert_eq!(d[0], "# Ferrite dump v1, firmware 0.9.10");
+    assert_eq!(d[0], "# Cementite dump v1, firmware 0.9.10");
     for l in [
         "set 0 7 1 1 Dark                  # Theme",
         "set 0 7 1 2 Phosphor              # Colour",
@@ -1622,10 +1619,10 @@ fn debug_fsk() {
 
 #[cfg(feature = "bench")]
 /// TERM-36.1, TERM-36.2, TERM-36.3, TERM-36.4, TERM-36.6, TERM-36.9: `gps query N` sends CAS06 and shows the sentence
-/// sent and the module's TXT answer; `gps standby N` sends CAS12; `gps nmea off|on` CAS03 (all off, Ferrite's set on,
-/// GPS-34.1); `gps standby N quiet` NMEA off then CAS12; anything else (another CAS number, CAS00 save, CAS01 baud, a
-/// bad argument) is refused before it reaches the firmware. The query reads (allowed for an unapproved Bluetooth
-/// device, TERM-25), standby writes.
+/// sent and the module's TXT answer; `gps standby N` sends CAS12; `gps nmea off|on` CAS03 (all off, Ferrite's
+/// normal set GGA+RMC on, GPS-34.1); `gps standby N quiet` NMEA off then CAS12; anything else (another CAS number,
+/// CAS00 save, CAS01 baud, a bad argument) is refused before it reaches the firmware. The query reads (allowed for
+/// an unapproved Bluetooth device, TERM-25), standby writes.
 #[test]
 fn terminal_gps_casic() {
     let mut r = Rig::main();
@@ -1643,7 +1640,7 @@ fn terminal_gps_casic() {
     // GPS-34.1), and the quiet standby (NMEA off, then CAS12).
     for (c, want, shown) in [
         ("gps nmea off", DebugReq::Gps { id: 3, arg: 0, quiet: false }, "sent $PCAS03,0,0,0,0,0,0,0,0*02 CR LF"),
-        ("gps nmea on", DebugReq::Gps { id: 3, arg: 1, quiet: false }, "sent $PCAS03,1,0,5,5,1,0,0,0*02 CR LF"),
+        ("gps nmea on", DebugReq::Gps { id: 3, arg: 1, quiet: false }, "sent $PCAS03,1,0,0,0,1,0,0,0*02 CR LF"),
         ("gps standby 40 quiet", DebugReq::Gps { id: 12, arg: 40, quiet: true }, "sent $PCAS03,0,0,0,0,0,0,0,0*02 CR LF, 100 ms later $PCAS12,40*2A CR LF"),
     ] {
         r.send(b"\r");
@@ -2639,8 +2636,8 @@ fn settings_golden() {
                     r.app.set.callsign.push(c);
                 }
                 r.app.set.fixed_on = true;
-                r.app.set.same_codes[0] = 12345;
-                r.app.set.pocsag_cap = 1234;
+                r.app.set.spare_same_codes[0] = 12345;
+                r.app.set.spare_pager_cap = 1234;
                 r.app.set.pin_len = 4;
                 r.app.set.pin_mode = 1;
                 r.app.set.region = 2;
@@ -2788,10 +2785,8 @@ fn set_frequency_settings() {
     assert!(r.bottom().contains("APRS takes 64-300 MHz"), "{}", r.bottom());
     assert_eq!(r.app.aprs_freq(), ferrite_core::freq::mhz(145) + 49_500, "a refusal changes nothing");
     r.cmd("set 0 4 2 3 439.9875");
-    assert!(r.bottom().contains("0 4 2 3 Frequency: 439.987"), "{}", r.bottom());
-    assert_eq!(r.app.set.pocsag_freq, ferrite_core::freq::mhz(439) + 98_750);
-    r.cmd("set 0 4 2 3 439.987"); // as `get` and `dump` show it: kept, not cut to 439.98700
-    assert_eq!(r.app.set.pocsag_freq, ferrite_core::freq::mhz(439) + 98_750);
+    assert!(r.bottom().contains("menu number from MENU"), "{}", r.bottom());
+    assert_eq!(r.app.set.spare_pager_freq, ferrite_core::freq::mhz(439) + 98_750);
 }
 
 /// SQL-18.3, SQL-18.7: 0 9 5 says who decides the squelch, the chip by default; `set 0 9 5 software` and
@@ -2888,7 +2883,7 @@ fn command_answers_golden() {
         "set 0 6 9 FN25", "set 0 6 9 45.5 -75.6", "set 0 6 9 north", "set 0 6 9 none", "set 0 7 7 1", "set 0 7 7 x",
         "set 0 7 2 10", "set 0 1 1 Off", "set", "set x",
         "ch", "ch 12", "ch 999", "ch 4001", "ch x", "ch 12 power high", "ch 12 power ultra", "ch 12 tone 100.0",
-        "ch 12 tone 300.0", "ch 12 tone D023I", "ch 12 tone D028N", "ch 12 tone=D023N", "ch 12 rx 700", "ch 12 rx 7", "ch 12 rx 27.185",
+        "ch 12 tone 300.0", "ch 12 tone D023I", "ch 12 tone D028N", "ch 12 tone=D023N", "ch 12 rx 700", "ch 12 rx 7", "ch 12 rx 63", "ch 12 rx 27.185", "ch 12 rx 443.475",
         "ch 12 mode usb", "ch 12 mode am", "ch 12 zone 9", "ch 12 zone 1", "ch 12 \"Name", "ch 12 name \"New one\"",
         "ch 12 name \"Club \\\"north\\\"\"", "ch 12 offset +0.6", "ch 12 offset x", "ch 12 offset off", "ch 12 tx 147.0",
         "ch 12 step 12.5", "ch 12 step 7", "ch 12 squelch 6", "ch 12 squelch 99", "ch 12 squelch global",
@@ -2962,7 +2957,7 @@ fn command_answers_golden() {
     };
     for l in LINES {
         r.now += 100;
-        r.app.now = r.now;
+        r.app.set_now(r.now);
         run(&mut r, l, false, &mut out);
     }
     for l in LOADING {

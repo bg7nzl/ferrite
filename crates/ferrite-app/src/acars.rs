@@ -9,6 +9,10 @@
 //! and calls [`App::acars_tick`] each turn.
 
 use core::cell::RefCell;
+#[cfg(all(target_arch = "arm", feature = "acars"))]
+use core::cell::Cell;
+#[cfg(all(target_arch = "arm", feature = "acars"))]
+use core::sync::atomic::{AtomicBool, Ordering};
 use ferrite_core::acars::{self, Frame, Log, Msg};
 use ferrite_core::freq::Freq10;
 
@@ -113,7 +117,13 @@ pub fn step(own: &[u32; OWN], cur: u8, d: i32) -> u8 {
 
 /// The messages heard since power-on.
 pub struct AcarsLive {
+    #[cfg(not(all(target_arch = "arm", feature = "acars")))]
     log: RefCell<AcarsLog>,
+    /// Radio only: the log lives in the decoder-slot tail while ACARS owns the slot.
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    log: Cell<*mut RefCell<AcarsLog>>,
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    log_live: AtomicBool,
 }
 
 impl Default for AcarsLive {
@@ -124,7 +134,66 @@ impl Default for AcarsLive {
 
 impl AcarsLive {
     pub const fn new() -> Self {
-        AcarsLive { log: RefCell::new(Log::new()) }
+        AcarsLive {
+            #[cfg(not(all(target_arch = "arm", feature = "acars")))]
+            log: RefCell::new(Log::new()),
+            #[cfg(all(target_arch = "arm", feature = "acars"))]
+            log: Cell::new(core::ptr::null_mut()),
+            #[cfg(all(target_arch = "arm", feature = "acars"))]
+            log_live: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(not(all(target_arch = "arm", feature = "acars")))]
+    fn log_cell(&self) -> &RefCell<AcarsLog> {
+        &self.log
+    }
+
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    fn log_live_now(&self) -> bool {
+        self.log_live.load(Ordering::Acquire) && !self.log.get().is_null()
+    }
+
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    fn log_cell(&self) -> &RefCell<AcarsLog> {
+        // SAFETY: the radio binds this pointer to the slot tail. A closed log never touches it.
+        if self.log_live_now() {
+            unsafe { &*self.log.get() }
+        } else {
+            &EMPTY_LOG.0
+        }
+    }
+
+    /// Bytes the radio keeps in the decoder-slot tail.
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    pub const fn slot_log_len() -> usize {
+        core::mem::size_of::<RefCell<AcarsLog>>()
+    }
+
+    /// Radio only: place the message log in the decoder-slot tail.
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    pub fn bind_slot_log(&self, log: *mut u8) {
+        self.log.set(log.cast());
+        self.log_live.store(false, Ordering::Release);
+    }
+
+    /// Radio only: drop the tail log before DSP reuses that memory.
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    pub fn close_slot_log(&self) {
+        self.log_live.store(false, Ordering::Release);
+    }
+
+    /// Radio only: ACARS owns the tail. Opening it starts an empty log.
+    #[cfg(all(target_arch = "arm", feature = "acars"))]
+    pub fn sync_slot_log(&self, open: bool) {
+        if !open {
+            self.log_live.store(false, Ordering::Release);
+            return;
+        }
+        if !self.log_live.load(Ordering::Acquire) && !self.log.get().is_null() {
+            unsafe { self.log.get().write(RefCell::new(Log::new())) };
+            self.log_live.store(true, Ordering::Release);
+        }
     }
 
     /// A frame's bytes after SOH, heard at `now_s` on `freq` (ACARS-2.1). A frame that doesn't parse is
@@ -137,16 +206,28 @@ impl AcarsLive {
 
     #[inline(never)]
     fn push(&self, f: &Frame, freq: Freq10, now_s: u32) {
-        self.log.borrow_mut().push(f, freq, now_s);
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return;
+        }
+        self.log_cell().borrow_mut().push(f, freq, now_s);
     }
 
     /// Time passes: a message whose last block is overdue is kept as it is (ACARS-2.4).
     pub fn tick(&self, now_s: u32) {
-        self.log.borrow_mut().tick(now_s);
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return;
+        }
+        self.log_cell().borrow_mut().tick(now_s);
     }
 
     pub fn len(&self) -> u16 {
-        self.log.borrow().len()
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return 0;
+        }
+        self.log_cell().borrow().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,18 +235,30 @@ impl AcarsLive {
     }
 
     pub fn version(&self) -> u32 {
-        self.log.borrow().version
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return 0;
+        }
+        self.log_cell().borrow().version
     }
 
     /// Frames heard, those with a bad CRC, and copies dropped.
     pub fn counts(&self) -> (u16, u16, u16) {
-        let l = self.log.borrow();
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return (0, 0, 0);
+        }
+        let l = self.log_cell().borrow();
         (l.frames, l.bad, l.dups)
     }
 
     /// Message `i` (0 the newest), its text copied into `text` (cut to its length); the text's length.
     pub fn get(&self, i: u16, text: &mut [u8]) -> Option<(Msg, usize)> {
-        let l = self.log.borrow();
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return None;
+        }
+        let l = self.log_cell().borrow();
         let (m, t) = l.get(i)?;
         let n = t.len().min(text.len());
         text[..n].copy_from_slice(&t[..n]);
@@ -175,16 +268,32 @@ impl AcarsLive {
     /// The log itself, to read a message's text where it is (up to [`ferrite_core::acars::JOIN_MAX`]: too long to
     /// copy onto the stack). Nothing may be heard while it is held.
     pub fn log(&self) -> core::cell::Ref<'_, AcarsLog> {
-        self.log.borrow()
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return EMPTY_LOG.0.borrow();
+        }
+        self.log_cell().borrow()
     }
 
     pub fn clear(&self) {
-        self.log.borrow_mut().clear();
+        #[cfg(all(target_arch = "arm", feature = "acars"))]
+        if !self.log_live_now() {
+            return;
+        }
+        self.log_cell().borrow_mut().clear();
     }
 }
 
+#[cfg(all(target_arch = "arm", feature = "acars"))]
+struct EmptyLog(RefCell<AcarsLog>);
+#[cfg(all(target_arch = "arm", feature = "acars"))]
+unsafe impl Sync for EmptyLog {}
+#[cfg(all(target_arch = "arm", feature = "acars"))]
+static EMPTY_LOG: EmptyLog = EmptyLog(RefCell::new(Log::new()));
+
 impl crate::App {
     /// ACARS-11: the decoder wanted: the ACARS mode running and the radio listening on the frequency picked.
+    #[cfg(feature = "acars")]
     pub fn acars_decoding(&self, live: &ferrite_core::msg::LiveAll) -> bool {
         let want = self.acars_freq();
         let on = self.radio.mode == crate::screens::activity::Mode::Acars;
@@ -232,12 +341,13 @@ impl crate::App {
 
     /// ACARS-12: SIDE2 on the ACARS screen starts a scan (the store's list read once), or stops it (back on the
     /// frequency picked).
+    #[cfg(feature = "acars")]
     pub fn acars_scan_toggle(&mut self, st: &impl crate::chan::ChannelStore) {
         self.radio.acars_scan = match self.radio.acars_scan {
             Some(_) => None,
             None => {
                 let freq = scan_set(&st.data().acars_own(), 0).unwrap_or(FREQS[0]);
-                Some(Scan { pos: 0, freq, held: false, frames: u16::MAX, at: self.now, base: 0, mark: 0 })
+                Some(Scan { pos: 0, freq, held: false, frames: u16::MAX, at: self.now(), base: 0, mark: 0 })
             }
         };
     }
@@ -245,6 +355,7 @@ impl crate::App {
     /// ACARS-12: one turn of a scan: it waits on a frequency [`SCAN_DWELL_MS`] once the radio listens there, while
     /// the squelch is open (up to [`SCAN_OPEN_MAX_MS`] without a frame), and [`SCAN_HOLD_MS`] after each frame
     /// heard; then on to the next, round the set. It ends with the ACARS mode.
+    #[cfg(feature = "acars")]
     pub fn acars_scan_tick(&mut self, live: &ferrite_core::msg::LiveAll, st: &impl crate::chan::ChannelStore) {
         let on = self.radio.mode == crate::screens::activity::Mode::Acars;
         if on && self.set.acars_freq >= OWN_BASE && self.radio.acars_own_f == 0 {
@@ -255,7 +366,7 @@ impl crate::App {
             self.radio.acars_scan = None;
             return;
         }
-        let now = self.now;
+        let now = self.now();
         let frames = st.data().acars().map_or(0, |l| l.counts().0);
         let listening = self.acars_decoding(live);
         if s.frames == u16::MAX {
@@ -290,14 +401,14 @@ impl crate::App {
     /// radio listens on.
     pub fn acars_heard(&self, st: &impl crate::chan::ChannelStore, bytes: &[u8]) {
         if let Some(live) = st.data().acars() {
-            let _ = live.frame(bytes, self.acars_freq(), self.now / 1000);
+            let _ = live.frame(bytes, self.acars_freq(), self.now() / 1000);
         }
     }
 
     /// ACARS-2.4: time passes for the messages waiting for their next block.
     pub fn acars_tick(&self, st: &impl crate::chan::ChannelStore) {
         if let Some(live) = st.data().acars() {
-            live.tick(self.now / 1000);
+            live.tick(self.now() / 1000);
         }
     }
 }

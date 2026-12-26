@@ -15,7 +15,16 @@ use ferrite_ui::text::Buf;
 pub struct RadioData {
     pub aprs: AprsLive,
     /// ACARS (chapter 27b): the messages heard since power-on.
+    #[cfg(feature = "acars")]
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on.
+    pub ftx: crate::ftx::FtxLive,
+    /// FT8MAP-2: the map's recent fields, kept across leaving and entering the screen.
+    pub ftx_recent: crate::ftx_recent::RecentFields,
+    /// FT8MAP-13: the map's old cells, so updates repaint only their boxes.
+    pub map_marks: crate::screens::ftx_map::MapMarks,
+    /// The APRS map's session: station snapshot, viewport and paged job.
+    pub aprs_map: crate::screens::aprs_map::MapSession,
     cfg: Cell<AprsCfg>,
     callsign: Cell<Buf<10>>,
     /// The GPS as the screens read it: the UI task feeds it the GPS task's watches.
@@ -36,7 +45,12 @@ impl RadioData {
     pub const fn new() -> Self {
         RadioData {
             aprs: AprsLive::new(),
+            #[cfg(feature = "acars")]
             acars: crate::acars::AcarsLive::new(),
+            ftx: crate::ftx::FtxLive::new(),
+            ftx_recent: crate::ftx_recent::RecentFields::new(),
+            map_marks: crate::screens::ftx_map::MapMarks::new(),
+            aprs_map: crate::screens::aprs_map::MapSession::new(),
             cfg: Cell::new(AprsCfg::DEFAULT),
             callsign: Cell::new(Buf::new()),
             gps: GpsData::new(),
@@ -91,7 +105,34 @@ impl Data for RadioData {
     }
 
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
-        Some(&self.acars)
+        #[cfg(feature = "acars")]
+        {
+            Some(&self.acars)
+        }
+        #[cfg(not(feature = "acars"))]
+        {
+            None
+        }
+    }
+
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        Some(&self.ftx)
+    }
+
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        Some(&self.ftx_recent)
+    }
+
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        Some(&self.map_marks)
+    }
+
+    fn aprs_map(&self) -> Option<&crate::screens::aprs_map::MapSession> {
+        Some(&self.aprs_map)
+    }
+
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
+        Some(&self.gps)
     }
 
     fn stations(&self) -> u16 {
@@ -123,7 +164,7 @@ impl Data for RadioData {
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
-        Some(self.aprs.traffic())
+        self.aprs.traffic()
     }
 
     fn beacons_sent(&self) -> u16 {

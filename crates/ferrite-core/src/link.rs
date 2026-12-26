@@ -232,6 +232,18 @@ pub mod msg {
     /// The SI4732's SSB patch into a radio already on Ferrite (HF-18, LINK-8, LINK-73; [`super::ssb`]): Console takes
     /// it from the owner's stock .BTF and sends it in records; only the Storage task writes it, to its own region.
     pub const SSB_WRITE: u8 = 0x64;
+    /// The tile map image's state (APRS map v2, §10; [`super::map`]): the 13-byte record `state, version, ntiles,
+    /// generation, total_len, error`.
+    pub const MAP_INFO: u8 = 0x65;
+    /// The tile map image written through its own path (APRS map v2, §10; [`super::map`]): the cable only, never
+    /// `DATA_WRITE`; only the Storage task writes the `MAP` region.
+    pub const MAP_WRITE: u8 = 0x66;
+    /// FR-2: a read-only four-timestamp clock measurement (empty payload; see [`super::time`]). The answer carries
+    /// the receive tick T2, the commit tick T3 and the unified clock at each.
+    pub const TIME_SYNC: u8 = 0x67;
+    /// FR-4/FR-5/FR-6: a manual clock setting (see [`super::time`]); applied at the frame's receive tick T2
+    /// through the same GPS protection / manual override state machine as `0 6 6`.
+    pub const TIME_SET: u8 = 0x68;
 }
 
 /// `DATA_READ` and `DATA_WRITE` (LINK-59 – LINK-62, decision 333): their ops and limits. Both refuse calibration
@@ -318,6 +330,98 @@ pub mod ssb {
     }
 }
 
+/// APRS map v2 §10: `MAP_WRITE`'s operations, its status and error codes, and the image status `MAP_INFO` gives.
+pub mod map {
+    use crate::tmap::image::{Header, Read, VERSION};
+
+    /// Begin an image: version, total length, generation and the image's whole CRC-32.
+    pub const BEGIN: u8 = 0;
+    /// The next image bytes: offset, then 1 to [`PROGRAM_MAX`] bytes.
+    pub const PROGRAM: u8 = 1;
+    /// The 64-byte header, written only once the image hashes to what `BEGIN` gave.
+    pub const FINISH: u8 = 2;
+    /// Stop writing: the old header is already gone, so the image is invalid.
+    pub const ABORT: u8 = 3;
+    /// The most image bytes one `PROGRAM` carries (the store's queue holds a raw write's 64 bytes per job).
+    pub const PROGRAM_MAX: usize = 64;
+
+    /// `MAP_INFO`'s state: no valid image (erased or half written).
+    pub const STATE_INVALID: u8 = 0;
+    /// `MAP_INFO`'s state: a whole image whose header checks.
+    pub const STATE_VALID: u8 = 1;
+    /// `MAP_INFO`'s state: a map write is under way in the store.
+    pub const STATE_WRITING: u8 = 2;
+    /// `MAP_INFO`'s error: none.
+    pub const ERR_NONE: u8 = 0;
+    /// `MAP_INFO`'s error: a flash erase or program failed.
+    pub const ERR_FLASH: u8 = 1;
+    /// `MAP_INFO`'s error: the image read back didn't hash to the CRC `BEGIN` declared.
+    pub const ERR_CRC: u8 = 2;
+    /// `MAP_INFO`'s error: the write was aborted.
+    pub const ERR_ABORTED: u8 = 3;
+
+    /// One `MAP_WRITE` request; `parse` checks its shape.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum MapWrite {
+        Begin { version: u8, total_len: u32, generation: u32, crc: u32 },
+        Program { off: u32, len: u8, bytes: [u8; PROGRAM_MAX] },
+        Finish { header: [u8; 64] },
+        Abort,
+    }
+
+    impl MapWrite {
+        /// A request's payload: `BEGIN` `[op, version, total_len, generation, crc]`, `PROGRAM` `[op, off, 1..=64
+        /// bytes]`, `FINISH` `[op, header 64 B]` or `ABORT` `[op]`, each number little-endian; None when the length
+        /// or the op doesn't match. PROGRAM's unused bytes are 0xFF (erased flash).
+        #[allow(clippy::result_unit_err)] // APRS map v2 §10: the shape check has no error payload
+        pub fn parse(p: &[u8]) -> Result<MapWrite, ()> {
+            match p {
+                [BEGIN, version, l0, l1, l2, l3, g0, g1, g2, g3, c0, c1, c2, c3] => Ok(MapWrite::Begin {
+                    version: *version,
+                    total_len: u32::from_le_bytes([*l0, *l1, *l2, *l3]),
+                    generation: u32::from_le_bytes([*g0, *g1, *g2, *g3]),
+                    crc: u32::from_le_bytes([*c0, *c1, *c2, *c3]),
+                }),
+                [PROGRAM, o0, o1, o2, o3, bytes @ ..] if !bytes.is_empty() && bytes.len() <= PROGRAM_MAX => {
+                    let mut b = [0xFFu8; PROGRAM_MAX];
+                    b[..bytes.len()].copy_from_slice(bytes);
+                    Ok(MapWrite::Program { off: u32::from_le_bytes([*o0, *o1, *o2, *o3]), len: bytes.len() as u8, bytes: b })
+                }
+                [FINISH, header @ ..] if header.len() == 64 => {
+                    let mut h = [0u8; 64];
+                    h.copy_from_slice(header);
+                    Ok(MapWrite::Finish { header: h })
+                }
+                [ABORT] => Ok(MapWrite::Abort),
+                _ => Err(()),
+            }
+        }
+    }
+
+    /// `MAP_INFO`'s answer: state, version, tile count (u16), generation (u32), image length (u32) and error; all
+    /// little-endian. While a write runs it says so with no header fields; once idle, a header that loads fills
+    /// them in and anything else is invalid with zeros.
+    pub fn info(read: Read, writing: bool, error: u8) -> [u8; 13] {
+        let mut b = [0u8; 13];
+        b[1] = VERSION as u8;
+        if writing {
+            b[0] = STATE_WRITING;
+        } else {
+            match Header::load(read) {
+                Ok(h) => {
+                    b[0] = STATE_VALID;
+                    b[2..4].copy_from_slice(&h.ntiles.to_le_bytes());
+                    b[4..8].copy_from_slice(&h.generation.to_le_bytes());
+                    b[8..12].copy_from_slice(&h.total_len.to_le_bytes());
+                }
+                Err(_) => b[0] = STATE_INVALID,
+            }
+        }
+        b[12] = error;
+        b
+    }
+}
+
 /// `HELLO`'s capability byte, after the build (LINK-35.2): only what differs by build or by session (decision 385;
 /// everything else in the protocol every radio has).
 pub mod caps {
@@ -329,6 +433,12 @@ pub mod caps {
     /// The line commands answer: `CMD` (LINK-34) and the terminal's command line. Without it (a user build,
     /// decision 347) `CMD` is refused and Console uses the records alone.
     pub const LINE_CMDS: u8 = 4;
+    /// The radio reads v3 name pointers and the `NAME_POOL` / `FONT_PACK` / `NAME_MARK` records (CHANUTF).
+    pub const CHAN_UTF8: u8 = 8;
+    /// The radio takes `MAP_INFO` and `MAP_WRITE` (APRS map v2 §10): the tile map written through its own path.
+    pub const MAP: u8 = 16;
+    /// FR-2/FR-4: `TIME_SYNC` and `TIME_SET` are in.
+    pub const TIME_SYNC: u8 = 32;
 }
 
 /// `SUBSCRIBE`'s mask and `EVENT`'s kinds (LINK-46, LINK-48).
@@ -644,10 +754,25 @@ pub mod what {
     /// units, little-endian, 0 for none), [`super::ACARS_OWN_LEN`] bytes. A write takes each in the airband
     /// (118.000-137.000 MHz) or 0, and refuses the record (`invalid`, with the reason) otherwise.
     pub const ACARS_OWN: u8 = 16;
-    /// A pager name (DEC-24, LINK-75, decision 514), index 0-15, by `READ_MANY` and `WRITE_MANY` as the DTMF memories
-    /// go: the capcode (u32, 1 to 2,097,151), then the name (12 bytes, 0-padded, 1-12 printable ASCII),
-    /// [`super::PAGER_NAME_LEN`] bytes; a record of length 0 clears it.
-    pub const PAGER_NAME: u8 = 17;
+    /// An FT8 QSO, newest first (the radio's log). `READ_MANY` lists the ones held. `WRITE_MANY` at [`super::ADD`]
+    /// with an empty record clears the log; a full record ([`super::FTX_QSO_LEN`]) appends one, oldest first when
+    /// the whole log is written back. A clear and the appends in one session replace the log.
+    pub const FTX_QSO: u8 = 18;
+    /// FT8 internal settings (Grid, TX offset, Hold offset, Power), index 0, by `READ` and `WRITE`:
+    /// [`super::FT8_CFG_LEN`] bytes, field order [`crate::ftx_qso::encode_cfg_link`].
+    pub const FT8_CFG: u8 = 19;
+    /// The channel-name pool (CHANUTF), by `WRITE_MANY`: chunk index (u16) and [`crate::name::NAME_CHUNK`] bytes
+    /// at `NAME_POOL.start + index * NAME_CHUNK`. Index 0 erases the pool first.
+    pub const NAME_POOL: u8 = 20;
+    /// The user glyph pack (CHANUTF), by `WRITE_MANY`: chunks of the `FFP1` pack; index 0 erases `FONTS` first.
+    pub const FONT_PACK: u8 = 21;
+    /// The name-pool maintenance mark (CHANUTF), index 0, by `READ` and `WRITE`: the 16-byte `FNM1` record.
+    pub const NAME_MARK: u8 = 22;
+    /// The FTX log (`FTX_LOG`), newest first, read only. `READ_MANY` lists the records held (variable length,
+    /// [`crate::ftxlog::LINK_HEAD`] to [`crate::ftxlog::LINK_MAX`] bytes, as `ferrite_core::ftxlog::encode_link`
+    /// writes them); `READ` at index 0 gives the status: held (u16), lost (u32), capacity (u16), 8 bytes little-endian
+    /// ([`crate::ftxlog::encode_status`]).
+    pub const FTX_LOG: u8 = 23;
 }
 
 /// A satellite record's length (LINK-63).
@@ -658,8 +783,10 @@ pub const SAT_INFO_LEN: usize = crate::sat::wire::INFO_LEN;
 pub const RADIO_LEN: usize = 14;
 /// [`what::ACARS_OWN`]'s length.
 pub const ACARS_OWN_LEN: usize = 32;
-/// [`what::PAGER_NAME`]'s length.
-pub const PAGER_NAME_LEN: usize = 16;
+/// [`what::FTX_QSO`]'s length. The field order is [`crate::ftx_qso::encode_link`].
+pub const FTX_QSO_LEN: usize = crate::ftx_qso::LINK_LEN;
+/// [`what::FT8_CFG`]'s length. The field order is [`crate::ftx_qso::encode_cfg_link`].
+pub const FT8_CFG_LEN: usize = crate::ftx_qso::CFG_LINK_LEN;
 /// The most satellites (SAT-2).
 pub const SATS_MAX: u16 = 32;
 
@@ -697,6 +824,201 @@ pub enum Status {
     Invalid = 9,
     /// The owner pressed BACK on the progress screen (LINK-9): the session's writes are refused until `END`.
     Cancelled = 10,
+    /// FR-5/FR-7: a manual clock setting was refused by the fresh GPS protection window; the payload is the
+    /// current `gps_age_ms` (`u64` little-endian, [`time::GPS_AGE_NONE`] when none).
+    GpsLocked = 11,
+}
+
+/// FR-2/FR-4/FR-5/§6: the shared wire layout of `TIME_SYNC` and `TIME_SET`. Both sides (the radio and the
+/// Console core) encode and decode through here; all numbers are little-endian. The measurement request has an
+/// empty payload. The fixed 43-byte answer is: `clock_valid` (u8, 0/1), `source` (u8: 0 none, 1 GPS, 2 manual),
+/// `protected` (u8, 0/1), `gps_age_ms` (u64, the saturation sentinel), `t2_tick` (u64), `t3_tick` (u64),
+/// `utc_t2_ms` (u64) and `utc_t3_ms` (u64). When `clock_valid` is false both UTC fields are 0.
+///
+/// `TIME_SET`'s payload is 9 bytes: `mode` (u8: 0 target UTC ms at T2, 1 signed millisecond correction to the
+/// unified UTC at T2), then the value as u64 (mode 0) or i64 (mode 1). Its success payload is 17 bytes: the
+/// applied UTC ms (u64), the real source (u8) and `gps_age_ms` (u64 sentinel). A `GpsLocked` refusal carries the
+/// 8-byte `gps_age_ms` alone. Invalid flags, modes or lengths decode as `None` and are `BadArg`.
+pub mod time {
+    /// The `gps_age_ms` wire value when no fresh legal RMC has been seen.
+    pub const GPS_AGE_NONE: u64 = u64::MAX;
+    /// The largest real `gps_age_ms`; larger values saturate here.
+    pub const GPS_AGE_MAX: u64 = u64::MAX - 1;
+    /// FR-4/§6.3: accepted UTC target range (2020 to 2099), in milliseconds.
+    pub const MIN_MS: u64 = 1_577_836_800_000;
+    pub const MAX_MS: u64 = 4_102_444_800_000;
+    pub const SYNC_ANS_LEN: usize = 43;
+    pub const SET_REQ_LEN: usize = 9;
+    pub const SET_ANS_LEN: usize = 17;
+    /// `TIME_SET` modes.
+    pub const ABSOLUTE: u8 = 0;
+    pub const CORRECTION: u8 = 1;
+
+    /// Whether `utc_ms` is a legal manual target (2020 through 2099).
+    pub fn in_range(utc_ms: u64) -> bool {
+        (MIN_MS..MAX_MS).contains(&utc_ms)
+    }
+
+    /// A `gps_age_ms` as the wire carries it: `None` as [`GPS_AGE_NONE`], larger ages saturated at
+    /// [`GPS_AGE_MAX`].
+    pub const fn age_to_wire(age: Option<u64>) -> u64 {
+        match age {
+            None => GPS_AGE_NONE,
+            Some(v) => if v > GPS_AGE_MAX { GPS_AGE_MAX } else { v },
+        }
+    }
+
+    /// The wire value back: [`GPS_AGE_NONE`] is `None`, anything else clamps at [`GPS_AGE_MAX`].
+    pub const fn age_from_wire(raw: u64) -> Option<u64> {
+        if raw == GPS_AGE_NONE {
+            None
+        } else if raw > GPS_AGE_MAX {
+            Some(GPS_AGE_MAX)
+        } else {
+            Some(raw)
+        }
+    }
+
+    /// One consistent `TIME_SYNC` answer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SyncAnswer {
+        pub clock_valid: bool,
+        pub source: u8,
+        pub protected: bool,
+        pub gps_age_ms: Option<u64>,
+        pub t2_tick: u64,
+        pub t3_tick: u64,
+        /// Unified UTC at T2 (0 and `clock_valid` false when the clock is unset).
+        pub utc_t2_ms: u64,
+        pub utc_t3_ms: u64,
+    }
+
+    impl SyncAnswer {
+        pub fn encode(&self) -> [u8; SYNC_ANS_LEN] {
+            let mut b = [0u8; SYNC_ANS_LEN];
+            b[0] = self.clock_valid as u8;
+            b[1] = self.source;
+            b[2] = self.protected as u8;
+            b[3..11].copy_from_slice(&age_to_wire(self.gps_age_ms).to_le_bytes());
+            b[11..19].copy_from_slice(&self.t2_tick.to_le_bytes());
+            b[19..27].copy_from_slice(&self.t3_tick.to_le_bytes());
+            let (t2, t3) = if self.clock_valid { (self.utc_t2_ms, self.utc_t3_ms) } else { (0, 0) };
+            b[27..35].copy_from_slice(&t2.to_le_bytes());
+            b[35..43].copy_from_slice(&t3.to_le_bytes());
+            b
+        }
+
+        /// Decodes an exact payload; malformed flags, source, length or a nonzero UTC with `clock_valid`
+        /// false give `None`.
+        pub fn decode(p: &[u8]) -> Option<Self> {
+            if p.len() != SYNC_ANS_LEN || p[0] > 1 || p[1] > 2 || p[2] > 1 {
+                return None;
+            }
+            let le8 = |at: usize| {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&p[at..at + 8]);
+                u64::from_le_bytes(b)
+            };
+            let raw_age = le8(3);
+            let t2_tick = le8(11);
+            let t3_tick = le8(19);
+            let utc_t2_ms = le8(27);
+            let utc_t3_ms = le8(35);
+            let clock_valid = p[0] == 1;
+            if !clock_valid && (utc_t2_ms != 0 || utc_t3_ms != 0) {
+                return None;
+            }
+            Some(SyncAnswer {
+                clock_valid,
+                source: p[1],
+                protected: p[2] == 1,
+                gps_age_ms: age_from_wire(raw_age),
+                t2_tick,
+                t3_tick,
+                utc_t2_ms,
+                utc_t3_ms,
+            })
+        }
+    }
+
+    /// A `TIME_SET` request: the absolute target UTC at T2, or a signed correction to the unified UTC at T2.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SetRequest {
+        Absolute(u64),
+        Correction(i64),
+    }
+
+    impl SetRequest {
+        pub fn encode(&self) -> [u8; SET_REQ_LEN] {
+            let mut b = [0u8; SET_REQ_LEN];
+            match *self {
+                SetRequest::Absolute(ms) => {
+                    b[0] = ABSOLUTE;
+                    b[1..].copy_from_slice(&ms.to_le_bytes());
+                }
+                SetRequest::Correction(ms) => {
+                    b[0] = CORRECTION;
+                    b[1..].copy_from_slice(&ms.to_le_bytes());
+                }
+            }
+            b
+        }
+
+        pub fn decode(p: &[u8]) -> Option<Self> {
+            let [mode, rest @ ..] = p else { return None };
+            if rest.len() != 8 {
+                return None;
+            }
+            let v = u64::from_le_bytes(rest.try_into().ok()?);
+            match *mode {
+                ABSOLUTE => Some(SetRequest::Absolute(v)),
+                CORRECTION => Some(SetRequest::Correction(v as i64)),
+                _ => None,
+            }
+        }
+    }
+
+    /// A successful `TIME_SET` answer: the applied UTC at T2, the source and the GPS age at T2.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetAnswer {
+        pub utc_ms: u64,
+        pub source: u8,
+        pub gps_age_ms: Option<u64>,
+    }
+
+    impl SetAnswer {
+        pub fn encode(&self) -> [u8; SET_ANS_LEN] {
+            let mut b = [0u8; SET_ANS_LEN];
+            b[..8].copy_from_slice(&self.utc_ms.to_le_bytes());
+            b[8] = self.source;
+            b[9..].copy_from_slice(&age_to_wire(self.gps_age_ms).to_le_bytes());
+            b
+        }
+
+        pub fn decode(p: &[u8]) -> Option<Self> {
+            if p.len() != SET_ANS_LEN || p[8] > 2 {
+                return None;
+            }
+            let mut ms = [0u8; 8];
+            ms.copy_from_slice(&p[..8]);
+            let mut age = [0u8; 8];
+            age.copy_from_slice(&p[9..]);
+            Some(SetAnswer { utc_ms: u64::from_le_bytes(ms), source: p[8], gps_age_ms: age_from_wire(u64::from_le_bytes(age)) })
+        }
+    }
+
+    /// The `GpsLocked` refusal's payload: the `gps_age_ms` wire value.
+    pub fn locked_age(age: Option<u64>) -> [u8; 8] {
+        age_to_wire(age).to_le_bytes()
+    }
+
+    /// Decodes a `GpsLocked` refusal payload (the 8-byte `gps_age_ms`).
+    pub fn decode_locked_age(p: &[u8]) -> Option<Option<u64>> {
+        if p.len() != 8 {
+            return None;
+        }
+        Some(age_from_wire(u64::from_le_bytes(p.try_into().ok()?)))
+    }
 }
 
 /// CRC-16/CCITT-FALSE.
@@ -768,6 +1090,72 @@ pub struct Frame<'a> {
 pub struct FrameError {
     pub ty: u8,
     pub seq: u8,
+}
+
+/// A frame's type, sequence and payload length read without decoding it in place (FR-5: identify a manual
+/// clock request before the destructive COBS parse). [`peek`] also checks the COBS shape, length bounds and
+/// CRC; a bad frame returns None so it is answered by [`parse`] as `BadFrame` on the normal path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peek {
+    pub ty: u8,
+    pub seq: u8,
+    pub payload_len: usize,
+}
+
+fn crc16_step(mut crc: u16, b: u8) -> u16 {
+    crc ^= (b as u16) << 8;
+    for _ in 0..8 {
+        crc = if crc & 0x8000 != 0 { crc << 1 ^ 0x1021 } else { crc << 1 };
+    }
+    crc
+}
+
+/// Read the head, decoded length and CRC check of `wire` (one COBS frame, no delimiter) without modifying it.
+pub fn peek(wire: &[u8]) -> Option<Peek> {
+    let (mut i, mut o) = (0usize, 0usize);
+    let (mut ty, mut seq) = (0u8, 0u8);
+    let mut crc = 0xFFFFu16;
+    let mut hold = [0u8; 2];
+    let mut held = 0usize;
+    macro_rules! take {
+        ($b:expr) => {{
+            let b: u8 = $b;
+            if o == 0 {
+                ty = b;
+            } else if o == 1 {
+                seq = b;
+            }
+            if held < 2 {
+                hold[held] = b;
+                held += 1;
+            } else {
+                crc = crc16_step(crc, hold[0]);
+                hold[0] = hold[1];
+                hold[1] = b;
+            }
+            o += 1;
+        }};
+    }
+    while i < wire.len() {
+        let code = wire[i] as usize;
+        if code == 0 || i + code > wire.len() {
+            return None;
+        }
+        for k in 1..code {
+            take!(wire[i + k]);
+        }
+        i += code;
+        if code < 0xFF && i < wire.len() {
+            take!(0u8);
+        }
+    }
+    if !(4..=MAX_BODY).contains(&o) {
+        return None;
+    }
+    if crc != u16::from_le_bytes(hold) {
+        return None;
+    }
+    Some(Peek { ty, seq, payload_len: o - 4 })
 }
 
 /// The frame in `wire` (one frame's bytes, COBS-encoded, no delimiter), decoded in place.
@@ -1105,6 +1493,43 @@ mod tests {
         assert!(n <= MAX_WIRE);
     }
 
+    #[test]
+    fn peek_reads_type_seq_payload_len_without_mutating() {
+        let mut wire = [0u8; MAX_WIRE];
+        for (ty, seq, payload) in [
+            (msg::TIME_SET, 7u8, &[1u8, 0, 0, 0, 0][..]),
+            (msg::CLOCK, 9u8, &[0u8; 4][..]),
+            (msg::CLOCK, 10u8, &[][..]),
+            (msg::TIME_SYNC, 11u8, &[0u8; 0][..]),
+        ] {
+            let n = build(ty, seq, payload, &mut wire).unwrap();
+            let before = wire;
+            let p = peek(&wire[..n - 1]).unwrap();
+            assert_eq!((p.ty, p.seq, p.payload_len), (ty, seq, payload.len()));
+            assert_eq!(wire, before, "peek is non-destructive");
+            let mut copy = wire;
+            let f = parse(&mut copy[..n - 1]).unwrap();
+            assert_eq!((f.ty, f.seq, f.payload.len()), (ty, seq, payload.len()));
+        }
+        // Malformed COBS or out-of-range decoded length: no peek; parse still answers BadFrame.
+        assert!(peek(&[]).is_none());
+        assert!(peek(&[0]).is_none());
+        assert!(peek(&[5, 1, 2]).is_none());
+        let n = build(msg::CLOCK, 1, &[], &mut wire).unwrap();
+        assert!(peek(&wire[..n - 1]).is_some());
+        // Payload with an embedded zero round-trips through peek: decoded time/set payload bytes are counted.
+        let payload = [1u8, 0, 0, 0, 0, 0];
+        let n = build(msg::TIME_SET, 3, &payload, &mut wire).unwrap();
+        let p = peek(&wire[..n - 1]).unwrap();
+        assert_eq!((p.ty, p.seq, p.payload_len), (msg::TIME_SET, 3, payload.len()));
+        // A bad CRC is refused without mutating, so the gate is never asked about a bad frame.
+        let mut bad = wire;
+        bad[2] ^= 0x40;
+        assert!(peek(&bad[..n - 1]).is_none());
+        let mut cp = bad;
+        assert!(parse(&mut cp[..n - 1]).is_err());
+    }
+
     /// LINK-73: `SSB_WRITE`'s payloads as Appendix G lays them out; a piece is whole patch records inside the length.
     #[test]
     fn ssb_write_payloads() {
@@ -1127,6 +1552,98 @@ mod tests {
         assert!(ssb::piece_ok(8, &[0x16; 64], 800));
     }
 
+    /// APRS map v2 §10: `MAP_WRITE`'s payloads parse at their exact shapes, and the job's enum stays small enough
+    /// not to grow the store's job.
+    #[test]
+    fn map_write_payloads() {
+        use super::map::*;
+        assert!(core::mem::size_of::<MapWrite>() <= 100);
+        let mut begin = [0u8; 14];
+        begin[0] = BEGIN;
+        begin[1] = 1;
+        begin[2..6].copy_from_slice(&8192u32.to_le_bytes());
+        begin[6..10].copy_from_slice(&7u32.to_le_bytes());
+        begin[10..14].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(MapWrite::parse(&begin), Ok(MapWrite::Begin { version: 1, total_len: 8192, generation: 7, crc: 0x1234_5678 }));
+        for p in [&begin[..13][..], &[][..], &[9][..]] {
+            assert_eq!(MapWrite::parse(p), Err(()), "{p:?}");
+        }
+        let mut prog = [0x5Au8; 5 + PROGRAM_MAX];
+        prog[0] = PROGRAM;
+        prog[1..5].copy_from_slice(&64u32.to_le_bytes());
+        prog[5] = 0x77;
+        match MapWrite::parse(&prog[..6]).unwrap() {
+            MapWrite::Program { off, len, bytes } => {
+                assert_eq!((off, len, bytes[0]), (64, 1, 0x77));
+                assert_eq!(&bytes[1..], &[0xFF; PROGRAM_MAX - 1][..], "the unused bytes are erased flash");
+            }
+            _ => panic!("not a PROGRAM"),
+        }
+        assert!(MapWrite::parse(&prog).is_ok(), "64 bytes");
+        assert_eq!(MapWrite::parse(&prog[..5]), Err(()), "no bytes");
+        let mut big = [0u8; 5 + PROGRAM_MAX + 1];
+        big[0] = PROGRAM;
+        assert_eq!(MapWrite::parse(&big), Err(()), "past 64 bytes");
+        let mut fin = [0u8; 65];
+        fin[0] = FINISH;
+        fin[1] = 0x42;
+        match MapWrite::parse(&fin).unwrap() {
+            MapWrite::Finish { header } => assert_eq!((header[0], header[63]), (0x42, 0)),
+            _ => panic!("not a FINISH"),
+        }
+        assert_eq!(MapWrite::parse(&fin[..64]), Err(()), "a header is 64 bytes");
+        assert_eq!(MapWrite::parse(&[ABORT]), Ok(MapWrite::Abort));
+        assert_eq!(MapWrite::parse(&[ABORT, 0]), Err(()));
+    }
+
+    /// APRS map v2 §10: `MAP_INFO` reports a valid image's header fields once idle, the writer's state while a write
+    /// runs, and invalid with zeros when there is no image; the format version always comes with it.
+    #[test]
+    fn map_info_answers_status() {
+        use super::map::*;
+        use crate::layout::MAP;
+        use crate::part::crc32;
+        use crate::tmap::image::{DIR_OFF, MAGIC, TILE_LEN, VERSION};
+        let mut h = [0u8; 64];
+        h[..4].copy_from_slice(&MAGIC);
+        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        h[6..8].copy_from_slice(&64u16.to_le_bytes());
+        h[8..12].copy_from_slice(&8192u32.to_le_bytes());
+        h[12..16].copy_from_slice(&7u32.to_le_bytes());
+        h[16..18].copy_from_slice(&2u16.to_le_bytes());
+        h[18..20].copy_from_slice(&1u16.to_le_bytes());
+        h[20..24].copy_from_slice(&DIR_OFF.to_le_bytes());
+        h[24..28].copy_from_slice(&(2 * TILE_LEN).to_le_bytes());
+        h[28..32].copy_from_slice(&0xABCD_1234u32.to_le_bytes());
+        h[32..36].copy_from_slice(&8192u32.to_le_bytes());
+        let hcrc = crc32(0, &h[..60]);
+        h[60..64].copy_from_slice(&hcrc.to_le_bytes());
+        let mut read = |addr: u32, b: &mut [u8]| {
+            if addr != MAP.start || b.len() > 64 {
+                b.fill(0xFF);
+                return true;
+            }
+            b.copy_from_slice(&h[..b.len()]);
+            true
+        };
+        let a = info(&mut read, false, ERR_NONE);
+        assert_eq!(a[0], STATE_VALID);
+        assert_eq!(a[1], VERSION as u8);
+        assert_eq!(a[1], 2, "MAP_INFO names format version 2");
+        assert_eq!(u16::from_le_bytes([a[2], a[3]]), 2);
+        assert_eq!(u32::from_le_bytes([a[4], a[5], a[6], a[7]]), 7);
+        assert_eq!(u32::from_le_bytes([a[8], a[9], a[10], a[11]]), 8192);
+        assert_eq!(a[12], ERR_NONE);
+        let a = info(&mut read, true, ERR_FLASH);
+        assert_eq!((a[0], a[2], a[3], a[12]), (STATE_WRITING, 0, 0, ERR_FLASH), "writing: no header fields");
+        let mut none = |_: u32, b: &mut [u8]| {
+            b.fill(0xFF);
+            true
+        };
+        let a = info(&mut none, false, ERR_ABORTED);
+        assert_eq!((a[0], a[1], &a[2..12], a[12]), (STATE_INVALID, VERSION as u8, &[0u8; 10][..], ERR_ABORTED));
+    }
+
     /// LINK-20.1: remote PTT's `KEY` payloads encode and decode, framed too; malformed ones don't decode.
     #[test]
     fn remote_ptt_payloads() {
@@ -1146,5 +1663,80 @@ mod tests {
         for bad in [&[][..], &[0x80], &[0x80, 1], &[0x80, 1, 3], &[0x80, 7], &[0x10, 1, 0]] {
             assert_eq!(Ptt::decode(bad), None, "{bad:?}");
         }
+    }
+
+    /// FR-2/§6.2: `TIME_SYNC`'s fixed 43-byte answer round-trips every field; invalid lengths/flags fail;
+    /// invalid clocks encode UTC as zero; the age sentinel and saturation are distinct.
+    #[test]
+    fn time_sync_answer_round_trips_and_rejects_bad_shapes() {
+        use super::time::*;
+        let a = SyncAnswer {
+            clock_valid: true,
+            source: 1,
+            protected: true,
+            gps_age_ms: Some(1_234),
+            t2_tick: 0x0102_0304_0506_0708,
+            t3_tick: 0x1112_1314_1516_1718,
+            utc_t2_ms: 1_793_542_123_456,
+            utc_t3_ms: 1_793_542_123_789,
+        };
+        let b = a.encode();
+        assert_eq!(b.len(), SYNC_ANS_LEN);
+        assert_eq!(&b[..3], &[1, 1, 1]);
+        assert_eq!(u64::from_le_bytes(b[3..11].try_into().unwrap()), 1_234);
+        assert_eq!(SyncAnswer::decode(&b), Some(a));
+        let none = SyncAnswer { clock_valid: false, source: 0, protected: false, gps_age_ms: None, utc_t2_ms: 0, utc_t3_ms: 0, ..a };
+        let b = none.encode();
+        assert_eq!(&b[27..43], &[0u8; 16], "invalid clock sends zero UTC at both ticks");
+        assert_eq!(u64::from_le_bytes(b[3..11].try_into().unwrap()), GPS_AGE_NONE);
+        assert_eq!(SyncAnswer::decode(&b), Some(none));
+        let mut long = [0u8; SYNC_ANS_LEN + 1];
+        long[..SYNC_ANS_LEN].copy_from_slice(&b);
+        assert_eq!(SyncAnswer::decode(&b[..42]), None, "short");
+        assert_eq!(SyncAnswer::decode(&long), None, "long");
+        for (i, v) in [(0usize, 2u8), (1, 3), (2, 2)] {
+            let mut bad = b;
+            bad[i] = v;
+            assert_eq!(SyncAnswer::decode(&bad), None);
+        }
+        let mut bad = b;
+        bad[27] = 1;
+        assert_eq!(SyncAnswer::decode(&bad), None, "invalid clock with nonzero UTC");
+        assert_eq!(age_to_wire(None), GPS_AGE_NONE);
+        assert_eq!(age_to_wire(Some(u64::MAX)), GPS_AGE_MAX, "overflow saturates, not None");
+        assert_eq!(age_from_wire(GPS_AGE_NONE), None);
+        assert_eq!(age_from_wire(GPS_AGE_MAX), Some(GPS_AGE_MAX));
+        assert_eq!(SyncAnswer::decode(&a.encode()).unwrap().gps_age_ms, Some(1_234));
+        assert_eq!(SyncAnswer::decode(&none.encode()).unwrap().gps_age_ms, None);
+    }
+
+    /// FR-4/§6.3: `TIME_SET` requests (absolute/correction), answers and locked-age payloads round-trip; bad
+    /// modes/lengths and out-of-range targets are rejected; `GpsLocked` is 11.
+    #[test]
+    fn time_set_and_locked_payloads() {
+        use super::time::*;
+        assert_eq!((msg::TIME_SYNC, msg::TIME_SET, caps::TIME_SYNC, Status::GpsLocked as u8), (0x67, 0x68, 32, 11));
+        for req in [SetRequest::Absolute(1_793_542_123_456), SetRequest::Correction(-123_456), SetRequest::Correction(0)] {
+            let b = req.encode();
+            assert_eq!(b.len(), SET_REQ_LEN);
+            assert_eq!(SetRequest::decode(&b), Some(req));
+            assert_eq!(SetRequest::decode(&b[..8]), None);
+        }
+        assert_eq!(SetRequest::Correction(-5).encode()[..], [1, 0xFB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(SetRequest::decode(&[2, 0, 0, 0, 0, 0, 0, 0, 0]), None, "bad mode");
+        let ans = SetAnswer { utc_ms: 1_793_542_123_456, source: 2, gps_age_ms: Some(6_001) };
+        let b = ans.encode();
+        assert_eq!(b.len(), SET_ANS_LEN);
+        assert_eq!(SetAnswer::decode(&b), Some(ans));
+        assert_eq!(SetAnswer::decode(&b[..16]), None);
+        let mut bad = b;
+        bad[8] = 3;
+        assert_eq!(SetAnswer::decode(&bad), None);
+        assert_eq!(locked_age(Some(4_999)), 4_999u64.to_le_bytes());
+        assert_eq!(decode_locked_age(&locked_age(Some(4_999))), Some(Some(4_999)));
+        assert_eq!(decode_locked_age(&locked_age(None)), Some(None));
+        assert_eq!(decode_locked_age(&[0; 7]), None);
+        assert!(in_range(MIN_MS) && in_range(MAX_MS - 1));
+        assert!(!in_range(0) && !in_range(MIN_MS - 1) && !in_range(MAX_MS));
     }
 }

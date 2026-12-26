@@ -7,7 +7,7 @@
 //! | Bytes | Field |
 //! | --- | --- |
 //! | 0 | status: 0 active, 1 inactive, 2 unknown |
-//! | 1 | flags: bit 0 half duplex to start, bit 1 Doppler on the 70 cm side only to start |
+//! | 1 | flags: bit 0 half duplex to start, bit 1 Doppler on the 70 cm side only to start, bits 2-6 transponder 0-4's downlink carries SSTV (SAT-14.1; ignored before 0.9.17) |
 //! | 2 | transponders used, 0-5 |
 //! | 3 | 0 |
 //! | 4-7 | NORAD catalogue number |
@@ -106,7 +106,7 @@ pub fn decode(b: &[u8]) -> Result<Sat, &'static str> {
             return Err("tones: 254.1 Hz at most");
         }
     }
-    Ok(Sat { id: u32_at(b, 4), name, status, el, tps, ntp, flags: b[1] & (Sat::HD | Sat::UHF_ONLY) })
+    Ok(Sat { id: u32_at(b, 4), name, status, el, tps, ntp, flags: b[1] & (Sat::HD | Sat::UHF_ONLY | (((1u8 << ntp) - 1) * Sat::SSTV0)) })
 }
 
 /// `what::SAT_INFO` (SAT-18, SAT-21): the declination at the radio (0.1°, east positive), the time the satellite
@@ -215,6 +215,76 @@ mod tests {
             assert!(!rx(0, down, Kind::Beacon), "{down}");
         }
         assert!(super::super::sat_band(14_400_000) && super::super::sat_band(44_000_000) && !super::super::sat_band(40_100_000));
+    }
+
+    /// SAT-14.1: the SSTV flags (bits 2 to 6, one per transponder) go through the record; a flag for a transponder
+    /// the record doesn't hold is dropped, and a radio before 0.9.17 (which kept bits 0 and 1 only) reads the same
+    /// record as before: the same satellite with no SSTV.
+    #[test]
+    fn sstv_flags_round_trip_and_old_radios_mask_them() {
+        let mut s = so50();
+        s.tps[1] = Transponder { up: 0, down: 14_580_000, tone: 0, arm: 0, kind: Kind::Beacon };
+        s.ntp = 2;
+        s.flags = Sat::UHF_ONLY | Sat::SSTV0 << 1;
+        let b = encode(&s);
+        assert_eq!(b.len(), 152);
+        assert_eq!(b[1], 0b1010);
+        assert_eq!(decode(&b), Ok(s));
+        // the flag of a transponder that isn't there (the third) is dropped
+        let mut c = b;
+        c[1] |= Sat::SSTV0 << 2;
+        assert_eq!(decode(&c).unwrap().flags, s.flags);
+        // Ferrite before 0.9.17: `b[1] & (HD | UHF_ONLY)`, nothing refused
+        assert_eq!(b[1] & (Sat::HD | Sat::UHF_ONLY), Sat::UHF_ONLY);
+        // old bits 0 and 1 still go through beside the SSTV bits
+        let mut o = so50();
+        o.flags = Sat::HD | Sat::UHF_ONLY;
+        assert_eq!(decode(&encode(&o)).unwrap().flags, o.flags);
+        // five transponders: all five flags fit (bits 2 to 6), bit 7 is never kept
+        let mut f = so50();
+        f.ntp = 5;
+        f.tps = [f.tps[0]; TPS];
+        f.flags = Sat::HD | (Sat::SSTV0 * 0x1F);
+        let mut b = encode(&f);
+        assert_eq!(decode(&b), Ok(f));
+        b[1] |= 0x80;
+        assert_eq!(decode(&b).unwrap().flags, f.flags);
+    }
+
+    /// SAT-14.1: which decoder a transponder carries: SSTV by its flag (whatever its kind), APRS by its kind; the
+    /// pass page's name for it.
+    #[test]
+    fn decoder_by_kind_and_flag() {
+        use super::super::Decoder;
+        let mut s = so50();
+        s.tps[1] = Transponder { up: 14_582_500, down: 14_582_500, tone: 0, arm: 0, kind: Kind::Aprs };
+        s.tps[2] = Transponder { up: 0, down: 14_580_000, tone: 0, arm: 0, kind: Kind::Beacon };
+        s.ntp = 3;
+        assert_eq!((s.decoder(0), s.decoder(1), s.decoder(2), s.decoder(3)), (None, Some(Decoder::Aprs), None, None));
+        assert_eq!((s.tp_name(0), s.tp_name(1), s.tp_name(2)), ("Voice", "APRS", "Beacon"));
+        s.flags |= Sat::SSTV0 << 2;
+        assert_eq!(s.decoder(2), Some(Decoder::Sstv));
+        assert_eq!(s.tp_name(2), "SSTV");
+        assert_eq!(s.decoder(0), None, "the flag is per transponder");
+        // the SSTV flag wins over the transponder's kind
+        s.flags |= Sat::SSTV0 << 1;
+        assert_eq!((s.decoder(1), s.tp_name(1)), (Some(Decoder::Sstv), "SSTV"), "SSTV before APRS");
+        // a flag past the transponders held carries nothing
+        s.flags |= Sat::SSTV0 << 4;
+        assert_eq!((s.decoder(4), s.tp_name(4)), (None, "none"));
+    }
+
+    /// SAT-9, SAT-14.1: the ISS's SSTV record (its own id, the ISS's elements) ages as the ISS does; the id fits the
+    /// record.
+    #[test]
+    fn iss_sstv_record_ages_as_the_iss() {
+        let mut s = so50();
+        assert!(!s.iss());
+        s.id = 25_544;
+        assert!(s.iss());
+        s.id = Sat::ISS_SSTV;
+        assert!(s.iss());
+        assert_eq!(decode(&encode(&s)).map(|d| d.id), Ok(Sat::ISS_SSTV));
     }
 
     /// SAT-18, SAT-21: the info record; the per-satellite choices.

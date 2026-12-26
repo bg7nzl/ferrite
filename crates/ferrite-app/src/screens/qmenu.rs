@@ -69,7 +69,7 @@ pub(crate) fn open(app: &mut App) {
         app.toast = None;
         app.drawn.popup_gone = true;
     }
-    app.qmenu = Some(QuickMenu { last: app.now, drawn: 0 });
+    app.qmenu = Some(QuickMenu { last: app.now(), drawn: 0 });
 }
 
 /// The box goes; home is drawn again where it was ([`repaint`]) when it was on the screen.
@@ -82,7 +82,7 @@ pub(crate) fn close(app: &mut App) {
 /// Every input and tick: the box closes after 5 s with no input, when the screen goes dark, when the keys lock
 /// (auto lock) or when home isn't up any more.
 pub(crate) fn expire(app: &mut App) {
-    if app.qmenu.is_some_and(|q| app.now.wrapping_sub(q.last) >= IDLE_MS) || app.qmenu.is_some() && (app.dark() || app.locked() || !matches!(app.screen, Screen::Home)) {
+    if app.qmenu.is_some_and(|q| app.now().wrapping_sub(q.last) >= IDLE_MS) || app.qmenu.is_some() && (app.dark() || app.locked() || !matches!(app.screen, Screen::Home)) {
         close(app);
     }
 }
@@ -91,12 +91,13 @@ pub(crate) fn expire(app: &mut App) {
 /// run their features and are blocked from keying until released; PF1 and PF2 run theirs; the side connector's
 /// PTT closes the box and goes on as a PTT; any other key closes it and is taken.
 pub(crate) fn key_down(app: &mut App, key: Key) -> bool {
+    let now = app.now();
     let Some(q) = app.qmenu.as_mut() else { return false };
     if key == Key::PTT {
         close(app);
         return false;
     }
-    q.last = app.now;
+    q.last = now;
     app.keys.kill(Some(key));
     match key {
         Key::Ptt(k) => {
@@ -121,8 +122,9 @@ pub(crate) fn key_down(app: &mut App, key: Key) -> bool {
 /// The knob while the box is up: brightness (0 7 4 2) for the theme in use, 1-10 with no wrap, the keypad light
 /// with it (DISP-16, DISP-22), live and saved as the setting is. True when the box took it.
 pub(crate) fn knob(app: &mut App, d: i32) -> bool {
+    let now = app.now();
     let Some(q) = app.qmenu.as_mut() else { return false };
-    q.last = app.now;
+    q.last = now;
     super::groups::change(app, &[7, 4, 2], d);
     true
 }

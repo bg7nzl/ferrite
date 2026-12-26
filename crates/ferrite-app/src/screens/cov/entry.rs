@@ -118,15 +118,38 @@ fn headings() {
     t.shows("BACK keeps the old shift.");
 }
 
-/// CHAN-26: a channel's frequency below 64 MHz is refused here: it is saved in HF mode.
+/// CHAN-26: a channel's frequency below 18 MHz is refused here: HF mode's. CHAN-26.4: 18-64 MHz is
+/// taken, the channel's shift with it (a 2 m repeater retyped to 10 m keeps its shift, TX still below 64 MHz).
 #[test]
-fn channel_frequency_below_64() {
+fn channel_frequency_below_18() {
     let mut t = T::ready();
     let a = t.app.active;
     t.app.set_channel(a, 0, 0, &t.s);
-    t.app.open_screen(Screen::Entry(Entry::with_freq(EntryFor::ChannelFreq, mhz(29) + 60_000)));
+    t.app.open_screen(Screen::Entry(Entry::with_freq(EntryFor::ChannelFreq, mhz(7) + 20_000)));
     t.tap(Key::Menu);
-    assert_eq!(t.toast(), "Below 64 MHz / save it in HF mode");
+    assert_eq!(t.toast(), "< 18 MHz / HF mode, MENU 0 3 3");
+    t.app.open_screen(Screen::Entry(Entry::with_freq(EntryFor::ChannelFreq, mhz(29) + 62_000)));
+    t.tap(Key::Menu);
+    assert_eq!(t.app.slots[a as usize].ch.map(|c| c.rx), Some(mhz(29) + 62_000), "{}", t.toast());
+}
+
+/// CHANUTF-9: changing a channel's frequency through the entry keeps its v3 UTF-8 name pointer intact.
+#[test]
+fn channel_frequency_keeps_utf8_name() {
+    use crate::chan::{ChanWrite, Channel, NO_ZONE};
+    use crate::slot::DEFAULT_CFG;
+    use ferrite_core::name::NameRef;
+    let mut t = T::ready();
+    let a = t.app.active;
+    let r = NameRef { off: 32, raw_len: 6, glyphs: 2, flags: 0, crc: 0x1234 };
+    let c = Channel { num: 60, zone: NO_ZONE, rx: mhz(146) + 52_000, name: r.to_bytes(), cfg: DEFAULT_CFG, flags: 0, tones: 0 };
+    t.s.apply(ChanWrite::Put { ch: c, from: None });
+    t.app.set_channel(a, NO_ZONE, 0, &t.s);
+    assert_eq!(t.app.slots[a as usize].ch.unwrap().name, r.to_bytes());
+    t.app.open_screen(Screen::Entry(Entry::with_freq(EntryFor::ChannelFreq, mhz(29) + 62_000)));
+    t.tap(Key::Menu);
+    let got = t.app.slots[a as usize].ch.expect("still on the channel");
+    assert_eq!((got.rx, got.name), (mhz(29) + 62_000, r.to_bytes()), "{}", t.toast());
 }
 
 /// VFO-26.5, VFO-26.6: hold 8's ▲ makes the amount +, ▼ makes it -, its Shift and TX rows following; hold 7's

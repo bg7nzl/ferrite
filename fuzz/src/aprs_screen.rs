@@ -35,7 +35,6 @@ pub struct AprsUi {
     live: LiveAll,
     dev: Device,
     set: *mut ferrite_app::settings::Settings,
-    alert: *mut ferrite_app::screens::alert::AlertInfo,
 }
 
 /// The screens a receive can be drawn under.
@@ -51,18 +50,16 @@ fn mount(f: SimFlash) -> Store {
 }
 
 impl AprsUi {
-    /// APRS mode on (slot C), our callsign set, popups on, the screen light on; `ssid` our SSID (0 5 5 1).
+    /// APRS mode on (slot C), our callsign set, the screen light on; `ssid` our SSID (0 5 5 1).
     pub fn new(flags: u8) -> Self {
         let set = Box::into_raw(Box::new(ferrite_app::settings::Settings::DEFAULT));
-        let alert = Box::into_raw(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-        // SAFETY: both live until Drop, after the App that borrows them is gone
-        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }, unsafe { &mut *alert }));
-        let mut u = AprsUi { app: Some(app), store: Some(Box::new(mount(SimFlash::new()))), fb: ferrite_ui::fb::FrameBuffer::new(), t: 1000, live: Default::default(), dev: Default::default(), set, alert };
+        // SAFETY: it lives until Drop, after the App that borrows it is gone
+        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }));
+        let mut u = AprsUi { app: Some(app), store: Some(Box::new(mount(SimFlash::new()))), fb: ferrite_ui::fb::FrameBuffer::new(), t: 1000, live: Default::default(), dev: Default::default(), set };
         {
             let s = u.app().settings_mut();
             s.set_callsign(ME);
             s.aprs_mode = true;
-            s.popups = flags & 1 != 0;
             s.decode_log = flags & 2 != 0;
             s.backlight = 0;
         }
@@ -283,7 +280,6 @@ impl Drop for AprsUi {
         // SAFETY: from Box::into_raw in new; the App that borrowed them is dropped
         unsafe {
             drop(Box::from_raw(self.set));
-            drop(Box::from_raw(self.alert));
         }
     }
 }
@@ -292,7 +288,7 @@ fn log_event(freq: ferrite_core::freq::Freq10, name: &[u8], text: &[u8]) -> Even
     Event { part: 0, src: Src::Aprs, ago_s: 0, freq, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) }
 }
 
-/// The whole path. Input: a byte of flags (popups, the decode log, a clock), then operations: a frame (a length
+/// The whole path. Input: a byte of flags (bit 1 the decode log, bit 2 a clock), then operations: a frame (a length
 /// byte, two for a long one, then its bytes), a key (held up to 2.5 s), the knob, time passing (seconds to days),
 /// a screen opened, a draw, a power cycle, the readback alone. A draw after each operation; at the end every page.
 pub fn aprs_screen(data: &[u8]) {

@@ -1,24 +1,34 @@
-//! SSTV pictures in the SPI flash (SSTV-4, decisions 403 and 404): four slots past the bootloader's fonts, one to
-//! send (Console writes it) and three received; each a header sector, then 320 x 256 RGB565 rows. Shared by the radio, the simulator and the host
-//! tests, as Console's reader and writer follow the same layout.
+//! SSTV pictures in the SPI flash (SSTV-4): three slots at the end of layout 3's four, one to send (Console writes
+//! it) and two received; each a header sector, then 320 x 256 one-byte rows. The picture to send is indexed into a
+//! 256-colour palette Console generates and stores after its header; received pictures are RGB332 (3 red, 3 green,
+//! 2 blue bits), converted row by row as they arrive. Shared by the radio, the simulator and the host tests, as
+//! Console's reader and writer follow the same layout.
 
 use crate::layout::SSTV;
 
-/// Slots, and the first received one (decision 404: one to send, three received, past the bootloader's fonts).
-pub const SLOTS: u8 = 4;
+/// Slots, and the first received one: one to send and two received.
+pub const SLOTS: u8 = 3;
 pub const FIRST_RX: u8 = 1;
-/// One slot: a header sector and 40 of pixels.
-pub const SLOT_LEN: u32 = 41 * 4096;
+/// One slot: a header sector and 20 of pixels (320 x 256 bytes).
+pub const SLOT_LEN: u32 = 21 * 4096;
 pub const WIDTH: usize = 320;
 pub const LINES: usize = 256;
-pub const ROW_LEN: usize = WIDTH * 2;
-/// The CRC-32 (ISO-HDLC, as the link's `DATA_READ` CRC and the layout header) of an erased slot: 41 sectors of 0xFF.
-pub const ERASED_CRC: u32 = 0x56FC_74B1;
+/// One row: one byte a pixel, RGB332 or a palette index.
+pub const ROW_LEN: usize = WIDTH;
+/// The CRC-32 (ISO-HDLC, as the link's `DATA_READ` CRC and the layout header) of an erased slot: 21 sectors of 0xFF.
+pub const ERASED_CRC: u32 = 0xB56F_5C4C;
 /// Where a slot's pixels start, from its header.
 pub const PIXELS: u32 = 4096;
 pub const HEADER_LEN: usize = 64;
+/// The picture to send's 256 RGB565 palette entries, after the header in its sector.
+pub const PALETTE_AT: u32 = HEADER_LEN as u32;
+pub const PALETTE_LEN: usize = 256 * 2;
 const MAGIC: [u8; 4] = *b"SSTV";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
+/// Received pictures: 3 red, 3 green and 2 blue bits a pixel.
+pub const PIXEL_RGB332: u8 = 1;
+/// The picture to send: a byte index into its palette.
+pub const PIXEL_INDEXED: u8 = 2;
 
 pub const KIND_RX: u8 = 1;
 pub const KIND_SEND: u8 = 2;
@@ -32,6 +42,33 @@ pub const fn slot_addr(slot: u8) -> u32 {
 /// Row `y` of a slot's picture.
 pub const fn row_addr(slot: u8, y: u16) -> u32 {
     slot_addr(slot) + PIXELS + y as u32 * ROW_LEN as u32
+}
+
+/// Where a picture to send's palette starts (its 256 RGB565 entries, little-endian).
+pub const fn palette_addr(slot: u8) -> u32 {
+    slot_addr(slot) + PALETTE_AT
+}
+
+/// RGB565 to the one-byte RGB332 a received row stores.
+pub const fn rgb565_to_rgb332(px: u16) -> u8 {
+    let r = (px >> 11) & 31;
+    let g = (px >> 5) & 63;
+    let b = px & 31;
+    (((r >> 2) as u8) << 5) | (((g >> 3) as u8) << 2) | ((b >> 3) as u8)
+}
+
+/// The RGB565 a stored RGB332 byte draws as.
+pub const fn rgb332_to_rgb565(px: u8) -> u16 {
+    let r = ((px >> 5) & 7) as u16;
+    let g = ((px >> 2) & 7) as u16;
+    let b = (px & 3) as u16;
+    ((r * 31 / 7) << 11) | ((g * 63 / 7) << 5) | (b * 31 / 3)
+}
+
+/// The RGB565 palette entry `index` names (`palette` is the 512 bytes after a send header).
+pub fn palette_rgb565(palette: &[u8], index: u8) -> Option<u16> {
+    let at = index as usize * 2;
+    Some(u16::from_le_bytes([*palette.get(at)?, *palette.get(at + 1)?]))
 }
 
 /// A picture's header (SSTV-4.3).
@@ -48,12 +85,14 @@ pub struct Header {
     pub freq: u32,
     pub name: [u8; 16],
     pub seq: u32,
+    /// [`PIXEL_RGB332`] for a received picture, [`PIXEL_INDEXED`] for a picture to send.
+    pub pixels: u8,
 }
 
 impl Header {
     /// A received picture's header as it starts (lines and flags programmed at the end: [`Header::end`]).
     pub fn receiving(vis: u8, utc: u32, freq: u32, seq: u32) -> Header {
-        Header { kind: KIND_RX, vis, complete: false, lines: None, utc, freq, name: [0; 16], seq }
+        Header { kind: KIND_RX, vis, complete: false, lines: None, utc, freq, name: [0; 16], seq, pixels: PIXEL_RGB332 }
     }
 
     pub fn encode(&self) -> [u8; HEADER_LEN] {
@@ -69,12 +108,20 @@ impl Header {
         b[16..20].copy_from_slice(&self.freq.to_le_bytes());
         b[20..36].copy_from_slice(&self.name);
         b[36..40].copy_from_slice(&self.seq.to_le_bytes());
+        b[40] = self.pixels;
         b
     }
 
     /// None for an empty slot (no magic) or another format.
     pub fn decode(b: &[u8; HEADER_LEN]) -> Option<Header> {
         if b[0..4] != MAGIC || b[4] != FORMAT {
+            return None;
+        }
+        let pixels = b[40];
+        if !matches!(pixels, PIXEL_RGB332 | PIXEL_INDEXED)
+            || (b[5] == KIND_SEND) != (pixels == PIXEL_INDEXED)
+            || (b[5] != KIND_SEND && b[5] != KIND_RX)
+        {
             return None;
         }
         let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
@@ -90,7 +137,7 @@ impl Header {
                 *c = 0;
             }
         }
-        Some(Header { kind: b[5], vis: b[6], complete: b[7] & 1 == 0, lines, utc: u32_at(12), freq: u32_at(16), name, seq: u32_at(36) })
+        Some(Header { kind: b[5], vis: b[6], complete: b[7] & 1 == 0, lines, utc: u32_at(12), freq: u32_at(16), name, seq: u32_at(36), pixels })
     }
 
     /// The bytes programmed into the header when the picture ends (SSTV-4.4): its lines (offset 10) and, if it
@@ -209,12 +256,12 @@ fn text_at(text: &[u8], x0: i32, y0: i32, scale: i32, x: i32, y: i32) -> bool {
     glyph(text[ci as usize])[(dy / scale) as usize] >> (4 - col) & 1 != 0
 }
 
-/// The test card (SSTV-6), 320 x 256: colour bars over the top, the callsign large in white on black, "FERRITE"
+/// The test card (SSTV-6), 320 x 256: colour bars over the top, the callsign large in white on black, "CEMENTITE"
 /// and a grey ramp under it. `call` is 0-padded ("NO CALL" when empty).
 /// The test card's tables: named statics, as the DSP task reads them for every sample (slowcheck).
 static BARS: [(u8, u8, u8); 8] = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)];
 static NO_CALL: [u8; 7] = *b"NO CALL";
-static FERRITE: [u8; 7] = *b"FERRITE";
+static NAME: [u8; 9] = *b"CEMENTITE";
 
 pub fn test_card(x: usize, y: usize, call: &[u8]) -> (u8, u8, u8) {
     let (xi, yi) = (x as i32, y as i32);
@@ -230,7 +277,7 @@ pub fn test_card(x: usize, y: usize, call: &[u8]) -> (u8, u8, u8) {
             if text_at(call, (WIDTH as i32 - w) / 2, 80, scale, xi, yi) {
                 return (255, 255, 255);
             }
-            let f = &FERRITE;
+            let f = &NAME;
             if text_at(f, (WIDTH as i32 - (f.len() as i32 * 18 - 3)) / 2, 160, 3, xi, yi) {
                 return (255, 140, 0);
             }
@@ -253,8 +300,10 @@ mod tests {
         h.name[..4].copy_from_slice(b"ISS!");
         let b = h.encode();
         assert_eq!(&b[0..4], b"SSTV");
+        assert_eq!(b[4], FORMAT);
         assert_eq!(b[7], 0xFF);
         assert_eq!(&b[10..12], &[0xFF, 0xFF]);
+        assert_eq!(b[40], PIXEL_RGB332);
         assert_eq!(Header::decode(&b), Some(h));
         // the end, programmed over it
         let mut e = b;
@@ -264,19 +313,32 @@ mod tests {
         let d = Header::decode(&e).unwrap();
         assert_eq!((d.lines, d.complete), (Some(256), true));
         assert_eq!(Header::decode(&[0xFF; HEADER_LEN]), None, "an erased slot is empty");
+        let mut old = b;
+        old[4] = 1;
+        assert_eq!(Header::decode(&old), None, "layout 3's RGB565 pictures are another format");
+    }
+
+    #[test]
+    fn sstv_4_3_pixels() {
+        assert_eq!(rgb565_to_rgb332(0xFFFF), 0xFF);
+        assert_eq!(rgb565_to_rgb332(0x0000), 0x00);
+        assert_eq!(rgb332_to_rgb565(0xFF), 0xFFFF);
+        assert_eq!(rgb332_to_rgb565(0x00), 0x0000);
+        assert_eq!(palette_rgb565(&[0x34, 0x12, 0xCD, 0xAB], 1), Some(0xABCD));
+        assert_eq!(palette_rgb565(&[0x34, 0x12], 1), None);
     }
 
     #[test]
     fn sstv_4_1_next_slot() {
         let mut hs = [None; SLOTS as usize];
-        hs[0] = Some(Header { kind: KIND_SEND, ..Header::receiving(0, 0, 0, 0) });
+        hs[0] = Some(Header { kind: KIND_SEND, pixels: PIXEL_INDEXED, ..Header::receiving(0, 0, 0, 0) });
         assert_eq!(next_rx(&hs), (1, 1));
-        for (s, q) in [(1, 5), (2, 9), (3, 3)] {
-            hs[s] = Some(Header::receiving(8, 0, 0, q));
-        }
-        assert_eq!(next_rx(&hs), (3, 10), "the oldest, the next number");
-        hs[2] = None;
-        assert_eq!(next_rx(&hs).0, 2, "an empty one first");
+        hs[1] = Some(Header::receiving(8, 0, 0, 5));
+        assert_eq!(next_rx(&hs), (2, 6), "the empty received slot, the next number");
+        hs[2] = Some(Header::receiving(8, 0, 0, 9));
+        assert_eq!(next_rx(&hs), (1, 10), "both full: the oldest, the next number");
+        hs[1] = None;
+        assert_eq!(next_rx(&hs), (1, 10), "an empty one first");
     }
 
     #[test]
@@ -307,10 +369,10 @@ mod tests {
 
     #[test]
     fn sstv_4_slots_fit() {
-        // decision 404: past the bootloader's fonts, inside the SSTV region
-        assert_eq!(slot_addr(0), crate::layout::BOOT_FONTS.end);
-        assert!(slot_addr(SLOTS - 1) + SLOT_LEN <= SSTV.end);
-        assert_eq!(row_addr(1, 255) + ROW_LEN as u32, slot_addr(2));
+        // layout 4: the three slots are the last 63 sectors of layout 3's SSTV region
+        assert_eq!(slot_addr(0), crate::layout::MAP.end);
+        assert_eq!(slot_addr(0) + 3 * SLOT_LEN, SSTV.end);
+        assert_eq!(row_addr(2, 255) + ROW_LEN as u32, SSTV.end);
         for s in 0..SLOTS {
             assert!(crate::layout::writable(slot_addr(s), SLOT_LEN), "slot {s}");
         }

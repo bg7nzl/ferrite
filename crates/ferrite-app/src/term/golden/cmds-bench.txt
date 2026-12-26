@@ -50,7 +50,7 @@
   |   crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)
   |   bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)
   |   gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)
-  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set
+  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set
   |   gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)
   |   gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s
   |   mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up
@@ -110,7 +110,7 @@
   |   crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)
   |   bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)
   |   gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)
-  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set
+  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set
   |   gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)
   |   gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s
   |   mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up
@@ -170,7 +170,7 @@
   |   crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)
   |   bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)
   |   gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)
-  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set
+  |   gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set
   |   gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)
   |   gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s
   |   mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up
@@ -205,7 +205,7 @@
   = 0 5 1 Heard: a page on the radio, not a setting
 > get 0 4 2 4
   writes false
-  = 0 4 2 4 Capcode filter: None
+  ! a menu number from MENU, e.g. 0 7 1 (Theme)
 > get 0 5 4
   writes false
   = 0 5 4 Frequency: 144.390
@@ -253,13 +253,13 @@
   ! Dry TX changes only on the radio
 > set 0 4 2 4 1234
   writes true
-  = 0 4 2 4 Capcode filter: 1234
+  ! a menu number from MENU, e.g. 0 7 1 (Theme)
 > set 0 4 2 4 99999999
   writes true
-  ! Capcode filter: a capcode up to 2097151, or None
+  ! a menu number from MENU, e.g. 0 7 1 (Theme)
 > set 0 4 2 4 none
   writes true
-  = 0 4 2 4 Capcode filter: None
+  ! a menu number from MENU, e.g. 0 7 1 (Theme)
 > set 0 5 5 3 Hello there
   writes true
   = 0 5 5 3 Comment: Hello there
@@ -274,7 +274,7 @@
   ! Frequency: a frequency in MHz, e.g. 145.495
 > set 0 4 2 3 439.9875
   writes true
-  = 0 4 2 3 Frequency: 439.987
+  ! a menu number from MENU, e.g. 0 7 1 (Theme)
 > set 0 5 9 2 wide1-1,wide2-1
   writes true
   = 0 5 9 2 Custom path: WIDE1-1,WIDE2-1
@@ -357,9 +357,15 @@
 > ch 12 rx 7
   writes true
   ! mode: an HF channel is AM, USB, LSB or CW (FM or NFM from 18 MHz)
+> ch 12 rx 63
+  writes true
+  ! Split TX needs the HF relay: not allowed with this RX frequency
 > ch 12 rx 27.185
   writes true
-  ! offset: an HF channel is simplex
+  = Channel 12 saved
+> ch 12 rx 443.475
+  writes true
+  = Channel 12 saved
 > ch 12 mode usb
   writes true
   ! mode: USB, LSB and CW are for HF channels
@@ -642,8 +648,8 @@
   writes true
   list Ui
   | screen Home "Home" title=""
-  | state frame=0 ago=16400 dark=0 locked=0 active=B keyed=- remote=0 mode=off fm=0 leave=0 theme=0
-  | bar lock=0 scan=0 watch=0 inbox=0 alert=0 gps=off bt_on=0 bt=0 battery=0 low=0 cutoff=0 dry=0 lpm=0 vox=0 spk=0 mcu=0 switches=0 held_us=0 why=0 clock=14:32 utc=0 call=""
+  | state frame=0 ago=16600 dark=0 locked=0 active=B keyed=- remote=0 mode=off fm=0 leave=0 theme=0
+  | bar lock=0 scan=0 watch=0 inbox=0 gps=off bt_on=0 bt=0 battery=0 low=0 cutoff=0 dry=0 lpm=0 vox=0 spk=0 mcu=0 switches=0 held_us=0 why=0 clock=14:32 utc=0 call=""
   | card A active=0 head="VFO · VHF" state="off" freq=146.52000 name="" mode="AM" tone="D023I*" shift="SPLIT" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
   | card B active=1 head="VFO · UHF" state="idle" freq=443.47500 name="" mode="FM" tone="" shift="" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
   | card C active=0 head="VFO · Airband" state="off" freq=118.95000 name="" mode="AM" tone="" shift="" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
@@ -738,7 +744,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.10
+  | # Cementite dump v1, firmware 0.9.10
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu
@@ -760,13 +766,6 @@
   | set 0 3 1 3 10.0 ms               # Sweep speed
   | set 0 3 1 4 Off                   # Trigger
   | set 0 3 1 5 On                    # Waterfall row
-  | set 0 4 2 2 Off                   # Decode
-  | set 0 4 2 3 439.987               # Frequency
-  | set 0 4 2 4 None                  # Capcode filter
-  | set 0 4 2 5 1200                  # Speed
-  | set 0 4 2 6 Off                   # Named only
-  | set 0 4 3 On                      # DTMF decode
-  | set 0 4 4 On                      # Popups
   | set 0 5 3 Off                     # APRS mode
   | set 0 5 4 144.390                 # Frequency
   | set 0 5 5 1 7 Handheld            # SSID
@@ -843,7 +842,7 @@
   | set 0 9 5 Chip                    # Squelch
   | set 0 9 9 3 Off                   # Terminal colour
   | set 0 9 9 4 Dynamic               # MCU clock
-  | set 0 9 9 5 Off                   # Cable log
+  | set 0 9 9 6 Off                   # Cable log
   | # 0 9 4 Region: Not set (changes only on the radio)
   | # Zones (a channel's zone=N is one of these)
   | zone 1 "Simplex" scan=off shown=on distance=off resume=radio dwell=radio
@@ -900,7 +899,7 @@
 > sat
   writes false
   list Sats
-  | No satellites. Load them from Ferrite Console, or sat add to paste a TLE.
+  | No satellites. Load them from Cementite Console, or sat add to paste a TLE.
 > sat add
   writes true
   sat paste
@@ -1004,7 +1003,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.10
+  | # Cementite dump v1, firmware 0.9.10
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu
@@ -1026,13 +1025,6 @@
   | set 0 3 1 3 10.0 ms               # Sweep speed
   | set 0 3 1 4 Off                   # Trigger
   | set 0 3 1 5 On                    # Waterfall row
-  | set 0 4 2 2 Off                   # Decode
-  | set 0 4 2 3 439.987               # Frequency
-  | set 0 4 2 4 None                  # Capcode filter
-  | set 0 4 2 5 1200                  # Speed
-  | set 0 4 2 6 Off                   # Named only
-  | set 0 4 3 On                      # DTMF decode
-  | set 0 4 4 On                      # Popups
   | set 0 5 3 Off                     # APRS mode
   | set 0 5 4 144.390                 # Frequency
   | set 0 5 5 1 7 Handheld            # SSID
@@ -1109,7 +1101,7 @@
   | set 0 9 5 Chip                    # Squelch
   | set 0 9 9 3 Off                   # Terminal colour
   | set 0 9 9 4 Dynamic               # MCU clock
-  | set 0 9 9 5 Off                   # Cable log
+  | set 0 9 9 6 Off                   # Cable log
   | # 0 9 4 Region: Not set (changes only on the radio)
   | # Zones (a channel's zone=N is one of these)
   | zone 1 "Simplex" scan=off shown=on distance=off resume=radio dwell=radio

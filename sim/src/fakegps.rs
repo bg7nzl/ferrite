@@ -6,7 +6,8 @@
 //! The module: a fix [`HOT_MS`] into a wake from standby (VCC kept: a hot start) or [`COLD_MS`] after power-on
 //! (the backup supply is unknown, so the worst case), none at all indoors; `$PCAS12,N` puts it in standby and it
 //! wakes itself N s later; the wake byte wakes it (to confirm on the radio, GPS-31) unless told otherwise. It
-//! takes GPS-34's `$PCAS03` set (in RAM: gone at power-off) and sends its GSV as the set says ([`FakeGps::gsv`]).
+//! takes GPS-34's `$PCAS03` set (in RAM: gone at power-off) and sends its GSV as the set says ([`FakeGps::gsv`]:
+//! none with the normal set, every report with the sky set).
 
 use ferrite_app::gpsdata::RECENT_MS;
 use ferrite_core::gpspower::{casic, GpsDemand, GpsManager, GpsPhase, NmeaSet, CAS_NMEA, CAS_STANDBY};
@@ -29,10 +30,11 @@ pub struct FakeGps {
     asleep_until: Option<u32>,
     last_sentence: u32,
     last_fix: Option<u32>,
-    /// GPS-34: the firmware's side of the NMEA set, and the module's: its own output (None) or the set's GSV rate.
+    /// GPS-34: the firmware's side of the NMEA set, and the module's: its own output (None: every report) or the
+    /// set's GSV rate (Some(1) every report for the sky set, Some(0) none for the normal set).
     nmea: NmeaSet,
     pub gsv_every: Option<u8>,
-    /// GSV groups the module has sent (a report a second, every one or every 5th as the set says).
+    /// GSV groups the module has sent (a report a second, every one with the sky set, none with the normal set).
     pub gsv: u32,
     reports: u32,
     /// What went to the module, and when (ms): the CAS12 sentences, "wake byte", "power on", "power off".
@@ -86,13 +88,14 @@ impl FakeGps {
             let n = casic(CAS_NMEA, 1 + sky as u16, &mut b);
             self.log.push((now, String::from_utf8_lossy(&b[..n - 2]).into_owned()));
             if self.awake.is_some() {
-                self.gsv_every = Some(if sky { 1 } else { 5 });
+                self.gsv_every = Some(if sky { 1 } else { 0 });
             }
         }
-        // A report a second while awake: GGA and RMC each time, GSV as the set says.
+        // A report a second while awake: GGA and RMC each time, GSV as the set says (none in the normal set).
         if let Some((at, fix_ms)) = self.awake.filter(|_| self.powered && now.wrapping_sub(self.last_sentence) >= 1000) {
             self.last_sentence = now;
-            self.gsv += self.reports.is_multiple_of(self.gsv_every.unwrap_or(1) as u32) as u32;
+            let every = self.gsv_every.unwrap_or(1);
+            self.gsv += (every != 0 && self.reports.is_multiple_of(every as u32)) as u32;
             self.reports += 1;
             if !self.indoor && now - at >= fix_ms {
                 self.mgr.fix(now, 0);

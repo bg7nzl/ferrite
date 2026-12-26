@@ -80,7 +80,7 @@ fn reset_countdown() {
     t.shows("Resetting in 2 s");
     t.app.raw_key(hash, false);
     t.wait(100);
-    assert!(!t.app.want_reset);
+    assert!(!t.app.want_reset());
     t.shows("Hold # for 3 s to reset");
 }
 

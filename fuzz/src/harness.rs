@@ -260,16 +260,14 @@ pub struct AcarsUi {
     live: ferrite_core::msg::LiveAll,
     dev: ferrite_core::msg::Device,
     set: *mut ferrite_app::settings::Settings,
-    alert: *mut ferrite_app::screens::alert::AlertInfo,
 }
 
 impl AcarsUi {
     /// The screen open on an empty list (or the sample traffic), * on or off.
     pub fn new(samples: bool, only_text: bool) -> Self {
         let set = Box::into_raw(Box::new(ferrite_app::settings::Settings::DEFAULT));
-        let alert = Box::into_raw(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-        // SAFETY: both live until Drop, after the App that borrows them is gone
-        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }, unsafe { &mut *alert }));
+        // SAFETY: it lives until Drop, after the App that borrows it is gone
+        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }));
         let mut u = AcarsUi {
             app: Some(app),
             s: ferrite_app::sample::Sample::new(),
@@ -278,7 +276,6 @@ impl AcarsUi {
             live: Default::default(),
             dev: Default::default(),
             set,
-            alert,
         };
         u.app.as_deref_mut().unwrap().settings_mut().backlight = 0;
         u.app.as_deref_mut().unwrap().settings_mut().acars_text = only_text;
@@ -367,7 +364,6 @@ impl Drop for AcarsUi {
         // SAFETY: from Box::into_raw in new; the App that borrowed them is dropped
         unsafe {
             drop(Box::from_raw(self.set));
-            drop(Box::from_raw(self.alert));
         }
     }
 }

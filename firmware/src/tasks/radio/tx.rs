@@ -69,6 +69,16 @@ impl Radio {
         if !self.has(n) {
             return false;
         }
+        if let Some((tune, high)) = self.ftx_tx_expect(n) {
+            let wide = !self.tx.narrow;
+            return match radio_chip::key_carrier(&mut self.chip(n), high, tune, wide) {
+                Ok(()) => true,
+                Err(r) => {
+                    log(b"ftx tx read-back wrong, reg ", r as u32);
+                    false
+                }
+            };
+        }
         // The frequency both key-up paths wrote just before the plan ran (`transmit`, `xb_key`).
         let Some((_, freq)) = self.tuned[n as usize] else {
             return false;
@@ -90,6 +100,10 @@ impl Radio {
     /// carrier hold, as the timeout's.
     pub(super) async fn transmit_cut(&mut self) {
         let now = now_ms() as u32;
+        if matches!(self.ftx_tx, Some(super::ftx::FtxTxRun::Carrier { .. })) {
+            self.tx.carrier.note_off(now);
+            self.tx.carrier.stop();
+        }
         let mut st = Steps::default();
         self.test_audio_off();
         let cfg = self.tx_cfg();
@@ -103,6 +117,13 @@ impl Radio {
         let now = now_ms() as u32;
         let mut st = Steps::default();
         if !on {
+            if matches!(self.ftx_tx, Some(super::ftx::FtxTxRun::Carrier { .. })) {
+                // A carrier window is on air and this unkeys it: the hardware guard and the session both end.
+                // Between windows nothing is keyed, so a stray release must not clear the session start (that
+                // would restart the TX timeout).
+                self.tx.carrier.note_off(now);
+                self.tx.carrier.stop();
+            }
             self.test_audio_off(); // TERM-33: the test signal ends at the release, before the unkey's steps
             let cfg = self.tx_cfg();
             self.tx.seq.release(&cfg, &mut self.path, now, &mut st);
@@ -114,6 +135,11 @@ impl Radio {
             self.tx.end_heard.ptt_unkeyed();
             self.unkeyed();
             return;
+        }
+        if self.tx.carrier.t0_ms.is_some() {
+            // A carrier session owns the transmitter (on air, keying, or between windows): refuse without touching
+            // the session start.
+            return self.refuse(slot, Refusal::InProgress);
         }
         self.tx.end_heard.key_up(); // TONE-8.1: nothing from an earlier transmission plays after this one
         if let Some(c) = crate::chan::TX_CAL.try_take() {
@@ -316,6 +342,12 @@ impl Radio {
         let mut st = Steps::default();
         let cfg = self.tx_cfg();
         if let Some(e) = self.tx.seq.tick(&cfg, batt, &mut self.path, now, &mut st) {
+            if e != txseq::Event::PreAlert {
+                if matches!(self.ftx_tx, Some(super::ftx::FtxTxRun::Carrier { .. })) {
+                    self.tx.carrier.note_off(now);
+                }
+                self.tx.carrier.stop();
+            }
             self.run(&st).await;
             if e != txseq::Event::PreAlert {
                 log(b"tx unkeyed by the sequencer ", e as u32);
@@ -335,11 +367,12 @@ impl Radio {
     pub(super) fn tx_cfg(&self) -> txseq::Cfg {
         let s = self.tx.slot as usize % 4;
         let voice = !self.tx.dialled;
+        let clean = self.ftx_tx.is_some();
         txseq::Cfg {
-            end_tone: voice && self.tx.end[s] != 0,
-            cw_id: voice && self.tx.cw != 0 && self.tx.cw_len != 0,
-            cw_each: self.tx.cw == 2,
-            tail: self.tx.tail[s],
+            end_tone: !clean && voice && self.tx.end[s] != 0,
+            cw_id: !clean && voice && self.tx.cw != 0 && self.tx.cw_len != 0,
+            cw_each: !clean && self.tx.cw == 2,
+            tail: !clean && self.tx.tail[s],
             timeout_s: self.tx.timeout_s + TX_BACKSTOP_S,
             ..TX_CFG
         }
@@ -413,9 +446,8 @@ impl Radio {
     }
 
     /// TX-49, TX-49.1, TX-49.2 (decision 492): before any key-up of chip `n` (PTT, a beacon, a crossband pass, a
-    /// satellite uplink) transmit takes the chip on the owner table from whoever had it, turning that set-up off:
-    /// DTMF detection (DEC-6), left on, went out as 1000 and 3300 Hz tones under every key-up (bench, Oct 27); the
-    /// pager's and SAME's modems as a steady tone (Nov 28). The transmit set-up turns REG_70 and the modem off too.
+    /// satellite uplink) transmit takes the chip on the owner table from whoever had it, turning that set-up off
+    /// (the bench's FSK test, FT8). The transmit set-up turns REG_70 and the modem off too.
     /// The owner sets up again on its tick after the unkey's retune ([`Radio::tx_release`]).
     pub(super) fn tx_take(&mut self, n: u8) {
         if let Some(off) = self.own.take_tx(n) {
@@ -442,8 +474,7 @@ impl Radio {
             return;
         }
         let heard = dtmf.is_none() || self.tx.sidetone; // DTMF-8's setting; the burst is always heard
-        let narrow = self.tx.narrow;
-        let (sending, mic_ok) = radio_chip::keyed_tone(&mut self.chip(n), hz, dtmf, heard, narrow);
+        let (sending, mic_ok) = radio_chip::keyed_tone(&mut self.chip(n), hz, dtmf, heard);
         if !mic_ok {
             log(b"tx mic read-back failed, chip ", n as u32);
         }
@@ -455,8 +486,7 @@ impl Radio {
     /// (TONE-10), then each step's tone (0 = silence) for its time; REG_40 back after.
     pub(super) async fn play_keyed(&mut self, steps: impl Iterator<Item = tonegen::Step>) {
         let Some(n) = self.tx.chip.filter(|&n| self.has(n)) else { return };
-        let narrow = self.tx.narrow;
-        radio_chip::tones_begin(&mut self.chip(n), narrow);
+        radio_chip::tones_begin(&mut self.chip(n));
         Timer::after_millis(tonegen::TONE_LEAD_MS as u64).await;
         for (hz, ms) in steps {
             self.chip(n).tone_tx(hz as u32);
@@ -486,6 +516,7 @@ impl Radio {
         // TERM-33: a test's audio off and the `flat` or `data` registers back (an APRS burst's too), on the chip
         // that was keyed.
         self.test_audio_off();
+        self.ftx_on_unkey();
         #[cfg(feature = "bench")]
         if let Some((n, r)) = self.tx.test_extra.take().filter(|(n, _)| self.has(*n)) {
             radio_chip::tx_test_extra_restore(&mut self.chip(n), &r);

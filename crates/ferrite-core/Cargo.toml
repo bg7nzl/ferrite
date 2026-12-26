@@ -8,16 +8,25 @@ publish.workspace = true
 description = "Ferrite's logic, apart from any hardware: messages between tasks, frequencies, keys, the SPI flash map, the decoder slot"
 
 [features]
+# Host tests and the simulator keep the ACARS decoder. The user firmware build turns default features off and
+# enables this only with the firmware `acars` feature (bench).
+default = ["acars"]
 # The bench builds' debug commands (decision 151): the transmit test generators (`txtest`, `txsuite`), the readable
 # memory map, the raw chip, GPS and Bluetooth requests between the terminal and the tasks. Off in user builds.
 bench = []
+# ACARS-11: the MSK receiver in the decoder slot (`acarsrx`) and the slot's ACARS arm.
+acars = []
+
+[[test]]
+name = "acars_recordings"
+required-features = ["acars"]
 
 [dependencies]
 uafsk.workspace = true
-upocsag.workspace = true
 udsc.workspace = true
 udsp.workspace = true
 usstv.workspace = true
+esftx = { workspace = true }
 
 [dev-dependencies]
 ferrite-fuzzkit.workspace = true

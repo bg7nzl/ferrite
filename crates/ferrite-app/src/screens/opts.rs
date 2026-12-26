@@ -31,8 +31,6 @@ pub enum Of {
     Channels,
     /// Home's APRS card (APRS-17).
     AprsCard,
-    /// Home's pager card (DEC-21).
-    PagerCard,
     /// A station's page (APRS-41) and the Contacts screen (APRS-40).
     Station,
     Contacts,
@@ -102,10 +100,9 @@ pub(crate) enum Act {
 pub(crate) type Opt = (&'static str, Act, crate::text::Txt);
 
 /// The rows: label, action, help line.
-const LOG: [Opt; 3] = [
+const LOG: [Opt; 2] = [
     ("Mark all read", Act::Do(Simple::ReadAll), txt!("Clears the log's new count")),
     ("Clear the log", Act::Confirm(Simple::ClearLog), txt!("All events, unread ones too")),
-    ("Decoder settings", Act::Open(Dest::Group(4)), txt!("Pagers, DTMF, popups, weather")),
 ];
 const MESSAGES: [Opt; 7] = [
     ("Write a message", Act::Open(Dest::Compose), txt!("Recipient, then the text")),
@@ -164,13 +161,6 @@ const APRS: [Opt; 8] = [
     // APRS-59: at the end, so the rows before keep their numbers (MENU-6.1)
     ("Traffic", Act::Open(Dest::AprsTraffic), txt!("Every packet heard lately, newest first")),
 ];
-/// DEC-21: the pager list, from C's pager card (OK or hold MENU), opened on Pages.
-const PAGER: [Opt; 4] = [
-    ("Pages", Act::Open(Dest::Pages), txt!("Pages heard, newest first")),
-    ("Event log", Act::Open(Dest::EventLog), txt!("Everything decoded and logged")),
-    ("Capcode filter", Act::Open(Dest::Text(super::text::TextFor::Capcode)), txt!("Only this capcode; # in it clears")),
-    ("Pager settings", Act::Open(Dest::Sub(4, 2)), txt!("Decode, frequency, capcode")),
-];
 const CHANNELS: [Opt; 1] = [("Show hidden channels", Act::ShowHidden, txt!("Hidden channels stay reachable by number"))];
 const WAYPOINTS: [Opt; 6] = [
     ("Mark here", Act::Do(Simple::MarkHere), txt!("A waypoint at this fix")),
@@ -195,7 +185,6 @@ pub(crate) fn rows(of: Of) -> &'static [Opt] {
     match of {
         Of::Log => &LOG,
         Of::Heard | Of::AprsCard => &APRS,
-        Of::PagerCard => &PAGER,
         Of::Messages => &MESSAGES,
         Of::MsgSending => &MSG_SENDING,
         Of::MsgEnded => &MSG_ENDED,
@@ -221,7 +210,6 @@ pub(crate) fn title(of: Of) -> &'static [u8] {
         Of::Scope => b"Scope",
         Of::Channels => b"Channels",
         Of::AprsCard => b"APRS slot",
-        Of::PagerCard => b"Pager slot",
         Of::Station => b"APRS station",
         Of::Contacts => b"Contacts",
     }
@@ -290,10 +278,9 @@ impl View for Options {
                     if store.data().request(op) {
                         match op {
                             // the log's: the mail badge counts messages (INBOX-3.1); an emptied log has none new (INBOX-3.2)
-                            Op::ReadAll | Op::ClearLog => (app.log_unread, app.pages_unread) = (0, 0), // DEC-22: pages are log entries
+                            Op::ReadAll | Op::ClearLog => app.log_unread = 0,
                             // INBOX-3.2: each message read takes its log entry with it (INBOX-7.1), as one read does
-                            // DEC-22: and the pages among them
-                            Op::MessagesReadAll => (app.log_unread, app.inbox, app.pages_unread) = (app.log_unread.saturating_sub(app.badge()), 0, 0),
+                            Op::MessagesReadAll => (app.log_unread, app.inbox) = (app.log_unread.saturating_sub(app.badge()), 0),
                             Op::ClearMessages => app.inbox = 0, // APRS-46
                             _ => {}
                         }
@@ -466,6 +453,16 @@ pub(crate) fn beacon_now(app: &mut App, store: &impl ChannelStore) {
     }
 }
 
+/// GPS-33.1: Beacon now's position state: `None` with a fresh position (the fixed source stands in through
+/// `beacon_fix`), `Some(true)` with none and the GPS off (refused at once: nothing will wait for it), `Some(false)`
+/// with none and the GPS on or auto (wait for its fix). Shared by the own screens and the terminal's native.
+pub(crate) fn beacon_missing_position(app: &App, d: &dyn crate::data::Data) -> Option<bool> {
+    if crate::aprs_live::fresh(app.beacon_fix(d.fix()), &d.aprs_cfg()).is_some() {
+        return None;
+    }
+    Some(app.set.gps == crate::settings::GPS_OFF)
+}
+
 /// A beacon now (APRS-17.8), from the radio's keys or the link's `BEACON` (LINK-69): asked of the APRS task and
 /// "Beacon now / done" shown, or refused with the toast's two lines and nothing asked.
 pub(crate) fn send_beacon(app: &mut App, store: &impl ChannelStore) -> Result<(), (&'static str, &'static str)> {
@@ -477,9 +474,19 @@ pub(crate) fn send_beacon(app: &mut App, store: &impl ChannelStore) -> Result<()
     if app.aprs_holder().is_none() {
         return Err(("Not sent", "APRS and beacons off"));
     }
+    // GPS-33.1: with no fresh position yet it waits for the GPS's fix; with the GPS off there's none to wait for
+    let no_pos = match beacon_missing_position(app, store.data()) {
+        None => false,
+        Some(true) => return Err(("Not sent", "no position")),
+        Some(false) => true,
+    };
     if !store.data().request(Op::BeaconNow) {
         return Err(("Beacon now", if app.set.callsign.as_bytes().is_empty() { "set a callsign first" } else { "callsign over 6" }));
     }
-    app.show_toast(b"Beacon now", b"done", false);
+    if no_pos {
+        app.show_toast(b"Beacon now", b"waiting for GPS fix", false);
+    } else {
+        app.show_toast(b"Beacon now", b"done", false);
+    }
     Ok(())
 }

@@ -66,14 +66,14 @@ Mouse and key calls take effect at the time of the last `frame`.
 | Code | Key | Code | Key |
 | --- | --- | --- | --- |
 | 0–9 | Digits | 18 | ◀ |
-| 10 | \* | 19 | ▶ |
-| 11 | # | 20 | SIDE1 (monitor; + knob: squelch) |
-| 12 | MENU / OK | 21 | SIDE2 (scan) |
-| 13 | SLOT (A·B·C) | 22 | PTT A |
-| 14 | V/M | 23 | PTT B |
-| 15 | BACK | 24 | PTT C |
-| 16 | ▲ | 25 | Side-connector PTT (active slot) |
-| 17 | ▼ | | |
+| 9 | \* | 19 | ▶ |
+| 10 | # | 20 | SIDE1 (monitor; + knob: squelch) |
+| 11 | MENU / OK | 21 | SIDE2 (scan) |
+| 12 | SLOT (A·B·C) | 22 | PTT A |
+| 13 | V/M | 23 | PTT B |
+| 14 | BACK | 24 | PTT C |
+| 15 | ▲ | 25 | Side-connector PTT (active slot) |
+| 16 | ▼ | | |
 
 The desktop map, for the page's keyboard: arrows, Enter = MENU, Esc = BACK, 0–9, `,` = \*, `.` = #, S = SLOT,
 V = V/M, Q = SIDE1, W = SIDE2, Space = PTT A, `[` `]` = knob.
@@ -85,23 +85,22 @@ V = V/M, Q = SIDE1, W = SIDE2, Space = PTT A, `[` `]` = knob.
 | Id | Event (desktop key) |
 | --- | --- |
 | 0 | An APRS message arrives (M) |
-| 1 | A SAME weather alert, as if heard on slot C (N) |
-| 2 | GPS: off → searching → fix (F5) |
-| 3 | Bluetooth on/off (F6) |
-| 4 | Battery: normal → low → cut-off (F7) |
-| 5 | The power switch, same as clicking VOL (F8): off shows "Saving…", then dark; on boots again |
-| 6 | Empty battery (F9) |
-| 7 | An unknown SSB patch at boot (F10) |
-| 8 | A write from the web app: the progress screen (F11) |
-| 9 | Crossband repeater (X) |
-| 10 | Next home layout (L) |
-| 11 | A beacon, an automatic transmit (B) |
-| 12 | LED demo: quiet bands and the screen off; again brings the stations back (D) |
-| 13 | A station on the active slot with another tone: the tone hint; again clears it (T) |
-| 14 | Broadcast FM: the active slot's VFO to 100.5 MHz (full RDS radio text); again 99.1 (station name only) (R) |
-| 15 | A speaker mic plugged into the side connector, or taken out: the Status page's Speaker mic row (K) |
+| 1 | GPS: off → searching → fix (F5) |
+| 2 | Bluetooth on/off (F6) |
+| 3 | Battery: normal → low → cut-off (F7) |
+| 4 | The power switch, same as clicking VOL (F8): off shows "Saving…", then dark; on boots again |
+| 5 | Empty battery (F9) |
+| 6 | An unknown SSB patch at boot (F10) |
+| 7 | A write from the web app: the progress screen (F11) |
+| 8 | Crossband repeater (X) |
+| 9 | Next home layout (L) |
+| 10 | A beacon, an automatic transmit (B) |
+| 11 | LED demo: quiet bands and the screen off; again brings the stations back (D) |
+| 12 | A station on the active slot with another tone: the tone hint; again clears it (T) |
+| 13 | Broadcast FM: the active slot's VFO to 100.5 MHz (full RDS radio text); again 99.1 (station name only) (R) |
+| 14 | A speaker mic plugged into the side connector, or taken out: the Status page's Speaker mic row (K) |
 
-Events 0, 1 and 6–14 are ignored while booting or off.
+Events 0 and 5–13 are ignored while booting or off.
 
 ## The terminal
 
@@ -124,7 +123,7 @@ The terminal's `:dump` and `:load` work in the pane as on a cable. For a page th
 itself, `dump()` returns the same text and `load_in`/`load` read one back (an artifact page cannot download a
 file through a link: show the text for copying, or keep it in the page's own storage; a file input can read one
 in). Region and callsign are set on the radio during setup and only noted in a dump, so load into a radio that
-has been set up: before setup, settings that depend on the region (SAME) are refused.
+has been set up.
 
 ```js
 const d = str(x.dump());                                   // the dump as text

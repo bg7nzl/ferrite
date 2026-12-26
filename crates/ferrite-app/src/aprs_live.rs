@@ -13,6 +13,8 @@ use crate::aprs_traffic::{Kind, Traffic};
 use crate::aprs::{REPLY_HOLD_S, beacon_due, retry_wait_of, AprsCfg, LastBeacon, HEARD_MAX, INFO_MAX};
 use crate::data::{Beacon, Fix, MsgState, Pos, Station, Sym, AGO_UNKNOWN};
 use core::cell::Cell;
+#[cfg(target_arch = "arm")]
+use core::sync::atomic::{AtomicBool, Ordering};
 use ferrite_core::freq::Freq10;
 use ferrite_core::liveview::{fnv, FNV0};
 use ferrite_ui::text::Buf;
@@ -520,6 +522,7 @@ const REPLIED: usize = 8;
 pub struct AprsLive {
     heard: [Cell<Option<Heard>>; HEARD_MAX as usize],
     /// APRS-4.5: the details of the stations heard most recently, newest first.
+    #[cfg(not(target_arch = "arm"))]
     det: [Cell<Option<Det>>; DET],
     out: [Cell<Option<Out>>; OUT],
     next_id: Cell<u8>,
@@ -556,6 +559,7 @@ pub struct AprsLive {
     echo: Cell<bool>,
     echo_by: Cell<Buf<10>>,
     /// APRS-53: the beacons sent, and the last beacon's information field (CRC-16), to know its copies.
+    #[cfg(not(target_arch = "arm"))]
     sent: SentLog,
     sent_key: Cell<u16>,
     /// What the last turn allowed (APRS-10.1): a frame heard is queued to digipeat only while everything may go.
@@ -564,11 +568,39 @@ pub struct AprsLive {
     /// temperature (whole degrees C) and the APRS frequency (for the beacon power's watts).
     readings: Cell<Readings>,
     /// APRS-6.4: messages to everyone (CQ, QST, ALL) heard lately, newest first.
+    #[cfg(not(target_arch = "arm"))]
     notices: [Cell<Option<NoticeRec>>; NOTICES],
     /// APRS-59: the packets heard lately, every kind (a byte ring, [`crate::aprs_traffic::TRAFFIC_BYTES`]).
+    #[cfg(not(target_arch = "arm"))]
     traffic: Traffic,
     /// APRS-59.10: packets dropped as malformed since power-on, and the last one's reason ([`MALFORMED`]).
     malformed: Cell<(u16, u8)>,
+    /// Radio only: `det`, `notices`, `sent` and `traffic` live in the decoder slot tail.
+    #[cfg(target_arch = "arm")]
+    cache: Cell<*mut AprsCache>,
+    #[cfg(target_arch = "arm")]
+    cache_live: AtomicBool,
+}
+
+/// The APRS lists that sit in the decoder-slot tail on the radio.
+#[cfg(target_arch = "arm")]
+struct AprsCache {
+    det: [Cell<Option<Det>>; DET],
+    notices: [Cell<Option<NoticeRec>>; NOTICES],
+    sent: SentLog,
+    traffic: Traffic,
+}
+
+#[cfg(target_arch = "arm")]
+impl AprsCache {
+    const fn new() -> Self {
+        Self {
+            det: [const { Cell::new(None) }; DET],
+            notices: [const { Cell::new(None) }; NOTICES],
+            sent: SentLog::new(),
+            traffic: Traffic::new(),
+        }
+    }
 }
 
 /// APRS-59.10: why a packet with a good checksum was dropped: its AX.25 frame doesn't read, its information field
@@ -623,6 +655,7 @@ impl AprsLive {
     pub const fn new() -> Self {
         AprsLive {
             heard: [const { Cell::new(None) }; HEARD_MAX as usize],
+            #[cfg(not(target_arch = "arm"))]
             det: [const { Cell::new(None) }; DET],
             out: [const { Cell::new(None) }; OUT],
             next_id: Cell::new(1),
@@ -651,13 +684,100 @@ impl AprsLive {
             now_s: Cell::new(0),
             echo: Cell::new(false),
             echo_by: Cell::new(Buf::new()),
+            #[cfg(not(target_arch = "arm"))]
             sent: SentLog::new(),
             sent_key: Cell::new(0),
             sending: Cell::new(Sending::Nothing),
             readings: Cell::new((0, None, 0)),
+            #[cfg(not(target_arch = "arm"))]
             notices: [const { Cell::new(None) }; NOTICES],
+            #[cfg(not(target_arch = "arm"))]
             traffic: Traffic::new(),
             malformed: Cell::new((0, 0)),
+            #[cfg(target_arch = "arm")]
+            cache: Cell::new(core::ptr::null_mut()),
+            #[cfg(target_arch = "arm")]
+            cache_live: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    fn det_slots(&self) -> Option<&[Cell<Option<Det>>; DET]> {
+        Some(&self.det)
+    }
+    #[cfg(target_arch = "arm")]
+    fn det_slots(&self) -> Option<&[Cell<Option<Det>>; DET]> {
+        self.cache_ref().map(|c| &c.det)
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    fn notice_slots(&self) -> Option<&[Cell<Option<NoticeRec>>; NOTICES]> {
+        Some(&self.notices)
+    }
+    #[cfg(target_arch = "arm")]
+    fn notice_slots(&self) -> Option<&[Cell<Option<NoticeRec>>; NOTICES]> {
+        self.cache_ref().map(|c| &c.notices)
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    fn sent_log(&self) -> Option<&SentLog> {
+        Some(&self.sent)
+    }
+    #[cfg(target_arch = "arm")]
+    fn sent_log(&self) -> Option<&SentLog> {
+        self.cache_ref().map(|c| &c.sent)
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    fn traffic_log(&self) -> Option<&Traffic> {
+        Some(&self.traffic)
+    }
+    #[cfg(target_arch = "arm")]
+    fn traffic_log(&self) -> Option<&Traffic> {
+        self.cache_ref().map(|c| &c.traffic)
+    }
+
+    #[cfg(target_arch = "arm")]
+    fn cache_ref(&self) -> Option<&AprsCache> {
+        // SAFETY: the radio binds this pointer to the slot tail before the UI task runs.
+        // A closed cache never forms a reference into the slot.
+        if self.cache_live.load(Ordering::Acquire) && !self.cache.get().is_null() {
+            Some(unsafe { &*self.cache.get() })
+        } else {
+            None
+        }
+    }
+
+    /// Bytes the radio keeps in the decoder-slot tail.
+    #[cfg(target_arch = "arm")]
+    pub const fn slot_cache_len() -> usize {
+        core::mem::size_of::<AprsCache>()
+    }
+
+    /// Radio only: place the movable APRS lists in the decoder-slot tail.
+    #[cfg(target_arch = "arm")]
+    pub fn bind_slot_cache(&self, cache: *mut u8) {
+        self.cache.set(cache.cast());
+        self.cache_live.store(false, Ordering::Release);
+        self.sync_slot_cache(true);
+    }
+
+    /// Radio only: drop the tail cache before DSP reuses that memory.
+    #[cfg(target_arch = "arm")]
+    pub fn close_slot_cache(&self) {
+        self.cache_live.store(false, Ordering::Release);
+    }
+
+    /// Radio only: FT8 owns the slot tail, so the lists there are gone. Coming back clears them.
+    #[cfg(target_arch = "arm")]
+    pub fn sync_slot_cache(&self, tail_open: bool) {
+        if !tail_open {
+            self.cache_live.store(false, Ordering::Release);
+            return;
+        }
+        if !self.cache_live.load(Ordering::Acquire) && !self.cache.get().is_null() {
+            unsafe { self.cache.get().write(AprsCache::new()) };
+            self.cache_live.store(true, Ordering::Release);
         }
     }
 
@@ -667,19 +787,20 @@ impl AprsLive {
     /// retries and the digipeaters' copies). Whether it is new.
     fn notice(&self, from: &Buf<10>, to: &[u8], text: &[u8], now_s: u32) -> bool {
         let text = Buf::<67>::from(&text[..text.len().min(67)]);
-        if self.notices.iter().any(|n| n.get().is_some_and(|n| n.from == *from && n.text == text && now_s.wrapping_sub(n.at_s) < NOTICE_S)) {
+        let Some(slots) = self.notice_slots() else { return false };
+        if slots.iter().any(|n| n.get().is_some_and(|n| n.from == *from && n.text == text && now_s.wrapping_sub(n.at_s) < NOTICE_S)) {
             return false;
         }
         for i in (1..NOTICES).rev() {
-            self.notices[i].set(self.notices[i - 1].get());
+            slots[i].set(slots[i - 1].get());
         }
-        self.notices[0].set(Some(NoticeRec { from: *from, to: Buf::from(&to[..to.len().min(9)]), text, at_s: now_s, unread: true }));
+        slots[0].set(Some(NoticeRec { from: *from, to: Buf::from(&to[..to.len().min(9)]), text, at_s: now_s, unread: true }));
         true
     }
 
     fn notice_live(&self) -> impl Iterator<Item = (usize, NoticeRec)> + '_ {
         let now = self.now_s.get();
-        self.notices.iter().enumerate().filter_map(move |(k, n)| n.get().filter(|n| now.wrapping_sub(n.at_s) < NOTICE_S).map(|n| (k, n)))
+        self.notice_slots().into_iter().flatten().enumerate().filter_map(move |(k, n)| n.get().filter(|n| now.wrapping_sub(n.at_s) < NOTICE_S).map(|n| (k, n)))
     }
 
     /// The messages to everyone still shown (heard in the last [`NOTICE_S`]).
@@ -698,7 +819,9 @@ impl AprsLive {
         let Some((k, mut n)) = self.notice_live().nth(i as usize) else { return false };
         let was = n.unread;
         n.unread = false;
-        self.notices[k].set(Some(n));
+        if let Some(slots) = self.notice_slots() {
+            slots[k].set(Some(n));
+        }
         was
     }
 
@@ -756,14 +879,15 @@ impl AprsLive {
     }
 
     fn det_of(&self, call: &Buf<10>) -> Option<Det> {
-        self.det.iter().find_map(|d| d.get().filter(|d| d.call == *call))
+        self.det_slots()?.iter().find_map(|d| d.get().filter(|d| d.call == *call))
     }
 
     /// A station's details to the front of [`AprsLive::det`] (the oldest dropped when full): the fields it
     /// knows over the ones it had.
     fn det_put(&self, mut d: Det) {
-        let old = self.det.iter().position(|c| c.get().is_some_and(|o| o.call == d.call));
-        if let Some(o) = old.and_then(|i| self.det[i].get()) {
+        let Some(slots) = self.det_slots() else { return };
+        let old = slots.iter().position(|c| c.get().is_some_and(|o| o.call == d.call));
+        if let Some(o) = old.and_then(|i| slots[i].get()) {
             if d.known & DET_COURSE == 0 && o.known & DET_COURSE != 0 {
                 (d.course, d.alt_m, d.device, d.mic_e) = (o.course, o.alt_m, o.device, o.mic_e);
             }
@@ -772,11 +896,11 @@ impl AprsLive {
             }
             d.known |= o.known & (DET_COURSE | DET_COMMENT);
         }
-        let end = old.unwrap_or(self.det.len() - 1);
+        let end = old.unwrap_or(slots.len() - 1);
         for i in (1..=end).rev() {
-            self.det[i].set(self.det[i - 1].get());
+            slots[i].set(slots[i - 1].get());
         }
-        self.det[0].set(Some(d));
+        slots[0].set(Some(d));
     }
 
     /// APRS-44: the frame just given to [`AprsLive::receive`] (or heard plain already, a duplicate) came as FX.25
@@ -787,7 +911,7 @@ impl AprsLive {
         f.src.emit(&mut |c| {
             call.push(&[c]);
         });
-        if let Some(c) = self.det.iter().find(|c| c.get().is_some_and(|o| o.call == call)) {
+        if let Some(c) = self.det_slots().and_then(|slots| slots.iter().find(|c| c.get().is_some_and(|o| o.call == call))) {
             let mut d = c.get().unwrap();
             (d.fx25, d.known) = (corrected.saturating_add(1), d.known | DET_FX25);
             c.set(Some(d));
@@ -825,8 +949,12 @@ impl AprsLive {
 
     pub fn clear_heard(&self) {
         self.heard.iter().for_each(|h| h.set(None));
-        self.det.iter().for_each(|d| d.set(None));
-        self.traffic.clear(); // APRS-59.5
+        if let Some(slots) = self.det_slots() {
+            slots.iter().for_each(|d| d.set(None));
+        }
+        if let Some(t) = self.traffic_log() {
+            t.clear(); // APRS-59.5
+        }
     }
 
     /// APRS-59.10: a packet dropped as malformed, `why` an index into [`MALFORMED`].
@@ -841,8 +969,8 @@ impl AprsLive {
     }
 
     /// APRS-59: the packets heard lately (the Traffic page, the station screen's Message line).
-    pub fn traffic(&self) -> &Traffic {
-        &self.traffic
+    pub fn traffic(&self) -> Option<&Traffic> {
+        self.traffic_log()
     }
 
     /// APRS-59.1: a packet heard, into Traffic by its kind: a message's addressee and text (an ack's or reject's
@@ -867,7 +995,9 @@ impl AprsLive {
             Ok(Packet::ThirdParty(t)) => (Kind::ThirdParty, t.src, b""),
             Ok(Packet::Capabilities(_) | Packet::Other { .. }) | Err(_) => (Kind::Other, b"", b""),
         };
-        self.traffic.push(kind, via, call.as_bytes(), to, text);
+        if let Some(t) = self.traffic_log() {
+            t.push(kind, via, call.as_bytes(), to, text);
+        }
     }
 
     /// The reset (BOOT-14): the heard list, our messages being tried, everything waiting to go and the beacon
@@ -959,6 +1089,7 @@ impl AprsLive {
 
     pub fn beacon_now(&self) {
         self.beacon_now.set(true);
+        self.fix_wait.set(None); // a new request starts its own wait (not an auto wait's time left)
     }
 
     /// APRS-54: the battery in millivolts (0: not read yet), the MCU's temperature in whole degrees (None: not
@@ -978,7 +1109,7 @@ impl AprsLive {
             Some(l) => (l.at_s + m as u32 * 60).saturating_sub(self.now_s.get()),
             None => 0,
         });
-        Beacon { waiting: self.waiting.get(), next_s: next_s.filter(|_| self.on_since.get().is_some()), digi: self.echo_by.get() }
+        Beacon { waiting: self.waiting.get(), fix_wait: self.fix_wait.get().is_some(), next_s: next_s.filter(|_| self.on_since.get().is_some()), digi: self.echo_by.get() }
     }
 
     /// APRS-53: the beacon framed last went out (the APRS task calls this as it plays it): a Sent entry. APRS-9.2
@@ -986,7 +1117,9 @@ impl AprsLive {
     /// transmission (an SSTV picture, TX-24.2) left the next one due at once, and two went out 2 s apart.
     pub fn beacon_sent(&self, now_s: u32) {
         self.now_s.set(now_s);
-        self.sent.push(now_s);
+        if let Some(s) = self.sent_log() {
+            s.push(now_s);
+        }
         if let Some(b) = self.beacon_last.get() {
             self.beacon_last.set(Some(LastBeacon { at_s: now_s, ..b }));
         }
@@ -994,11 +1127,11 @@ impl AprsLive {
 
     /// APRS-53: the Sent page's entries, newest first.
     pub fn beacons_sent(&self) -> u16 {
-        self.sent.len()
+        self.sent_log().map_or(0, SentLog::len)
     }
 
     pub fn sent_beacon(&self, i: u16) -> Option<crate::data::SentBeacon> {
-        self.sent.get(i, self.now_s.get())
+        self.sent_log().and_then(|s| s.get(i, self.now_s.get()))
     }
 
     // ---- receive ----
@@ -1007,7 +1140,9 @@ impl AprsLive {
     /// `cfg` has the digipeater's settings (0 5 7, off by default: APRS-12, APRS-26).
     pub fn receive(&self, frame: &[u8], now_s: u32, me: &[u8], cfg: &AprsCfg) -> Rx {
         self.now_s.set(now_s);
-        self.traffic.set_now(now_s);
+        if let Some(t) = self.traffic_log() {
+            t.set_now(now_s);
+        }
         let mut rx = Rx::default();
         let Some(f) = Frame::parse(frame) else {
             self.drop_malformed(0); // APRS-59.10
@@ -1031,7 +1166,7 @@ impl AprsLive {
             // APRS-53.1: a copy of our last beacon (its information field, unchanged by digipeaters): every
             // digipeater heard repeating it is kept with its Sent entry
             if station.is_some() && f.info.iter().fold(0xFFFF, |h, &b| crc16(h, b)) == self.sent_key.get() {
-                rx.changed |= self.sent.heard_by(by.as_bytes());
+                rx.changed |= self.sent_log().is_some_and(|s| s.heard_by(by.as_bytes()));
             }
             if station.is_some() && self.echo.get() {
                 self.echo.set(false);
@@ -1287,7 +1422,7 @@ impl AprsLive {
             trace(f, &mut b);
             Answer::Text(b)
         } else if is(b"?VER") || is(b"?VER?") {
-            b.push(b"Ferrite ");
+            b.push(b"Cementite ");
             b.push(ferrite_core::VERSION.as_bytes());
             Answer::Text(b)
         } else if starts(b"?APRS") || is(b"?WX?") || is(b"?IGATE?") {
@@ -1391,6 +1526,7 @@ impl AprsLive {
     pub fn paused(&self) {
         self.acks.iter().for_each(|a| a.set(None));
         self.digi.set(None);
+        self.fix_wait.set(None); // a wait restarts when the pause ends
     }
 
     /// A second of the APRS task. `send`: what may go (APRS mode: all, APRS-15; beacons alone: beacons, APRS-29;
@@ -1399,7 +1535,9 @@ impl AprsLive {
     /// A frame to send is written to `out`; the caller keys slot C, plays it, unkeys.
     pub fn tick(&self, now_s: u32, send: Sending, relay_ok: bool, me: &[u8], fix: Option<Fix>, cfg: &AprsCfg, out: &mut [u8; FRAME_MAX]) -> Tick {
         self.now_s.set(now_s);
-        self.traffic.set_now(now_s);
+        if let Some(t) = self.traffic_log() {
+            t.set_now(now_s);
+        }
         self.sending.set(send);
         let mut t = Tick::default();
         // 0 5 7 1 turned off while a digipeat waits its turn: it doesn't go (APRS-10.1).
@@ -1447,10 +1585,17 @@ impl AprsLive {
             }
         }
         let beacon = self.beacon_now.get() || beacon_due(cfg, self.beacon_last.get(), now_s, fix);
+        let auto_ok = self.last_auto.get().is_none_or(|l| now_s.wrapping_sub(l) >= AUTO_GAP_S);
+        let after_voice_due = self.after_voice.get() && auto_ok && cfg.mode() != 0;
+        if !beacon && !after_voice_due {
+            self.fix_wait.set(None); // no beacon request at all: nothing waits for a fix
+        }
         let waiting = beacon && !relay_ok;
         t.changed |= self.waiting.replace(waiting) != waiting;
-        let Some(my) = Address::from_text(me).filter(|_| relay_ok) else { return t };
-        let auto_ok = self.last_auto.get().is_none_or(|l| now_s.wrapping_sub(l) >= AUTO_GAP_S);
+        let Some(my) = Address::from_text(me).filter(|_| relay_ok) else {
+            self.fix_wait.set(None); // request can't proceed now (no callsign or relay): no stale wait
+            return t;
+        };
         let mut info = [0u8; INFO_MAX];
         // The tocall, or a Mic-E report's latitude (APRS-52).
         let mut dest = TOCALL;
@@ -1539,15 +1684,15 @@ impl AprsLive {
         let beacon = beacon || self.after_voice.get() && auto_ok && cfg.mode() != 0;
         if beacon && (auto_ok || self.beacon_now.get()) {
             // GPS-33: never a fix older than the beacon interval as current (the fixed position stands in as
-            // itself, GPS-3). An automatic beacon waits for a fresh fix, then is skipped (the caller logs it); one
-            // asked for now is refused at once.
+            // itself, GPS-3). A beacon, Beacon now too (GPS-33.1), waits for a fresh fix (the GPS kept awake for it,
+            // [`Beacon::fix_wait`]), then is skipped (the caller logs it).
             let Some(f) = fresh(fix, cfg) else {
+                let since = *self.fix_wait.get().get_or_insert(now_s);
+                self.fix_wait.set(Some(since));
+                if now_s.wrapping_sub(since) < FIX_WAIT_S {
+                    return Tick { what: "Beacon: waiting for a fix", ..t };
+                }
                 if !self.beacon_now.get() {
-                    let since = *self.fix_wait.get().get_or_insert(now_s);
-                    self.fix_wait.set(Some(since));
-                    if now_s.wrapping_sub(since) < FIX_WAIT_S {
-                        return Tick { what: "Beacon: waiting for a fix", ..t };
-                    }
                     self.beacon_last.set(Some(LastBeacon { at_s: now_s, ..self.beacon_last.get().unwrap_or_default() }));
                 }
                 self.fix_wait.set(None);
@@ -1632,7 +1777,7 @@ fn comment_values(r: Readings, power: u8) -> (Buf<24>, [usize; 3], usize) {
 
 /// GPS-33: the fix a beacon (or a query's answer, APRS-33) may send: never one older than the beacon interval as
 /// current; the fixed position stands in as itself (GPS-3).
-fn fresh(fix: Option<Fix>, cfg: &AprsCfg) -> Option<Fix> {
+pub(crate) fn fresh(fix: Option<Fix>, cfg: &AprsCfg) -> Option<Fix> {
     let max_s = cfg.every_min().map_or(u32::MAX, |m| m as u32 * 60);
     fix.filter(|f| f.age_s == crate::gpsdata::FIXED_AGE || f.age_s as u32 <= max_s)
 }
@@ -1690,13 +1835,13 @@ fn position_with(f: &Fix, cfg: &AprsCfg, comment: &[u8], info: &mut [u8], dest: 
     Some(n)
 }
 
-/// APRS-33: our status report, `>Ferrite v0.8.0` (no status text is set on the radio).
+/// APRS-33: our status report, `>Cementite v0.8.0` (no status text is set on the radio).
 fn status_info(info: &mut [u8]) -> Option<usize> {
     let v = ferrite_core::VERSION.as_bytes();
-    let n = 9 + v.len();
+    let n = 11 + v.len();
     let o = info.get_mut(..n)?;
-    o[..9].copy_from_slice(b">Ferrite ");
-    o[9..].copy_from_slice(v);
+    o[..11].copy_from_slice(b">Cementite ");
+    o[11..].copy_from_slice(v);
     Some(n)
 }
 
@@ -2401,7 +2546,7 @@ mod tests {
         hear(b"VE7IGT-10", &[], b"}KA9ZZZ-9>APRS,TCPIP,VE7IGT-10*::VA7IF-7  :hi", 140);
         hear(b"VE7GPL-8", &[], b"<IGATE,MSG_CNT=1", 144);
         hear(b"VA7IF-7", &[b"VE7RHS*"], b">ours, heard back", 148);
-        let t = a.traffic();
+        let t = a.traffic().expect("traffic");
         let got: std::vec::Vec<_> = (0..t.len()).map(|i| t.get(i).unwrap()).collect();
         let kinds: std::vec::Vec<_> = got.iter().rev().map(|r| (r.kind, r.src.as_bytes().to_vec(), r.to.as_bytes().to_vec(), r.text.as_bytes().to_vec())).collect();
         let v = |s: &[u8]| s.to_vec();
@@ -2674,14 +2819,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
         a.beacon_now();
-        assert_eq!(a.tick(2, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: no position");
+        assert_eq!(a.tick(2, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix", "GPS-33.1");
+        assert!(a.beacon(&cfg).fix_wait, "GPS-33.1: the GPS kept awake for it");
+        assert_eq!(a.tick(2 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: no position");
+        assert!(!a.beacon(&cfg).fix_wait);
         a.beacon_now();
         assert_eq!(a.tick(3, Sending::All, true, b"", Some(fix()), &cfg, &mut out).len, 0, "APRS-8: no callsign, nothing sent");
     }
 
     /// GPS-33: a timed beacon with a fix older than its interval waits up to 2 minutes for a fresh one and goes on
     /// it; with none it is skipped (once, for the caller to log) and the next comes by the schedule. Beacon now
-    /// with an old fix is refused at once.
+    /// with an old fix waits too (GPS-33.1), and goes on the fresh one.
     /// APRS-9.2 (decision 443): a timed beacon held back (framed at 100, sent at 200: an SSTV picture under way,
     /// TX-24.2) puts the next one a whole interval after it went out, not straight after it.
     #[test]
@@ -2719,7 +2867,109 @@ mod tests {
         let fixed = Some(Fix { age_s: crate::gpsdata::FIXED_AGE, ..fix() });
         assert_eq!(a.tick(401, Sending::All, true, b"VE3XYZ", fixed, &cfg, &mut out).what, "Beacon");
         a.beacon_now();
-        assert_eq!(a.tick(440, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: old fix", "beacon now: at once");
+        assert_eq!(a.tick(440, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix", "beacon now waits (GPS-33.1)");
+        assert_eq!(a.tick(441, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon", "and goes on the fresh fix");
+    }
+
+    /// GPS-33.1: Beacon now with no fresh fix waits up to 2 minutes, then fails (unlike a timed beacon's skip) and
+    /// clears Beacon now and the beacon after voice; a fresh fix during the wait sends and clears the wait too.
+    #[test]
+    fn beacon_now_waits_and_times_out() {
+        let a = AprsLive::new();
+        let mut out = [0u8; FRAME_MAX];
+        let cfg = AprsCfg { beacon: 0, after_voice: true, ..AprsCfg::DEFAULT };
+        a.beacon_now();
+        a.after_voice();
+        assert_eq!(a.tick(10, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert!(a.beacon(&cfg).fix_wait);
+        assert_eq!(a.tick(10 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: no position", "manual timeout fails");
+        assert!(!a.beacon(&cfg).fix_wait);
+        assert_eq!(a.tick(11 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).len, 0, "Beacon now and after voice cleared");
+        a.beacon_now();
+        assert_eq!(a.tick(200, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert!(a.beacon(&cfg).fix_wait);
+        assert_eq!(a.tick(201, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon", "success on a fresh fix");
+        assert!(!a.beacon(&cfg).fix_wait, "success clears the wait");
+        // An old fix in a timed mode: Beacon now waits and times out as a failure too (Beacon now cleared).
+        let a = AprsLive::new();
+        let timed = AprsCfg { beacon: 2, ..AprsCfg::DEFAULT }; // every minute
+        let old = Some(Fix { age_s: 90, ..fix() });
+        a.beacon_now();
+        assert_eq!(a.tick(10, Sending::All, true, b"VE3XYZ", old, &timed, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.tick(10 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", old, &timed, &mut out).what, "Beacon: old fix", "manual timeout fails");
+        assert!(!a.beacon(&timed).fix_wait);
+    }
+
+    /// GPS-33.1: a new Beacon now resets the wait (not an automatic wait's time left); beacon Off, paused, no
+    /// callsign and Sending::Nothing clear it; paused keeps Beacon now.
+    #[test]
+    fn beacon_wait_cleared_and_reset() {
+        let mut out = [0u8; FRAME_MAX];
+        let cfg = AprsCfg { beacon: 2, ..AprsCfg::DEFAULT }; // every minute
+        let old = Some(Fix { age_s: 90, ..fix() });
+        let a = AprsLive::new();
+        assert_eq!(a.tick(100, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert!(a.beacon(&cfg).fix_wait);
+        assert_eq!(a.tick(150, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        a.beacon_now();
+        assert_eq!(a.tick(151, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.tick(270, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix", "70 s from the new request");
+        assert_eq!(a.tick(271, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: old fix", "120 s from the new request");
+        assert!(!a.beacon(&cfg).fix_wait);
+        // Beacons Off clears the wait.
+        let a = AprsLive::new();
+        assert_eq!(a.tick(100, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.tick(101, Sending::All, true, b"VE3XYZ", old, &AprsCfg::DEFAULT, &mut out).len, 0);
+        assert!(!a.beacon(&cfg).fix_wait, "beacon Off clears the wait");
+        // paused clears the wait, keeps Beacon now.
+        let a = AprsLive::new();
+        a.beacon_now();
+        assert_eq!(a.tick(10, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        a.paused();
+        assert!(!a.beacon(&cfg).fix_wait, "paused clears the wait");
+        assert_eq!(a.tick(11, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon", "Beacon now kept");
+        // no callsign: the request can't proceed, the wait goes.
+        let a = AprsLive::new();
+        assert_eq!(a.tick(100, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.tick(101, Sending::All, true, b"", old, &cfg, &mut out).len, 0);
+        assert!(!a.beacon(&cfg).fix_wait, "no callsign clears the wait");
+        // Sending::Nothing drops it as before.
+        let a = AprsLive::new();
+        assert_eq!(a.tick(100, Sending::All, true, b"VE3XYZ", old, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert_eq!(a.tick(101, Sending::Nothing, true, b"VE3XYZ", old, &cfg, &mut out).len, 0);
+        assert!(!a.beacon(&cfg).fix_wait, "Sending::Nothing clears the wait");
+    }
+
+    /// GPS-33.1: an after-voice-only beacon (no Beacon now) with no fresh fix waits 2 minutes without the wait
+    /// being reset every second, then is skipped (manual and timed), clearing the after-voice request and wait.
+    #[test]
+    fn after_voice_waits_for_a_fix_without_resetting() {
+        let mut out = [0u8; FRAME_MAX];
+        let a = AprsLive::new();
+        let cfg = AprsCfg { beacon: 1, after_voice: true, ..AprsCfg::DEFAULT }; // manual
+        a.after_voice();
+        assert_eq!(a.tick(10, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix");
+        assert!(a.beacon(&cfg).fix_wait);
+        for t in 11..10 + FIX_WAIT_S {
+            assert_eq!(a.tick(t, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: waiting for a fix", "wait not reset at {t}");
+        }
+        assert_eq!(a.tick(10 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Beacon: no position", "skipped after 2 minutes");
+        assert!(!a.beacon(&cfg).fix_wait);
+        assert_eq!(a.tick(11 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).len, 0, "after voice cleared");
+        // Timed (every 10 min, so no timed beacon is due): the same after-voice wait, not reset.
+        let a = AprsLive::new();
+        let timed = AprsCfg { beacon: 5, after_voice: true, ..AprsCfg::DEFAULT }; // every 10 min
+        assert_eq!(a.tick(0, Sending::All, true, b"VE3XYZ", Some(fix()), &timed, &mut out).what, "Beacon");
+        let old = Some(Fix { age_s: 700, ..fix() }); // older than the 10-minute interval
+        a.after_voice();
+        assert_eq!(a.tick(40, Sending::All, true, b"VE3XYZ", old, &timed, &mut out).what, "Beacon: waiting for a fix");
+        assert!(a.beacon(&timed).fix_wait);
+        for t in 41..40 + FIX_WAIT_S {
+            assert_eq!(a.tick(t, Sending::All, true, b"VE3XYZ", old, &timed, &mut out).what, "Beacon: waiting for a fix", "wait not reset at {t}");
+        }
+        assert_eq!(a.tick(40 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", old, &timed, &mut out).what, "Beacon: old fix", "skipped after 2 minutes");
+        assert!(!a.beacon(&timed).fix_wait);
+        assert_eq!(a.tick(41 + FIX_WAIT_S, Sending::All, true, b"VE3XYZ", Some(fix()), &timed, &mut out).len, 0, "after voice cleared, next timed not due");
     }
 
     const DIGI: AprsCfg = AprsCfg { digi: crate::aprs::DIGI_ON, ..AprsCfg::DEFAULT };
@@ -3205,7 +3455,7 @@ mod tests {
         let pos = b"=4525.51N/07541.41W[";
         assert_eq!(ask(&a, b"?APRSP", &[], 100), reply(pos));
         assert_eq!(ask(&a, b"?APRS?", &[], 200), reply(pos));
-        let ver = std::format!("Ferrite {}", ferrite_core::VERSION);
+        let ver = std::format!("Cementite {}", ferrite_core::VERSION);
         assert_eq!(ask(&a, b"?APRSS", &[], 300), reply(std::format!(">{ver}").as_bytes()));
         assert_eq!(ask(&a, b"?APRSD", &[], 400), reply(b":VE3KPW-9 :Directs= VE3KPW-9 VE3OCB-7"));
         assert_eq!(ask(&a, b"?APRSH VE3OCB-7", &[], 500), reply(b":VE3KPW-9 :VE3OCB-7 heard 1x, last 8 min ago"));

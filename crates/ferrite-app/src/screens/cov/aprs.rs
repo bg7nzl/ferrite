@@ -65,7 +65,7 @@ fn fx25_station() {
     let mut t = T::new();
     t.app.set_aprs_mode(true);
     for s in 1..400 {
-        t.s.aprs_tick(s * 30, true, true);
+        t.s.aprs_tick(s * 30, true, true, t.app.beacon_fix(t.s.fix()));
         if (0..t.s.stations()).any(|i| t.s.station(i).unwrap().fx25.is_some()) {
             break;
         }
@@ -74,4 +74,26 @@ fn fx25_station() {
     t.open(Dest::AprsHeard);
     let s = station(&mut t, i);
     assert!(s.contains("FX.25, 3") && s.contains("fixed"), "{s}"); // wrapped onto two lines
+}
+
+/// APRS-3: turning the knob on a station's page draws the next station's page as opening it does: a station with
+/// fewer rows (no Mic-E status, a shorter message) leaves nothing of the last one behind (Discord report, Dec 4,
+/// 2026).
+#[test]
+fn next_station_leaves_nothing_behind() {
+    let n = T::new().s.stations();
+    assert!(n > 2);
+    for i in 0..n - 1 {
+        let mut t = T::new();
+        station(&mut t, i);
+        t.knob(1);
+        t.draw();
+        let Screen::Aprs(a) = t.app.screen else { panic!("left the station page") };
+        let mut fresh = T::new();
+        fresh.app.screen = Screen::Aprs(a);
+        fresh.draw();
+        // the content area: the hint bar shows the knob's input for a moment, not the page
+        let (a0, a1) = (ferrite_ui::widgets::SBAR_H as usize * 240, ferrite_ui::widgets::HINT_Y as usize * 240);
+        assert!(t.fb.px[a0..a1] == fresh.fb.px[a0..a1], "station {i} -> {}: the page differs from a fresh one", a.cur.sel);
+    }
 }

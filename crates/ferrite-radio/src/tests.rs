@@ -569,20 +569,6 @@ fn counter_uses_stocks_frequency_scan() {
     assert_eq!(b.freq_scan_result(), Some(((1 << 16) | 0x6550) * 10));
 }
 
-/// DEC-19: SAME on the chip's own modem: REG_58 0x03C4 (receive mode 000, bandwidth 010, gain 3), the
-/// 520.83 baud rate word, the sync bytes `ZCZC`, set up on a chip tuned to the weather channels (162.400-162.550).
-#[test]
-fn same_modem_setup() {
-    let mut b = bk();
-    chip::same_arm(&mut b);
-    let bus = b.release();
-    assert_eq!(bus.first(reg::FSK_MODE).map(|i| bus.writes[i].1), Some(0x03C4 | 1), "0x03C4 with the modem enable");
-    assert_eq!((chip::SAME_FSK.tone_word, bus.last(reg::TONE2_FREQ)), (5377, Some(5377)));
-    let sync = [bus.last(reg::FSK_SYNC01), bus.last(reg::FSK_SYNC23)];
-    assert_eq!(sync, [Some(0x5AC2), Some(0x5AC2)], "ZCZC as the chip wants it");
-    assert!(chip::WX.contains(&(mhz(162) + 55_000)) && !chip::WX.contains(&(mhz(162) + 56_000)));
-}
-
 /// TX-7.1, TX-23.1 (the chip keyed with its read-back before the PA): key with the microphone (REG_30 0xC1FE), read
 /// back REG_30, the frequency (REG_38/39) and REG_3B, then stock's REG_36 (0x7F High, 0x57 otherwise) and its
 /// read-back; all match: keyed.
@@ -715,7 +701,8 @@ fn dcs_rx_polarity_is_stocks() {
 }
 
 /// TONE-10.4, TONE-19.3 (decision 141): a keyed tone sequence (end tone, CW ID) starts silent: the tone off, REG_40 at
-/// the tones' 0x43C (top four bits kept), then tone transmit through stock's REG_30 step; the caller then waits
+/// the tones' 0x43C (top four bits kept), then tone transmit in one REG_30 write (TX-46, ferrite#354: not through
+/// stock's 0x0200 step, which drops the chip out of transmit with the PA biased); the caller then waits
 /// `TONE_LEAD_MS` for the generator to settle. The end puts the tone off and REG_40 back to stock's 0x50A.
 #[test]
 fn keyed_tone_sequence_lead_in_and_deviation() {
@@ -724,11 +711,11 @@ fn keyed_tone_sequence_lead_in_and_deviation() {
     let n0 = b.release().writes.len();
     let mut b = bk();
     b.write(reg::DEVIATION, 0x350A);
-    chip::tones_begin(&mut b, false);
+    chip::tones_begin(&mut b);
     let bus = b.release();
     assert_eq!(
         bus.writes[n0..],
-        [(reg::TONE, 0), (reg::DEVIATION, 0x343C), (reg::POWER, 0x0200), (reg::POWER, 0xC3FA)],
+        [(reg::TONE, 0), (reg::DEVIATION, 0x343C), (reg::POWER, 0xC3FA)],
         "silent, the tones' REG_40, then tone transmit"
     );
     assert_eq!(ferrite_core::tonegen::TONE_LEAD_MS, 200, "past the swell's 90 % at about 190 ms");
@@ -903,13 +890,87 @@ fn any_wrong_read_back_refuses() {
     assert_eq!(chip::key_mic(&mut b, false, &want), Err(ReadBack::Bias));
 }
 
+#[test]
+fn pure_carrier_vernier_setup_and_readback() {
+    use chip::ReadBack;
+    let tune = bk4829::vernier_solve(50_314_506_250, 0x5880);
+    let mut b = bk();
+    chip::tx_vernier_setup(&mut b, tune);
+    assert_eq!(chip::key_carrier(&mut b, false, tune, false), Ok(()));
+    let bus = b.release();
+    assert_eq!(bus.last(reg::TONE), Some(0));
+    assert_eq!(bus.last(reg::TONE1_FREQ), Some(0));
+    assert_eq!(bus.last(reg::SUBTONE), Some(0));
+    assert_eq!(bus.last(0x50), Some(chip::REG50_TX_MUTE));
+    assert_eq!(bus.last(reg::POWER), Some(chip::REG30_TX_TONE));
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b));
+    assert_eq!(bus.last(reg::PA), Some(0x57));
+
+    let mut high = bk();
+    chip::tx_vernier_setup(&mut high, tune);
+    assert_eq!(chip::key_carrier(&mut high, true, tune, false), Ok(()));
+    assert_eq!(high.release().last(reg::PA), Some(0x7F), "High uses REG_36's High bias");
+
+    let mut bad = bk();
+    chip::tx_vernier_setup(&mut bad, tune);
+    let wrong = bk4829::VernierTune { reg3b: tune.reg3b.wrapping_add(1), ..tune };
+    assert_eq!(chip::key_carrier(&mut bad, false, wrong, false), Err(ReadBack::Xtal));
+}
+
+/// The sub-tone FSK set-up: the pure-carrier one's writes, with the all-ones CDCSS codeword and `REG_40`'s
+/// mantissa primed instead of the sub-tone off. A tone change is `REG_40` alone; the end puts back what the
+/// set-up found, the sub-tone first.
+#[test]
+fn sub_tone_setup_tone_change_and_end() {
+    let tune = bk4829::vernier_solve(50_314_506_250, 0x5880);
+    let mut b = bk();
+    // What a key-up left: stock's REG_40, no sub-tone, the tone generators off.
+    b.write(reg::DEVIATION, 0x050A);
+    b.write(reg::SUBTONE, 0);
+    b.write(reg::CTC, 0);
+    b.write(reg::TONE, 0);
+    let bus = b.release();
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    let saved = chip::tx_cdcss_setup(&mut b, tune, 67);
+    assert!(chip::tx_cdcss_check(&mut b, 67));
+    assert!(!chip::tx_cdcss_check(&mut b, 68), "another mantissa is not what was written");
+    let bus = b.release();
+    assert_eq!(bus.last(reg::TONE), Some(0), "the audio tone generators stay off");
+    assert_eq!(bus.last(reg::TONE1_FREQ), Some(0));
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b), "the carrier, as the pure-carrier set-up writes it");
+    assert_eq!(bus.last(0x50), Some(chip::REG50_TX_MUTE));
+    assert_eq!(bus.last(reg::RF_FILTER), Some(0x3028), "a wide channel: narrow FM halves the sub-tone step");
+    assert_eq!(bus.last(reg::DEVIATION), Some(0x3200 | 67));
+    assert_eq!(bus.last(reg::CTC), Some(0x0AD7), "the 134.4 Hz bit clock");
+    let code: Vec<_> = bus.writes[n..].iter().filter(|w| w.0 == reg::CDCSS).map(|w| w.1).collect();
+    assert_eq!(code, [0x0FFF, 0x87FF], "the codeword's two halves, all ones");
+    assert_eq!(bus.writes[n..].last().copied(), Some((reg::SUBTONE, 0xA040)), "the sub-tone goes on last");
+    assert_eq!(chip::sub_tone_reg40(255), 0x32FF);
+
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    chip::tx_cdcss_set_m(&mut b, 188);
+    chip::tx_cdcss_set_m(&mut b, 67);
+    let bus = b.release();
+    assert_eq!(bus.writes[n..], [(reg::DEVIATION, 0x3200 | 188), (reg::DEVIATION, 0x3200 | 67)], "one write a tone");
+    assert_eq!(bus.last(reg::XTAL), Some(tune.reg3b), "the carrier never moves");
+
+    let n = bus.writes.len();
+    let mut b = Bk4829::new(bus);
+    chip::tx_cdcss_end(&mut b, &saved);
+    let bus = b.release();
+    assert_eq!(bus.writes[n..], [(reg::SUBTONE, 0), (reg::CTC, 0), (reg::DEVIATION, 0x050A), (reg::TONE, 0)]);
+}
+
 /// TONE-13, TONE-19.1, TONE-19.3, DTMF-7, DTMF-8, DTMF-11: while keyed a tone burst or a DTMF symbol (A-D too) switches
 /// REG_30 to tone transmit (stock's mode 4, the microphone off) with the sidetone as asked and the tones' REG_40;
-/// letting go returns to the microphone with its read-back and stock's REG_40.
+/// letting go returns to the microphone with its read-back and stock's REG_40. Each switch is one REG_30 write, not
+/// stock's 0x0200-or-0 step (TX-46, ferrite#354).
 #[test]
 fn keyed_tones_switch_the_source() {
     let mut b = bk();
-    assert_eq!(chip::keyed_tone(&mut b, Some(1750), None, true, false), (true, true));
+    assert_eq!(chip::keyed_tone(&mut b, Some(1750), None, true), (true, true));
     let bus = b.release();
     let tone = bus.last(reg::POWER).unwrap();
     assert_ne!(tone, chip::REG30_TX_MIC, "tone transmit, not the microphone");
@@ -920,7 +981,7 @@ fn keyed_tones_switch_the_source() {
     assert_eq!(bus.last(reg::DEVIATION).map(|v| v & 0xFFF), Some(bk4829::tx::TONE_DEVIATION), "TONE-19: the tones' REG_40");
     for d in ['5', 'A', 'D', '#'] {
         let mut b = bk();
-        assert_eq!(chip::keyed_tone(&mut b, None, Some(d), false, false), (true, true), "{d}");
+        assert_eq!(chip::keyed_tone(&mut b, None, Some(d), false), (true, true), "{d}");
         let bus = b.release();
         assert_eq!(bus.last(reg::POWER), Some(tone));
         assert_eq!(bus.last(reg::TONE), Some(0xC5C5));
@@ -928,13 +989,13 @@ fn keyed_tones_switch_the_source() {
         assert_eq!((bus.last(reg::TONE1_FREQ), bus.last(reg::TONE2_FREQ)), (Some(bk4829::tone_word(pair.0)), Some(bk4829::tone_word(pair.1))));
     }
     let mut b = bk();
-    assert_eq!(chip::keyed_tone(&mut b, None, None, false, true), (false, true));
+    assert_eq!(chip::keyed_tone(&mut b, None, None, false), (false, true));
     let bus = b.release();
     assert_eq!((bus.last(reg::TONE), bus.last(reg::POWER)), (Some(0), Some(chip::REG30_TX_MIC)));
     assert_eq!(bus.last(reg::DEVIATION).map(|v| v & 0xFFF), Some(bk4829::tx::TX_DEVIATION), "REG_40 back to stock's 0x50A");
     assert_eq!(bus.last(reg::AF_OUT), Some(0x6142), "back to the key-up's AF route (F14)");
     let n = bus.writes.len();
-    assert_eq!(bus.writes[n - 2..], [(reg::POWER, 0), (reg::POWER, chip::REG30_TX_MIC)], "narrow: through 0, as stock (F3)");
+    assert_eq!(bus.writes[n - 2..], [(reg::AF_OUT, 0x6142), (reg::POWER, chip::REG30_TX_MIC)], "straight back, no step (TX-46, ferrite#354)");
 }
 
 /// TONE-6, TONE-8 (tail elimination at the unkey): no tone sends the 55 Hz tail, DCS the 134.4 Hz turn-off code
@@ -1460,13 +1521,26 @@ fn fsk_bench_tx_registers() {
     assert_eq!((bus.last(reg::FSK_CTRL), bus.last(reg::TONE), bus.last(reg::FSK_MODE)), (Some(0x0078), Some(0), Some(0)));
 }
 
-/// TX-49.1: a receive decoder's set-up left on the keyed chip (the pager's FSK modem, with tone generator 2 on in
-/// REG_70) is turned off by the transmit set-up, as stock's "tones off": it went out as a steady tone under the voice.
+/// TX-49.1: a receive set-up left on the keyed chip (the FSK modem, with tone generator 2 on in REG_70) is turned
+/// off by the transmit set-up, as stock's "tones off": it went out as a steady tone under the voice.
 #[cfg(feature = "tx")]
 #[test]
 fn tx_setup_turns_the_tone_generators_and_the_modem_off() {
     let mut b = bk();
-    chip::pager_arm(&mut b, 1200);
+    let f = bk4829::Fsk {
+        mode: bk4829::Fsk::FSK2400,
+        tone_word: 0x60CA,
+        tone_gain: 0x2C,
+        preamble: 8,
+        sync: [0x85, 0xCF, 0xAB, 0x45],
+        sync4: false,
+        crc: 0,
+        scramble: false,
+        rx_invert: false,
+        len: 0x1F00,
+    };
+    b.fsk_setup(&f);
+    b.fsk_rx(&f);
     chip::tx_setup(&mut b, &setup(UHF, false, 0));
     let bus = b.release();
     assert_eq!(bus.last(reg::TONE), Some(0), "REG_70 off");
@@ -1485,4 +1559,24 @@ fn hf_36_same_mode_retune_keeps_the_speaker() {
     assert!(!keep(true, true, SiUp::Other, false), "the SI4732 powering up (or in FM): quiet first");
     assert!(!keep(true, false, SiUp::Am, false), "from a BK4829 onto the SI4732: quiet first");
     assert!(!keep(false, true, SiUp::Am, false), "onto a BK4829 (18 MHz and up in AM): quiet first");
+}
+
+/// PWR-23.5, HF-19 (decision 351): leaving HF mode powers the SI4732 down when HF's last tune was on it, or
+/// whenever it is up in SSB, so every sideband entry streams the patch again (the patch itself is the driver's to
+/// track: si4732's `patch_gone_with_every_power_up`).
+#[test]
+fn hf_19_leaving_powers_the_si4732_down() {
+    use chip::{hf_off_powers_down as down, SiUp};
+    assert!(down(true, SiUp::Ssb), "HF on the SI4732 in a sideband");
+    assert!(down(true, SiUp::Am), "HF on the SI4732 in AM");
+    assert!(down(false, SiUp::Ssb), "up in SSB though HF's last tune wasn't marked the SI4732's");
+    assert!(!down(false, SiUp::Other), "chip 1's range, the SI4732 already off: nothing");
+}
+
+/// BCR-6.1, HF-19: the broadcast's start leaves the SI4732 hard-muted for the broadcast's tick to unmute, but not
+/// HF mode's AM, which nothing else unmutes (silent in 0.9.17).
+#[test]
+fn hf_am_starts_the_si4732_unmuted() {
+    assert!(chip::si_starts_muted(false), "the broadcast: muted until it is heard");
+    assert!(!chip::si_starts_muted(true), "HF mode's AM: heard at once");
 }

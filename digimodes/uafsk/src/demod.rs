@@ -174,28 +174,45 @@ const TAKEOVER_BITS: u16 = 16;
 impl<const S: usize, const C: usize> Demodulator<S, C> {
     /// `cfg.rate_hz` must give 8 to 40 samples per bit (9600 to 48000 samples/s).
     pub fn new(cfg: Config) -> Self {
+        let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `slot` is aligned stack storage for `Self`, written fully by `init_in_place`.
+        unsafe {
+            Self::init_in_place(slot.as_mut_ptr(), cfg);
+            slot.assume_init()
+        }
+    }
+
+    /// Write a fresh demodulator into `dst` without building `Self` or its large fields on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, currently uninitialised or already invalid, and unaliased
+    /// for the duration of the call. The previous contents, if any, are overwritten and not dropped
+    /// (`Demodulator` has no destructor).
+    pub unsafe fn init_in_place(dst: *mut Self, cfg: Config) {
         const { assert!(S * C <= 8, "at most 8 slicers in all") };
-        Demodulator {
-            fsk: Fsk::new(cfg, BELL202),
-            deframers: core::array::from_fn(|_| {
-                core::array::from_fn(|_| {
-                    let mut d = Deframer::new();
-                    d.set_repair(cfg.repair);
-                    d
-                })
-            }),
-            last_mark: [[false; S]; C],
-            last: None,
-            age: 0,
-            fx_on: cfg.fx25,
-            spb: (cfg.rate_hz / BELL202.baud) as u16,
-            hunters: [[Hunter::new(); S]; C],
-            owner: 0,
-            skipped: 0,
-            fx: Fx25Block { plain: None, rx: Collector::new() },
-            good_at: 0,
-            pend: None,
-            ready: None,
+        unsafe {
+            Fsk::init_in_place(core::ptr::addr_of_mut!((*dst).fsk), cfg, BELL202);
+            let deframers = core::ptr::addr_of_mut!((*dst).deframers);
+            for c in 0..C {
+                for s in 0..S {
+                    let d = core::ptr::addr_of_mut!((*deframers)[c][s]);
+                    Deframer::init_in_place(d);
+                    (*d).set_repair(cfg.repair);
+                }
+            }
+            core::ptr::addr_of_mut!((*dst).last_mark).write([[false; S]; C]);
+            core::ptr::addr_of_mut!((*dst).last).write(None);
+            core::ptr::addr_of_mut!((*dst).age).write(0);
+            core::ptr::addr_of_mut!((*dst).fx_on).write(cfg.fx25);
+            core::ptr::addr_of_mut!((*dst).spb).write((cfg.rate_hz / BELL202.baud) as u16);
+            core::ptr::addr_of_mut!((*dst).hunters).write([[Hunter::new(); S]; C]);
+            core::ptr::addr_of_mut!((*dst).owner).write(0);
+            core::ptr::addr_of_mut!((*dst).skipped).write(0);
+            core::ptr::addr_of_mut!((*dst).fx.plain).write(None);
+            Collector::init_in_place(core::ptr::addr_of_mut!((*dst).fx.rx));
+            core::ptr::addr_of_mut!((*dst).good_at).write(0);
+            core::ptr::addr_of_mut!((*dst).pend).write(None);
+            core::ptr::addr_of_mut!((*dst).ready).write(None);
         }
     }
 

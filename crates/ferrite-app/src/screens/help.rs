@@ -64,7 +64,7 @@ pub(crate) const MENU_NOS: [Row; 14] = [
     ("0 3 2", "Frequency counter"),
     ("0 3 3", "HF mode"),
     ("0 3 5", "Tone search"),
-    ("0 4 1", "Event log"),
+    ("0 4 1", "FTX"),
     ("0 5 1", "APRS heard"),
     ("0 5 2", "Messages"),
     ("0 7 2", "Home layout"),

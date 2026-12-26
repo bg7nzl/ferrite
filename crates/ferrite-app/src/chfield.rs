@@ -52,7 +52,7 @@ pub enum Refusal {
     RxRange,
     /// CHAN-26: an HF channel's mode is HF mode's.
     HfMode,
-    /// CHAN-26: an HF channel is simplex.
+    /// CHAN-26: a channel below 18 MHz (HF mode's, receive only) is simplex.
     HfSimplex,
     /// CHAN-23: USB, LSB and CW only on HF channels.
     NotHf,
@@ -60,6 +60,8 @@ pub enum Refusal {
     Relay,
     /// CHAN-22: a TX apart from RX (offset or split) stays within 64-1000 MHz.
     TxRange,
+    /// CHAN-26.4: an 18-64 MHz channel's TX apart from RX stays within 18-64 MHz.
+    HfTxRange,
     /// CHAN-4: a receive-only channel has no power to set.
     RxOnly,
     /// CHAN-31: printable ASCII in (other characters map to '-').
@@ -77,7 +79,7 @@ impl Refusal {
         Some(match self {
             Refusal::RxRange => ChField::Rx,
             Refusal::HfMode | Refusal::NotHf => ChField::It(Item::Mode),
-            Refusal::HfSimplex | Refusal::TxRange => ChField::It(Item::Offset),
+            Refusal::HfSimplex | Refusal::TxRange | Refusal::HfTxRange => ChField::It(Item::Offset),
             Refusal::Relay => return None,
             Refusal::RxOnly => ChField::It(Item::Power),
             Refusal::NameChars | Refusal::NameLong => ChField::Name,
@@ -88,10 +90,11 @@ impl Refusal {
         match self {
             Refusal::RxRange => "0.15-64 MHz (HF), 64-630 or 756-1300 MHz",
             Refusal::HfMode => "an HF channel is AM, USB, LSB or CW (FM or NFM from 18 MHz)",
-            Refusal::HfSimplex => "an HF channel is simplex",
+            Refusal::HfSimplex => "below 18 MHz a channel is simplex",
             Refusal::NotHf => "USB, LSB and CW are for HF channels",
             Refusal::Relay => "Split TX needs the HF relay: not allowed with this RX frequency",
             Refusal::TxRange => "TX outside 64 to 1000 MHz",
+            Refusal::HfTxRange => "TX outside 18 to 64 MHz",
             Refusal::RxOnly => "this channel is RX only",
             Refusal::NameChars => "letters, digits and punctuation only",
             Refusal::NameLong => "16 characters at most",
@@ -110,7 +113,9 @@ impl Refusal {
 }
 
 /// A channel the radio can hold, as any edit leaves it (CHAN-22, CHAN-23, CHAN-26, TX-37). A TX apart from RX
-/// (an offset or split) stays within 64-1000 MHz; a simplex channel above 1000 MHz is receive only (VFO-21).
+/// (an offset or split) stays within 64-1000 MHz; a simplex channel above 1000 MHz is receive only (VFO-21). Below
+/// 64 MHz (CHAN-26.4): from 18 MHz an offset or split with TX in 18-64 MHz (10 m and 6 m repeaters; RX and TX on
+/// chip 1 with the relay energised), below 18 MHz simplex.
 pub fn check_edit(c: &Channel) -> Result<(), Refusal> {
     if !rx_ok(c.rx) {
         return Err(Refusal::RxRange);
@@ -120,8 +125,18 @@ pub fn check_edit(c: &Channel) -> Result<(), Refusal> {
         if !crate::screens::hf::channel_mode_ok(c.rx, g.mode) {
             return Err(Refusal::HfMode);
         }
-        if g.offset != 0 || g.split {
+        if g.offset == 0 && !g.split {
+            return Ok(());
+        }
+        if c.hf_mode_only() {
             return Err(Refusal::HfSimplex);
+        }
+        if !ferrite_core::txplan::relay_ok(g.rx_of(c.rx), g.tx_of(c.rx)) {
+            return Err(Refusal::Relay);
+        }
+        // both sides, whichever way reverse has them
+        if ![g.rx_of(c.rx), g.tx_of(c.rx)].iter().all(|f| (crate::screens::hf::CHIP1_FROM..crate::chan::HF_TOP).contains(f)) {
+            return Err(Refusal::HfTxRange);
         }
         return Ok(());
     }
@@ -171,7 +186,7 @@ fn set_item(c: &mut Channel, it: Item, v: i32, region: Option<Region>) {
         let tx = if g.split { g.offset.max(0) } else { (c.rx as i64 + g.offset as i64).max(0) as i32 };
         (g.split, g.offset) = (true, tx);
     } else {
-        it.set(&mut c.cfg, v, crate::slot::band_shift(band_near(c.rx), region));
+        it.set(&mut c.cfg, v, crate::slot::shift_at(c.rx, region));
     }
 }
 
@@ -205,7 +220,7 @@ impl ChField {
             ChField::Flag(bit) => b.set(if c.flags & bit != 0 { b"On" } else { b"Off" }),
             ChField::Scan => b.set(SCAN_TEXT[c.scan() as usize].as_bytes()),
             ChField::Home => b.set(if home == Some(c.num) { b"Yes" } else { b"No" }),
-            ChField::Name => b.set(c.name()),
+            ChField::Name => b.set(crate::name_draw::display(c)),
             ChField::Zone | ChField::Rx | ChField::Tx => {}
         }
     }
@@ -242,7 +257,9 @@ impl ChField {
             }
             (ChField::Rx, Op::Step(d)) => n.rx = freq_step(c.rx, d, cx.region),
             (ChField::Tx, Op::Step(d)) if c.cfg.split => {
-                n.cfg.offset = freq_step(c.cfg.offset.max(0) as Freq10, d, cx.region).clamp(mhz(64), mhz(1000) - 1) as i32
+                // CHAN-22, CHAN-26.4: a split's TX stays on RX's side of 64 MHz
+                let (lo, hi) = if c.is_hf() { (crate::screens::hf::CHIP1_FROM, crate::chan::HF_TOP - 1) } else { (mhz(64), mhz(1000) - 1) };
+                n.cfg.offset = freq_step(c.cfg.offset.max(0) as Freq10, d, cx.region).clamp(lo, hi) as i32
             }
             (ChField::It(Item::Mode), Op::Step(d)) if d.abs() == 1 => {
                 // CHAN-26.2 (ferrite#84): the step goes on past the modes the frequency doesn't have (an 18-64 MHz

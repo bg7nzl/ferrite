@@ -214,7 +214,7 @@ fn hit_chan_name(app: &App, slot: u8, f: u32, store: &impl ChannelStore) -> Buf<
     let mut b = Buf::new();
     if app.slot(slot).on_channel() {
         if let Some(c) = app.scan_chan(slot, f, store).and_then(|(z, p)| app.zat(store, z, p)) {
-            b.set(c.name());
+            b.set(if c.name_is_ref() { &b"?"[..] } else { c.name() });
         }
     }
     b
@@ -245,7 +245,7 @@ fn list_key(s: Scan, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
             if tune_hit(app, s, store) {
                 if chan {
                     let sl = *app.slot(s.slot);
-                    let name = sl.ch.map_or(Buf::<16>::new(), |c| Buf::from(c.name()));
+                    let name = sl.ch.map_or(Buf::<16>::new(), |c| Buf::from(if c.name_is_ref() { &b"?"[..] } else { c.name() }));
                     app.show_toast(b"Channel", name.as_bytes(), false);
                 } else {
                     let fq = w::freq3(app.slot(s.slot).freq());
@@ -318,9 +318,9 @@ impl View for Scan {
             // a new stop (SCAN-23): counted, at the front
             app.radio.hits_seen = lv.hits;
             let f = if lv.last_hit != 0 { lv.last_hit } else { lv.freq };
-            app.radio.push_hit(Hit::new(f, app.now, lv.rssi), true);
+            app.radio.push_hit(Hit::new(f, app.now(), lv.rssi), true);
         } else if lv.scanning && lv.squelch_open {
-            app.radio.push_hit(Hit::new(lv.freq, app.now, lv.rssi), false);
+            app.radio.push_hit(Hit::new(lv.freq, app.now(), lv.rssi), false);
         }
     }
 
@@ -377,7 +377,7 @@ impl View for Scan {
             if let Some(c) = channel_on(app, cx.store, sl.zone, lv.freq) {
                 chan_label(c.num, &mut name);
                 name.push(" \u{b7} ".as_bytes());
-                name.push(c.name());
+                name.push(if c.name_is_ref() { &b"?"[..] } else { c.name() });
             }
         }
         let st = if lv.squelch_open { w::s_text(lv.rssi) } else { Buf::new() };
@@ -433,7 +433,7 @@ impl View for Scan {
             let mut len = Buf::<16>::new();
             let mut sig = Buf::<4>::new();
             if hit.what != 0 {
-                ago(hit.age_ms(app.now), &mut a);
+                ago(hit.age_ms(app.now()), &mut a);
                 let name = hit_chan_name(app, s, hit.what, cx.store);
                 if name.is_empty() {
                     what.push(w::freq3(hit.what).as_bytes());
@@ -491,7 +491,7 @@ fn hit_list(s: Scan, app: &mut App, lcd: &mut impl Panel, store: &impl ChannelSt
                 name.set(w::freq3(h.what).as_bytes());
             }
             let (mut a, mut l) = (Buf::<16>::new(), Buf::<16>::new());
-            ago(h.age_ms(app.now), &mut a);
+            ago(h.age_ms(app.now()), &mut a);
             span(h.len_s(), &mut l);
             let _ = uwrite!(v, "{}x  ", h.n);
             v.push(l.as_bytes());
@@ -557,7 +557,7 @@ pub fn ago(ms: u32, b: &mut Buf<16>) {
 /// SCAN-11, KEY-18: \* skips the current hit for this scan, on a hit or in the resume wait after one (the scan
 /// screen, and home on a scanning slot).
 pub(crate) fn skip(app: &mut App, s: u8) {
-    if app.rx_mask & 1 << s != 0 || app.radio.hits[0].what != 0 && app.radio.hits[0].age_ms(app.now) < 6000 {
+    if app.rx_mask & 1 << s != 0 || app.radio.hits[0].what != 0 && app.radio.hits[0].age_ms(app.now()) < 6000 {
         app.out.push(RadioCmd::ScanSkip { slot: s });
         app.show_toast(b"Skipped", b"for this scan", false);
     } else {

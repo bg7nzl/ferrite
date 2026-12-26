@@ -6,8 +6,7 @@ mod common;
 
 use common::Radio;
 use ferrite_core::keys::Key;
-use ferrite_sim::simcore::{rgb565_to_rgb, Event, TextItem};
-use ferrite_ui::gfx::RED;
+use ferrite_sim::simcore::{Event, TextItem};
 
 /// The text items drawn in the status bar (rows 0-19).
 fn bar(r: &mut Radio) -> Vec<TextItem> {
@@ -55,7 +54,10 @@ fn bar_clock() {
     assert!(bar(&mut r).iter().any(|t| t.s == "15:06"), "local time, no Z: {:?}", bar(&mut r).iter().map(|t| &t.s).collect::<Vec<_>>());
     r.run("menu 0 0; expect text \"Clock\"");
     let src = r.text();
-    assert!(src.contains("From GPS") || src.contains("Manual"), "the clock's source on Status:\n{src}");
+    assert!(
+        src.contains("From GPS") || src.contains("Manual") || src.contains("Set by hand"),
+        "the clock's source on Status:\n{src}"
+    );
 }
 
 /// Items appear only when they apply and keep their places: turning Bluetooth on doesn't move the clock or the
@@ -88,25 +90,12 @@ fn bar_screen_name() {
     });
 }
 
-/// One envelope with the count of unread messages to us (INBOX-3.1); the count turns red while an alert waits,
-/// and goes when nothing is unread (SBAR-6, INBOX-3, WX-8).
+/// One envelope with the count of unread messages to us (INBOX-3.1, INBOX-3).
 #[test]
 fn bar_inbox() {
     let mut r = Radio::new();
-    let count = |r: &mut Radio| bar(r).into_iter().find(|t| t.s.chars().all(|c| c.is_ascii_digit()) && t.x0 < 100);
-    let c = count(&mut r).expect("the sample has unread messages");
-    assert_eq!(c.s, "2", "the sample's one unread message and its one unread page (DEC-22), not its other log entries");
-    let red = |r: &mut Radio, t: &TextItem| {
-        let px = r.sim.screen_rgb();
-        (t.y0..=t.y1).any(|y| (t.x0..=t.x1).any(|x| px[(y * 240 + x) as usize] == rgb565_to_rgb(RED)))
-    };
-    assert!(!red(&mut r, &c), "not red without an alert");
-    r.event(Event::Alert).wait(300);
-    r.press(Key::Menu).wait(300); // OK acknowledges the alert screen
-    r.home();
-    let c = count(&mut r).expect("count after the alert");
-    assert_eq!(c.s, "2", "an alert is the log's: the count stays the messages' and pages'");
-    assert!(red(&mut r, &c), "red while the alert is unread");
+    let c = bar(&mut r).into_iter().find(|t| t.s.chars().all(|c| c.is_ascii_digit()) && t.x0 < 100).expect("the sample has unread messages");
+    assert_eq!(c.s, "1", "the sample's one unread message, not its other log entries");
 }
 
 /// OK on a Status row opens that row's setting (SBAR-15).
@@ -341,7 +330,7 @@ fn sat_alarm_picker_stays_whole() {
     };
     let (mut a, mut b) = (Radio::new(), Radio::new());
     for r in [&mut a, &mut b] {
-        r.sim.jump(68);
+        r.sim.jump(66);
         r.wait(1000);
         r.press(Key::Menu).wait(800); // the pass page, ISS an hour away
         r.press(Key::Digit(0)).wait(800); // the pointing page: "rises 1h02"
