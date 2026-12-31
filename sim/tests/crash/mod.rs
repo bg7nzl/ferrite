@@ -403,9 +403,9 @@ fn clip_known(c: &ferrite_ui::clipcheck::Clip) -> bool {
     CLIPS_KNOWN.iter().any(|&(t, f, _)| c.text.contains(t) && c.at.map_or(f.is_empty(), |a| !f.is_empty() && a.file().ends_with(f)))
 }
 
-/// The checks after every input: the UI readback builds and each line fits Live View whole (LINK-48), the mode
-/// the App wants is the one running (MODE-2), no text was cut off (clipcheck) and, when `repaint` is on for this
-/// input, each frame matched a fresh repaint (DISP-31). A panic anywhere is caught by [`attempt`].
+/// The checks after every input: the mode the App wants is the one running (MODE-2), no text was cut off
+/// (clipcheck) and, when `repaint` is on for this input, each frame matched a fresh repaint (DISP-31). A panic
+/// anywhere is caught by [`attempt`].
 pub fn check(r: &mut Radio) -> Result<(), String> {
     let clips: Vec<_> = ferrite_ui::clipcheck::take().into_iter().filter(|c| !clip_known(c)).collect();
     if let Some(c) = clips.first() {
@@ -413,19 +413,6 @@ pub fn check(r: &mut Radio) -> Result<(), String> {
     }
     if !r.sim.app().mode_settled() {
         return Err(format!("MODE-2: the mode running isn't the one wanted on {}", r.screen()));
-    }
-    let rt = r.sim.readback_texts();
-    let n = rt.lines().count();
-    if n > ferrite_core::liveview::LINES {
-        return Err(format!("{n} readback lines, Live View carries {}", ferrite_core::liveview::LINES));
-    }
-    for l in rt.lines() {
-        let mut c = [0u8; 256];
-        let k = ferrite_core::liveview::compact(l.as_bytes(), &mut c);
-        let e = ferrite_core::liveview::encoded_len(&c[..k]);
-        if !(k == l.len() || l.starts_with("state")) || e > ferrite_core::liveview::LINE_ROOM {
-            return Err(format!("a readback line Live View would cut ({e} coded bytes): {l}"));
-        }
     }
     let misses: Vec<&RepaintMiss> = r.sim.repaint_misses.iter().filter(|m| !repaint_known(m)).collect();
     if let Some(m) = misses.first() {

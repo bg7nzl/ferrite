@@ -89,6 +89,9 @@ def render():
     out += ["", "## Fonts", ""]
     for name, use, _ in FONTS:
         out.append(f"- {name} (SIL Open Font License 1.1): {use}.")
+    out += ["", "## Map data", "",
+            "- Natural Earth 1:110m Physical Vectors → land (public domain): the FT8 map's world bitmap"
+            " (`assets/world/ne_110m_land.geojson`, see `assets/world/README.md`)."]
     out += ["", "## Licence texts", ""]
     for p in cs:
         out += [f"### {p['name']} {p['version']}", "", "```", licence_text(p, chosen(p["license"])), "```", ""]

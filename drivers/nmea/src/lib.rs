@@ -47,17 +47,19 @@ fn field(body: &[u8], i: usize) -> Option<&[u8]> {
     body.split(|&c| c == b',').nth(i)
 }
 
-/// Unsigned decimal with up to `frac` fractional digits, scaled by 10^frac. None when empty or bad.
+/// Unsigned decimal with up to `frac` fractional digits, scaled by 10^frac. None when empty, bad, or with no
+/// digits at all (`.`).
 fn fixed(s: &[u8], frac: u32) -> Option<i64> {
     if s.is_empty() || s.len() > 15 {
         return None;
     }
-    let (mut v, mut seen, mut dot) = (0i64, 0, false);
+    let (mut v, mut seen, mut dot, mut digits) = (0i64, 0, false, false);
     for &c in s {
         match c {
             b'.' if dot => return None,
             b'.' => dot = true,
             b'0'..=b'9' => {
+                digits = true;
                 if dot {
                     if seen >= frac {
                         continue;
@@ -68,6 +70,9 @@ fn fixed(s: &[u8], frac: u32) -> Option<i64> {
             }
             _ => return None,
         }
+    }
+    if !digits {
+        return None;
     }
     // 15 digits scaled by 10^frac overflowed an i64 (found by fuzzing): too big for any field, refused
     for _ in seen..frac {
@@ -94,7 +99,12 @@ fn coord(s: &[u8], h: &[u8], out: &mut i32) {
         return;
     }
     let (deg, min_e5) = (v / 10_000_000, v % 10_000_000);
-    let e7 = deg * 10_000_000 + (min_e5 * 10 + 3) / 6; // minutes / 60, rounded
+    let Some(e7) = deg
+        .checked_mul(10_000_000)
+        .and_then(|d| min_e5.checked_mul(10).and_then(|m| m.checked_add(3)).map(|m| m / 6).and_then(|m| d.checked_add(m)))
+    else {
+        return; // overflow: keep the last valid fix
+    };
     // a number past i32 would have wrapped into some other position: refused
     let Ok(e7) = i32::try_from(e7) else { return };
     *out = if h[0] == b'S' || h[0] == b'W' { -e7 } else { e7 };

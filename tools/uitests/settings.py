@@ -21,32 +21,32 @@ def unbuilt_group(t, path):
 # (PWR-24; lowpower.py tests it).
 ACTS = {"0 7 7 2"}
 # Settings typed or picked on a page of their own (OK opens them): the knob doesn't step them in the group.
-TYPED = {"0 4 2 3", "0 5 9 1", "0 5 9 2", "0 5 4", "0 5 7 2", "0 4 2 4", "0 5 5 3"}
+TYPED = {"0 5 4 1", "0 5 4 2", "0 5 4 3", "0 5 4 6", "0 5 7 2", "0 5 5 3"}
 
 
 @test("MENU-31", "TERM-12", pages=("Entry", "Group"))
 def frequency_setting_typed(t):
-    """MENU 0 5 4 opens the frequency entry box; 1 4 5 4 9 5 types 145.495 and keeps it (back on the list);
-    446 is refused with its digits left; the terminal's `set 0 5 4` takes MHz too."""
-    old = t.get("0 5 4")
+    """MENU 0 5 4 1 opens the frequency entry box; 1 4 5 4 9 5 types 145.495 and keeps it (back on the list);
+    446 is refused with its digits left; the terminal's `set 0 5 4 1` takes MHz too."""
+    old = t.get("0 5 4 1")
     t.home()
-    u = t.keys("MENU 0 5 4")
+    u = t.keys("MENU 0 5 4 1")
     t.eq(u.id, "Entry", "the frequency entry box")
     u = t.keys("1 4 5 4 9 5", settle=0.3)
     if u.id == "Entry":
         u = t.keys("MENU", settle=0.3)
     t.eq(u.id, "Group", "kept: back on the list")
-    t.eq(t.get("0 5 4"), "145.495", "the setting has it")
+    t.eq(t.get("0 5 4 1"), "145.495", "the setting has it")
     t.home()
-    u = t.keys("MENU 0 5 4 4 4 6 MENU", settle=0.3)
+    u = t.keys("MENU 0 5 4 1 4 4 6 MENU", settle=0.3)
     t.eq(u.id, "Entry", "446 refused: still typing")
-    t.eq(t.get("0 5 4"), "145.495", "unchanged")
+    t.eq(t.get("0 5 4 1"), "145.495", "unchanged")
     t.home()
-    t.set("0 5 4", old)
-    t.eq(t.get("0 5 4"), old, "set puts it back")
+    t.set("0 5 4 1", old)
+    t.eq(t.get("0 5 4 1"), old, "set puts it back")
 
 
-GROUPS = "13456789"  # the settings table's top-level groups (MENU 0 G); one test each, so -j runs them side by side
+GROUPS = "1356789"  # the settings table's top-level groups (MENU 0 G); one test each, so -j runs them side by side
 
 
 def walk(t, paths):
@@ -72,7 +72,7 @@ def walk(t, paths):
             continue
         if u.id != "Group":
             # A tool's own settings (0 2 6 x, FM broadcast): its number opens the tool; hold MENU there has them.
-            # 0 5 9 9 opens auto reply's own page (APRS-57).
+            # 0 5 9 7 opens auto reply's own page (APRS-57).
             t.check(u.id in ("Fm", "Scope", "Hf", "AutoReply"), f"{path} {name}: a group or its tool's screen", u.id)
             via.append(f"{path} {name} ({u.id})")
             continue

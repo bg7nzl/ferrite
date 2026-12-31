@@ -26,6 +26,9 @@ use ferrite_ui::text::Buf;
 use ferrite_ui::widgets as w;
 use ufmt::uwrite;
 
+/// TX-20: the line naming what the owner can check (shared by the locked cases).
+const CHECK: &[u8] = b"The check:";
+
 /// TX-30.2: the timeout bar turns to its warning colour this long before the timeout (the pre-alert is the bar,
 /// decision 249); the timeout itself is 0 8 1 (`Settings::tx_timeout_s`).
 pub const PREALERT_S: u32 = 10;
@@ -38,6 +41,17 @@ pub const HF_SLOT: u8 = 3;
 pub fn tx_freq(app: &App, slot: u8) -> Freq10 {
     if slot == HF_SLOT {
         return app.set.hf.freq;
+    }
+    // R4/R5: while the bound satellite is active, the APRS slot (when APRS holds C) transmits on its uplink.
+    // F4: a frame keyed by the APRS task uses the activation and uplink snapshotted at framing (`key_sat`),
+    // not the current state or binding; other key-ups and rendering read the cached activation. No look here.
+    if app.aprs_slot(slot) {
+        match app.key_sat {
+            Some(true) => return app.key_sat_up,
+            Some(false) => return app.tuned_cfg(slot).tx_of(app.aprs_set_freq()),
+            None if app.aprs_sat_active() && app.aprs_cfg().sat_bound() => return app.aprs_sat_tx_freq(),
+            None => {}
+        }
     }
     app.tuned_cfg(slot).tx_of(app.tuned_freq(slot)) // the APRS frequency on the APRS slot (APRS-20)
 }
@@ -53,6 +67,9 @@ pub fn refusal(app: &App, slot: u8) -> Option<Refusal> {
 
 /// [`refusal`] for PTT: the same checks, but a running crossband repeater doesn't refuse it.
 pub fn ptt_refusal(app: &App, slot: u8) -> Option<Refusal> {
+    if app.pin_locked() {
+        return Some(Refusal::Locked); // PIN-11: nothing keys behind the power-on PIN
+    }
     if app.radio.keyed.is_some() {
         return Some(Refusal::InProgress);
     }
@@ -105,7 +122,7 @@ pub fn ptt(app: &mut App, slot: u8) {
     let emergency = txplan::emergency(tx_freq(app, slot));
     if emergency || app.aprs_voice_gate(slot) {
         // TX-3, APRS-21.3: the second PTT within 5 s transmits.
-        app.radio.t0 = app.now.wrapping_add(EMERGENCY_MS);
+        app.radio.t0 = app.now().wrapping_add(EMERGENCY_MS);
         app.screen = Screen::Emergency(Emergency { slot, aprs: !emergency });
         return;
     }
@@ -172,7 +189,7 @@ fn key_as(app: &mut App, slot: u8, confirmed: bool) {
     app.radio.keyed = Some(slot);
     app.radio.refusals_at_key = app.radio.refusals_seen; // TX-50: only a refusal after this one ends it
     app.reconcile_mode(); // MODE-1: a mode that doesn't run keyed stops before the key-up (BCR-16, SCOPE-12)
-    app.radio.t0 = app.now;
+    app.radio.t0 = app.now();
     let region = txplan::Region::ALL.iter().position(|&r| r == app.set.tx_region()).unwrap_or(0) as u8;
     app.out.push(RadioCmd::TxPlan { tx: tx_freq(app, slot), region, extend: app.set.extend_tx, confirmed });
     app.out.push(RadioCmd::Transmit { slot, on: true });
@@ -223,11 +240,20 @@ pub const AX25_CALL: usize = 6;
 /// True when it was asked for; the Radio task may still refuse ([`ferrite_core::msg::TxLive`]), and the caller
 /// unkeys with [`data_unkey`] once the frame is out.
 pub fn data_key(app: &mut App, slot: u8, power: u8, what: &[u8]) -> bool {
+    let ok = data_key_inner(app, slot, power, what);
+    app.key_sat = None; // F4: an APRS frame's activation snapshot never leaks to the next key-up
+    app.key_sat_up = 0;
+    ok
+}
+
+fn data_key_inner(app: &mut App, slot: u8, power: u8, what: &[u8]) -> bool {
     // APRS-10.1: a data frame keys only while APRS mode, KISS or beacons hold C, so it goes on the APRS frequency,
     // never on C's own channel given back meanwhile (refused quietly: the frame was dropped as it was let go).
     // TX-51 (HF-6, SCOPE-13, SAT-14): none while HF mode, the scope, the counter, tone search or the satellite
     // screen runs (refused quietly: the APRS task holds its frames until the mode ends).
-    if (slot == crate::aprs::APRS_SLOT && !app.aprs_c()) || app.auto_tx_paused() {
+    // T3: no APRS data key-up while the slot gate is unavailable (another owner, aborting or failed abort), even
+    // when the APRS slot flag itself is still set: the APRS task is gated off and the arm may be mid-switch.
+    if (slot == crate::aprs::APRS_SLOT && (!app.aprs_c() || !app.aprs_available())) || app.auto_tx_paused() {
         return false;
     }
     if app.remote_tx_refused() || !auto_tx(app, slot, what) {
@@ -469,11 +495,11 @@ impl View for Transmit {
             return;
         }
         // TX-30: unkey at the timeout; PTT must come up before the next transmission.
-        if app.radio.keyed.is_some() && app.now.wrapping_sub(app.radio.t0) >= app.set.tx_timeout_s() * 1000 {
+        if app.radio.keyed.is_some() && app.now().wrapping_sub(app.radio.t0) >= app.set.tx_timeout_s() * 1000 {
             app.ptt_released();
             app.back();
             app.show_toast(b"TX timeout", b"release PTT", false);
-            app.timeout_beep = app.now.wrapping_add(400).max(1); // TX-30.2: a beep once it is off
+            app.timeout_beep = app.now().wrapping_add(400).max(1); // TX-30.2: a beep once it is off
         }
     }
 
@@ -481,7 +507,7 @@ impl View for Transmit {
         let live = cx.live;
         let s = self.slot;
         let hf = s == super::transmit::HF_SLOT;
-        let secs = if app.radio.keyed.is_some() { app.now.wrapping_sub(app.radio.t0) / 1000 } else { 0 };
+        let secs = if app.radio.keyed.is_some() { app.now().wrapping_sub(app.radio.t0) / 1000 } else { 0 };
         let (y, h) = place(s, s);
         let remote = app.remote_keyed();
         if app.dirty(1, 1 + remote as u32) {
@@ -504,6 +530,7 @@ impl View for Transmit {
         let f = tx_freq(app, s);
         let rx = if hf { f } else { app.slot(s).cfg().rx_of(app.slot(s).freq()) }; // reverse listens on the TX side
         let mut head = Buf::<32>::new();
+        let ch = if hf { None } else { app.chan_chan(s, live).filter(|n| crate::name_draw::is_ref(n)) };
         if hf {
             head.set(b"HF mode");
         } else {
@@ -521,13 +548,18 @@ impl View for Transmit {
         let mut r = Buf::<16>::new();
         r.push(b"RX ");
         r.push(w::freq3(rx).as_bytes());
-        if app.dirty(3, Mix::new().h(&head).h(&r).get()) {
+        if app.dirty(3, Mix::new().h(&head).h(&r).name(ch.as_ref()).get()) {
             if hf {
                 lcd.fill(15, y + 26, 14, 14, SURFACE);
             } else {
                 w::badge(lcd, 15, y + 26, s, true, SURFACE);
             }
-            w::field(lcd, 35, 110, y + 24, y + 42, y + 38, w::fit(head.as_bytes(), &UI_12, 108), const { &w::st(&UI_12, SUB, SURFACE, Align::Left) });
+            let hb = head.as_bytes();
+            let (p, n) = match &ch {
+                Some(c) => (&hb[..hb.len() - 1], Some(c)),
+                None => (hb, None),
+            };
+            crate::name_draw::print(lcd, 35, y + 24, y + 42, y + 38, 108, p, n, b"", cx.store, &UI_12, SUB, SURFACE);
             w::field(lcd, 145, 80, y + 24, y + 42, y + 38, r.as_bytes(), const { &w::st(&UI_12, SUB, SURFACE, Align::Right) });
         }
         if app.dirty(4, Mix::new().h(&f).get()) {
@@ -606,14 +638,23 @@ impl View for Transmit {
             t.push(w::freq3(sl.freq()).as_bytes());
             t.push(" \u{b7} ".as_bytes());
             match sl.ch.filter(|_| sl.on_channel()) {
-                Some(c) => t.push(c.name()),
+                Some(c) => t.push(crate::name_draw::display(&c)),
                 None => t.push(band_name(sl.freq()).as_bytes()),
             }
             t
         }
+        fn row_ch(app: &App, o: u8) -> Option<[u8; 16]> {
+            let sl = app.slot(o);
+            if sl.on_channel() {
+                sl.ch.as_ref().map(|c| c.name).filter(|n| crate::name_draw::is_ref(n))
+            } else {
+                None
+            }
+        }
         let mut key = Mix::new().h(&s).h(&app.watch_mask());
         for o in (0..SLOTS as u8).filter(|&o| o != s) {
-            key = key.b(row(app, o).as_bytes());
+            let ck = row_ch(app, o);
+            key = key.b(row(app, o).as_bytes()).name(ck.as_ref());
         }
         if app.dirty(9, key.get()) {
             for o in (0..SLOTS as u8).filter(|&o| o != s) {
@@ -623,8 +664,14 @@ impl View for Transmit {
                     let ry = by + 3;
                     w::badge(lcd, 12, ry + 2, o, false, BG);
                     let t = row(app, o);
+                    let ch = row_ch(app, o);
+                    let tb = t.as_bytes();
+                    let (p, n) = match &ch {
+                        Some(c) => (&tb[..tb.len() - 1], Some(c)),
+                        None => (tb, None),
+                    };
                     // a long channel name cut on purpose, to the room the state leaves
-                    w::field(lcd, 32, 152, ry, ry + 17, ry + 13, w::fit(t.as_bytes(), &UI_12, 152), const { &w::st(&UI_12, DIM, BG, Align::Left) });
+                    crate::name_draw::print(lcd, 32, ry, ry + 17, ry + 13, 152, p, n, b"", cx.store, &UI_12, DIM, BG);
                     let watched = app.watch_mask() & 1 << o != 0;
                     let st: &[u8] = if watched { b"paused" } else { b"off" };
                     w::field(lcd, 184, 44, ry, ry + 17, ry + 13, st, const { &w::st(&UI_12, DIM, BG, Align::Right) });
@@ -744,8 +791,8 @@ impl View for TxRefused {
                 use ferrite_core::msg::CalState;
                 let t = &cx.dev.selftest;
                 (a, more) = match (t.mcu_ok, t.cal) {
-                    (false, _) => (Buf::from(b"Transmit is locked: the MCU isn't the one this radio has.".as_slice()), b"The check:".as_slice()),
-                    (_, CalState::Blank) => (Buf::from(b"Transmit is locked: the calibration is blank.".as_slice()), b"The check:".as_slice()),
+                    (false, _) => (Buf::from(b"Transmit is locked: the MCU isn't the one this radio has.".as_slice()), CHECK),
+                    (_, CalState::Blank) => (Buf::from(b"Transmit is locked: the calibration is blank.".as_slice()), CHECK),
                     // CAL-6.1: the sector stands; this band's curves failed a check
                     (_, CalState::Ok) if super::groups::band_locked(t).is_some() => {
                         let mut w = Buf::<40>::new();
@@ -760,14 +807,14 @@ impl View for TxRefused {
                         super::groups::cal_fault_text(t.cal_fault, t.cal_at, &mut w);
                         let mut x = Buf::<96>::new();
                         let _ = uwrite!(x, "Transmit is locked: a calibration value failed its check ({}).", super::lists::Txt(w.as_bytes()));
-                        (x, b"The check:".as_slice())
+                        (x, CHECK)
                     }
                     (_, CalState::CrcMismatch) if t.cal_fault == ferrite_core::msg::CalFault::Unchecked => (
                         Buf::from(b"Transmit is locked: the calibration couldn't be checked (the store isn't ready).".as_slice()),
                         b"Turn the radio off and on. The check:".as_slice(),
                     ),
                     (_, CalState::CrcMismatch) => (
-                        Buf::from(b"Transmit is locked: the calibration changed since Ferrite first read it.".as_slice()),
+                        Buf::from(b"Transmit is locked: the calibration changed since Cementite first read it.".as_slice()),
                         b"OK on About uses it as it is, if it checks out:".as_slice(),
                     ),
                     _ => (Buf::from(b"Transmit is locked: a calibration or hardware check failed.".as_slice()), b"Which check failed:".as_slice()),
@@ -779,7 +826,7 @@ impl View for TxRefused {
                 more = b"OK sets it, on its own page:";
             }
             Refusal::RxOnlyBuild => {
-                a.set(b"This build of Ferrite has no transmit code.");
+                a.set(b"This build of Cementite has no transmit code.");
                 more = b"Flash a transmit build. The version:";
             }
             Refusal::ReceiveOnlyHere => {
@@ -880,7 +927,7 @@ impl View for Emergency {
     }
 
     fn tick(self, app: &mut App, _: &LiveAll) {
-        if crate::after(app.now, app.radio.t0) {
+        if crate::after(app.now(), app.radio.t0) {
             app.go_home();
         }
     }
@@ -901,7 +948,7 @@ impl View for Emergency {
             wrap(lcd, 19, 204, y + 45, 17, 2, a.as_bytes(), &UI_12, TEXT, SURFACE);
             w::field(lcd, 19, 204, y + 70, y + 92, y + 86, b"PTT again to transmit", const { &w::st(&UI_12B, AMBER, SURFACE, Align::Left) });
         }
-        let left = app.radio.t0.wrapping_sub(app.now).min(EMERGENCY_MS);
+        let left = app.radio.t0.wrapping_sub(app.now()).min(EMERGENCY_MS);
         let s = left.div_ceil(1000);
         if app.dirty(2, Mix::new().h(&(left / 100)).get()) {
             parts::bar(lcd, 19, y + 100, 170, 6, left, EMERGENCY_MS, AMBER, SURFACE);

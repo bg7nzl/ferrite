@@ -1,8 +1,9 @@
 //! The W25Q for the restore (ferrite-store's [`Nor`]): reads, page programs and sector erases, each program and
 //! erase only inside [`WRITABLE`] (the firmware's own guard, `ferrite_radio::flash`, SAFE-1 and SAFE-2), so
-//! calibration, the bootloader's fonts and its update area can't be written whatever the PC sends. As the
-//! firmware's `store::Chip` without the suspend: nothing here reads while a program or erase runs (the restore
-//! waits for each, ferrite_store::restore).
+//! calibration and the bootloader's update area can't be written whatever the PC sends. The stock bootloader's
+//! fonts are writable now (the tile map's range): the way back restores them from the backup before the stock
+//! bootloader is used. As the firmware's `store::Chip` without the suspend: nothing here reads while a program or
+//! erase runs (the restore waits for each, ferrite_store::restore).
 use crate::bus::{BusyDelay, Flash};
 use ferrite_core::layout::WRITABLE;
 use ferrite_store::{Nor, NorError, Result};

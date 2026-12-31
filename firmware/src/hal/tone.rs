@@ -27,7 +27,7 @@ pub fn start(hz: u32, level: u8) {
     ACTUAL_HZ.store(clk / psc / div / (2 * amp), Relaxed);
 
     pin(GPIOA, 4).config(Mode::Analog);
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR6 | CRM_APB1_DAC);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR6 | CRM_APB1_DAC);
     modify(CRM_APB1RST, CRM_APB1_DAC, 0);
     wr(TMR6 + TMR_CTRL1, 0);
     wr(TMR6 + TMR_DIV, psc - 1);

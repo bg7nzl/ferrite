@@ -220,12 +220,15 @@ pub static IDLE_LOW_US: AtomicU32 = AtomicU32::new(0);
 #[entry]
 fn main() -> ! {
     board::init();
+    // The `.uninit` channels (chan.rs `Boot`): before anything can read them.
+    chan::init();
     // SAFE-8.1: a restart after a fault or a hang is noted for the UI task; one too many in a row stops here.
     if !restart::at_start(hal::sys::reset_cause()) {
         board::stopped();
     }
     hal::time::us_init();
 
+    store::alloc();
     hal::sys::paint_stack();
     hal::sys::wake_on_pending();
     hal::time_driver::init(PRIO_TIME);

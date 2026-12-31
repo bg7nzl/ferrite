@@ -16,7 +16,7 @@
 //! light up whichever way they were pressed. The indicator is green while the active slot receives and red while
 //! a PTT is held (a fake transmit: the app has no transmit yet).
 //!
-//! Stand-ins for what the radio would report: M a message arrives, N an alert, F5 GPS off/searching/fix,
+//! Stand-ins for what the radio would report: M a message arrives, F5 GPS off/searching/fix,
 //! F6 Bluetooth, F7 battery normal/low/cut-off, F8 the power switch, F9 an empty battery, F10 an unknown SSB
 //! patch at boot, F11 a write from the web app (a fake write session, LINK-9), K a speaker mic in or out. Each calls
 //! the App hook the firmware calls.
@@ -63,7 +63,6 @@ fn map_key(k: K) -> Option<Key> {
 fn map_event(k: K) -> Option<Event> {
     Some(match k {
         K::M => Event::Message,
-        K::N => Event::Alert,
         K::F5 => Event::Gps,
         K::F6 => Event::Bluetooth,
         K::F7 => Event::Battery,

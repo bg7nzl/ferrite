@@ -178,6 +178,7 @@ impl Radio {
             // Satellite mode's downlink (SAT-8): wide FM, the default squelch.
             sat::SAT_TUNED => SlotRx { freq: f, ..SlotRx::DEFAULT },
             // ACARS-11: narrow AM (ACARS's 25 kHz channels; the bench decoded through NAM).
+            #[cfg(feature = "acars")]
             acars::ACARS_TUNED => SlotRx { freq: f, am: true, narrow: true, ..SlotRx::DEFAULT },
             // HF mode on chip 1 (18-64 MHz): AM is the mode's own (Param::Mode 2); FM otherwise.
             _ => SlotRx { freq: f, am: self.hf.is_some_and(|h| h.mode == 2), ..SlotRx::DEFAULT },
@@ -348,7 +349,9 @@ impl Radio {
             .min()
     }
 
-    /// Something running that keeps the engines ticking fast: a slot sharing the chips, or a scan.
+    /// Something running that keeps the engines ticking fast: a slot sharing the chips, or a scan. In ordinary FM
+    /// satellite mode only a key-up (`ferrite_core::scan::fast_tick`, SAT-14.1: none of the others runs there); the
+    /// zero-IF satellite path keeps its old fast tick.
     pub(super) fn busy(&self) -> bool {
         let set = self.watch_set | 1 << self.active;
         let xb = {
@@ -366,7 +369,8 @@ impl Radio {
         let xb = xb || self.fsk.is_some();
         // APRS-56.5: the APRS slot's squelch read every tick (10 ms), not every poll (50 ms): a packet's flags may last
         // only 100 ms
-        set.count_ones() > 1 || self.aprs_slots != 0 || self.scans.iter().any(|s| s.running()) || self.path.keyed().is_some() || self.counter.is_some() || self.scope.is_some() || self.seek.is_some() || xb
+        let wanted = set.count_ones() > 1 || self.aprs_slots != 0 || self.scans.iter().any(|s| s.running()) || self.counter.is_some() || self.scope.is_some() || self.seek.is_some() || xb;
+        ferrite_core::scan::fast_tick(self.sat.is_some() && !self.sat_zif, self.path.keyed().is_some(), wanted)
     }
 
     /// A slot's setting from the UI; the chip it is on retunes on the next tick.

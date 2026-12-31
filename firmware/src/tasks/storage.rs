@@ -12,7 +12,11 @@ pub async fn task() {
     let store = STORE.get().await.0;
     loop {
         while let Some(job) = store.next_job() {
+            let pic = store.pic_rows_busy();
             store.run(job).await;
+            if pic && !store.pic_rows_busy() {
+                crate::tasks::dsp::slot_retry();
+            }
         }
         match select(WAKE.wait(), STORAGE.receive()).await {
             Either::First(()) => {}

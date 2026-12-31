@@ -17,6 +17,29 @@ pub const fn pa_drive(v: u8, dry: bool) -> u8 {
     if dry { 0 } else { v }
 }
 
+/// FTX symbol-transition PA ramp: a raised cosine from the keyed level to 0 (and back). One step is 0.5 ms; the
+/// fixed 8 ms fade uses [`FTX_FADE_STEPS`] steps per half. The master table is the scale in 1/255 at 16 steps:
+/// `255 * (1 + cos(pi * k / 16)) / 2`, rounded.
+pub const PA_COS_MAX_STEPS: u8 = 16;
+pub const PA_COS_STEP_US: u64 = 500;
+/// Fixed FTX symbol-transition fade: 8 ms in all (4 ms down + 4 ms up = 8 steps of 0.5 ms per half).
+pub const FTX_FADE_STEPS: u8 = 8;
+static PA_COS_SCALE: [u16; 17] = [255, 253, 245, 234, 218, 198, 176, 152, 128, 103, 79, 57, 37, 21, 10, 2, 0];
+
+/// The PA drive at `step` (`0` the starting level, `steps` the other end) of a raised-cosine ramp: falling from
+/// `base` to 0, or rising from 0 back to `base`. `steps` is in the master table's units (0..=16); intermediate
+/// step counts sample the master table at the nearest point.
+pub fn pa_cos_value(base: u8, step: u8, steps: u8, rising: bool) -> u8 {
+    let steps = steps.min(PA_COS_MAX_STEPS);
+    if steps == 0 {
+        return if rising { base } else { 0 };
+    }
+    let s = step.min(steps) as usize;
+    let k = if rising { steps as usize - s } else { s };
+    let idx = (k * PA_COS_MAX_STEPS as usize + steps as usize / 2) / steps as usize;
+    ((base as u16 * PA_COS_SCALE[idx.min(PA_COS_MAX_STEPS as usize)] + 127) / 255) as u8
+}
+
 /// What is being sent: the end tone follows voice only (TONE-11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -353,6 +376,25 @@ mod tests {
         for v in [0u8, 1, 80, 200, 255] {
             assert_eq!(pa_drive(v, true), 0, "dry, {v}");
             assert_eq!(pa_drive(v, false), v, "not dry, {v}");
+        }
+    }
+
+    /// FTX's raised-cosine PA dip/rise: endpoints exact, descending and ascending mirror each other, at every
+    /// selectable step count.
+    #[test]
+    fn pa_cos_ramp_endpoints_and_mirror() {
+        for steps in [4u8, FTX_FADE_STEPS, 12, 16] {
+            for base in [0u8, 1, 80, 200, 255] {
+                assert_eq!(pa_cos_value(base, 0, steps, false), base);
+                assert_eq!(pa_cos_value(base, steps, steps, false), 0);
+                assert_eq!(pa_cos_value(base, 0, steps, true), 0);
+                assert_eq!(pa_cos_value(base, steps, steps, true), base);
+                for step in 0..=steps {
+                    assert_eq!(pa_cos_value(base, step, steps, false), pa_cos_value(base, steps - step, steps, true));
+                }
+            }
+            assert!(pa_cos_value(255, 1, steps, false) < 255);
+            assert!(pa_cos_value(255, 1, steps, false) > pa_cos_value(255, 2, steps, false));
         }
     }
 

@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 fn main() {
     println!("cargo:rerun-if-changed=src/term/pages.vt");
     println!("cargo:rerun-if-changed=build.rs");
+    world();
     texts();
     if std::env::var_os("CARGO_FEATURE_VT100").is_none() {
         return;
@@ -35,6 +36,27 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out.join("vt_pack.rs"), rs).unwrap();
     std::fs::write(out.join("vt_pack.bin"), &pack).unwrap();
+}
+
+/// The FT8 map's world data (FT8MAP-5, FT8MAP-7, FT8MAP-8): `tools/mkworld.py` reads Natural Earth's land
+/// polygons and writes `OUT_DIR/ft8map_data.rs`; `src/screens/ftx_map_data.rs` includes it.
+fn world() {
+    let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let script = root.join("../../tools/mkworld.py");
+    let src = root.join("../../assets/world/ne_110m_land.geojson");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ft8map_data.rs");
+    println!("cargo:rerun-if-changed={}", script.display());
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    let status = std::process::Command::new("python3")
+        .arg(&script)
+        .arg("--src")
+        .arg(&src)
+        .arg("--out")
+        .arg(&out)
+        .status()
+        .unwrap_or_else(|e| panic!("FT8 map data: could not run python3 ({}): {e}", script.display()));
+    assert!(status.success(), "FT8 map data: {} failed ({status})", script.display());
 }
 
 /// The opcodes (`term/tpl.rs` matches on these names).
@@ -743,13 +765,27 @@ fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// ACARS-only pack strings: kept when the `acars` feature is on, left out of a user build's pack so its text
+/// numbers match the firmware that never shows those screens.
+fn acars_only_text(raw: &str) -> bool {
+    raw.contains("ACARS")
+        || raw.contains("acars feed")
+        || raw.contains("acars,")
+        || raw.contains("acars:")
+        || raw.contains("Aircraft data messages")
+}
+
 /// The text pack: every literal of `txt!(` and `txtc!(` in `src/`, in file order, each once.
 fn texts() {
     println!("cargo:rerun-if-changed=src");
+    let acars = std::env::var_os("CARGO_FEATURE_ACARS").is_some();
     let mut files = Vec::new();
     rs_files(std::path::Path::new("src"), &mut files);
     let mut lits: Vec<Lit> = Vec::new();
     for f in &files {
+        if !acars && f.file_name().is_some_and(|n| n == "acars.rs") {
+            continue;
+        }
         let src = std::fs::read_to_string(f).unwrap();
         let b = src.as_bytes();
         let mut i = 0;
@@ -770,6 +806,9 @@ fn texts() {
             let (lit, _) = literal(b, k + q).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
             if lit.value.len() > 255 {
                 panic!("{}: a text of {} bytes (255 at most: split it): {}", f.display(), lit.value.len(), lit.raw);
+            }
+            if !acars && acars_only_text(&lit.raw) {
+                continue;
             }
             if !lits.iter().any(|l| l.raw == lit.raw) {
                 lits.push(lit);
@@ -801,6 +840,10 @@ fn texts() {
             let (lit, end) = literal(b, j).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
             if lit.value.len() > 255 {
                 panic!("{}: a text of {} bytes (255 at most: split it): {}", f.display(), lit.value.len(), lit.raw);
+            }
+            if !acars && acars_only_text(&lit.raw) {
+                i = end;
+                continue;
             }
             if !lits.iter().any(|l| l.raw == lit.raw) {
                 lits.push(lit);

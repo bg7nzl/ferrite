@@ -3,7 +3,7 @@
 //! holding C, Low Power Mode, a scan stopped on a hit, broadcast FM, monitor latched, the layouts and themes, the
 //! link writing, ...), and the places that are a state of their own (the satellite pass page with the pass up,
 //! the crossband repeater, HF mode keyed, the PIN entry), every input there. After each input: no panic, the
-//! readback fits Live View, the mode settled, no text cut off (`crash::check`). Decision 438's fault (a second PTT
+//! mode settled, no text cut off (`crash::check`). Decision 438's fault (a second PTT
 //! on the satellite pass page drew the TX refused screen for slot 4 and indexed the slots A-C) fails
 //! `sweep_satellite_pass_up` when its fix is taken out.
 //!

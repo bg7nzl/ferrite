@@ -17,7 +17,7 @@ clipcheck = ["std"]
 
 [dependencies]
 ufmt.workspace = true
-ferrite-core.workspace = true
+ferrite-core = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

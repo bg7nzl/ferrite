@@ -1,17 +1,22 @@
 //! The channels between the tasks (types in ferrite_core::msg): a command channel per owner and the snapshots the
 //! UI draws from. All static. A sender to a full channel waits, tries again on its next pass, or, where an old
-//! message is worth less than a late one, drops it (`try_send`: the input sampler's keys and knob steps, the pager's
-//! pages, SAME alerts).
+//! message is worth less than a late one, drops it (`try_send`: the input sampler's keys and knob steps).
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 use crate::ring::Ring;
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8};
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{DebugAns, DebugReq};
-use ferrite_core::msg::{GGA_MAX, DspCmd, GpsFix, GpsSky, LiveAll, RadioCmd, SameDecoded, StorageCmd};
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
+use ferrite_core::msg::GGA_MAX;
+use ferrite_core::msg::{DspCmd, GpsFix, GpsSky, LiveAll, RadioCmd, StorageCmd};
+use ferrite_core::utc::GpsTimeSample;
 
 pub static RADIO: Channel<M, RadioCmd, 8> = Channel::new();
 pub static STORAGE: Channel<M, StorageCmd, 8> = Channel::new();
@@ -32,24 +37,29 @@ pub enum Input {
 }
 pub static INPUT: Channel<M, Input, 16> = Channel::new();
 
-/// Alerts the decoders heard (SAME headers), to the UI task: it raises the alert screen (`App::same_alert`).
-/// Two deep: a second header (SAME repeats each three times) waits while the first is shown.
-pub static ALERTS: Channel<M, SameDecoded, 2> = Channel::new();
-
 /// The Radio task's snapshot of all three slots (one copy, 308 B: the UI keeps its own).
-pub static LIVE: Watch<M, LiveAll, 2> = Watch::new();
+#[link_section = ".uninit.LIVE"]
+pub static LIVE: Boot<Watch<M, LiveAll, 2>> = Boot::new();
 
 /// The `tx` build: the factory calibration's transmit side, read once at boot by the UI task (which mounts the
 /// SPI flash) for the Radio task: the PA curves (None when blank or implausible: transmit locked, CAL-5, CAL-6)
 /// and the battery gauge (PWR-20).
 #[cfg(feature = "tx")]
-pub static TX_CAL: Signal<M, (Option<ferrite_core::txcal::TxCal>, ferrite_core::txcal::Gauge)> = Signal::new();
+#[link_section = ".uninit.TX_CAL"]
+pub static TX_CAL: Boot<Signal<M, (Option<ferrite_core::txcal::TxCal>, ferrite_core::txcal::Gauge)>> = Boot::new();
 /// SQL-1: the calibration's squelch tables, read at boot in every build (the UI task), for the Radio task.
 pub static SQ_CAL: Signal<M, ferrite_core::sqcal::SqCal> = Signal::new();
 /// GPS (manual chapter 28): the latest fix for the UI and the APRS task (and one spare reader), and the
 /// satellites in view for the UI's sky plot. The GPS task sends both.
-pub static POSITION: Watch<M, GpsFix, 3> = Watch::new();
+#[link_section = ".uninit.POSITION"]
+pub static POSITION: Boot<Watch<M, GpsFix, 3>> = Boot::new();
 pub static SKY: Watch<M, GpsSky, 1> = Watch::new();
+/// FR-9/FR-10: the latest GPS legal-RMC time sample `(utc_ms, rx_tick)` from the GPS task to the UI task,
+/// a latest-only Signal consumed every UI pass (not only housekeeping). The UI owns the only `UtcClock`.
+pub static GPS_SAMPLE: Signal<M, GpsTimeSample> = Signal::new();
+/// FR-9: the GPS module's wake/off/reset: the UI clears only its pending abnormal-RMC candidates (never the
+/// clock or its age).
+pub static GPS_RECOVER: Signal<M, ()> = Signal::new();
 /// What the GPS should do (0 6 1, 0 6 8), from the UI when the settings change.
 pub static GPS_CFG: Signal<M, ferrite_app::gpsdata::GpsCfg> = Signal::new();
 /// Who needs a position (GPS-26 to GPS-28), from the UI when it changes, for the GPS task's power manager; and
@@ -79,6 +89,7 @@ pub static SCREEN_DARK: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 pub static ACCESSORY: AtomicU8 = AtomicU8::new(ferrite_core::acc::CHANGING); // changing until the boot check
 /// TERM-30: the GPS module's last GGA sentence as received (from `$` to the checksum) and when (ms since boot): the
 /// GPS task writes it, the terminal's `gps` reads it. 88 B.
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 pub static GGA: embassy_sync::blocking_mutex::Mutex<M, core::cell::RefCell<GgaCopy>> =
     embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(GgaCopy { data: [0; GGA_MAX], n: 0, at_ms: 0 }));
 
@@ -91,6 +102,7 @@ pub static GPS_SEND: Signal<M, (u8, u16, bool)> = Signal::new();
 pub static GPS_ANS: Signal<M, ferrite_core::msg::DebugAns> = Signal::new();
 
 /// [`GGA`]'s contents.
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 pub struct GgaCopy {
     pub data: [u8; GGA_MAX],
     pub n: u8,
@@ -162,3 +174,48 @@ pub static BT_PACE_FAST: AtomicU32 = AtomicU32::new(ferrite_core::link::BtPace::
 /// LINK-36's Bluetooth pacing ([`ferrite_core::link::BtPace`] packed): bursts and gaps for the BT513. A bench
 /// build's `bt pace B G` changes it in RAM; the Link task reads it every turn.
 pub static BT_PACE: AtomicU32 = AtomicU32::new(ferrite_core::link::BtPace::DEFAULT.pack());
+
+/// A static with no flash image and no start-up clearing: [`init`] writes it once in `main`, before interrupts
+/// are enabled and before any task exists. [`LIVE`], [`TX_CAL`] and [`POSITION`] hold nothing but zeros and a few
+/// discriminants, so as ordinary `.data` they cost 760 B of flash for a start-up copy nothing needs (the tx image
+/// has about 4.9 KB left of its 1012 KB). `.uninit` is not cleared on a warm reset either, so a read before
+/// [`init`] would see the previous run's bytes: the one rule is that `init` comes first.
+pub(crate) struct Boot<T> {
+    cell: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: `init` writes the value once, before anything can reach it; after that only shared references exist and
+// `T` is `Sync` (its own interior mutability, the `Mutex` inside a `Watch` or `Signal`, takes the writes).
+unsafe impl<T: Sync> Sync for Boot<T> {}
+
+impl<T> Boot<T> {
+    const fn new() -> Self {
+        Self { cell: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+
+    /// SAFETY: call once, before anything reads the value and while no other reference to it exists.
+    unsafe fn write(&self, value: T) {
+        unsafe { (*self.cell.get()).write(value); }
+    }
+}
+
+impl<T> Deref for Boot<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: `init` has written it (the type's rule).
+        unsafe { (*self.cell.get()).assume_init_ref() }
+    }
+}
+
+/// Write the `.uninit` statics ([`LIVE`], [`TX_CAL`], [`POSITION`]). Call once in `main`, before any task is
+/// spawned and before interrupts are enabled (`main.rs`); until then they hold what the last run left in RAM.
+pub fn init() {
+    // SAFETY: start-up is single-threaded here and nothing has read them yet (see `Boot`).
+    unsafe {
+        LIVE.write(Watch::new());
+        #[cfg(feature = "tx")]
+        TX_CAL.write(Signal::new());
+        POSITION.write(Watch::new());
+    }
+}

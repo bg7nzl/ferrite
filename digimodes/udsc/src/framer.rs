@@ -124,6 +124,19 @@ impl Framer {
         Framer { sr: 0, nbits: 0, state: State::Hunt, dx: [NONE; MAX_SYMBOLS + 4], rx: [NONE; MAX_SYMBOLS + 4], out: [0; MAX_SYMBOLS] }
     }
 
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased. Previous contents are overwritten, not dropped.
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).sr).write(0);
+            core::ptr::addr_of_mut!((*dst).nbits).write(0);
+            core::ptr::addr_of_mut!((*dst).state).write(State::Hunt);
+            core::ptr::addr_of_mut!((*dst).dx).write([NONE; MAX_SYMBOLS + 4]);
+            core::ptr::addr_of_mut!((*dst).rx).write([NONE; MAX_SYMBOLS + 4]);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).out).cast::<u8>(), 0, MAX_SYMBOLS);
+        }
+    }
+
     /// Feed one bit (1 = the 1300 Hz tone). Returns a call when one ends.
     pub fn push(&mut self, bit: bool) -> Option<Call<'_>> {
         self.sr = self.sr << 1 | bit as u64;

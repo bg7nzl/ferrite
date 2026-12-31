@@ -21,21 +21,32 @@
 
 use crate::io::Flash;
 use crate::logs::{self, Contacts, Ring, Waypoints};
+use crate::rawring::RawRing;
 use crate::members::{zkey, At, Members, ALL, DIRTY_WORDS, FREE, ZCACHE};
 use crate::records::*;
 use crate::settings::{self, FlashSource, MAX_PAYLOAD};
 use crate::{block, scratch, Crc32, Nor, NorError, Result, SECTOR};
 use ferrite_app::aprs::AprsCfg;
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU8, Ordering::{Acquire, Release}};
+#[cfg(not(feature = "std"))]
+use core::sync::atomic::AtomicBool;
 use ferrite_app::chan::{ChanWrite, Channel, ChannelStore, Name, ZoneId, MAX_CHANNELS, NO_ZONE};
 use ferrite_app::data::*;
 use ferrite_app::persist::{Persist, Sink, Source};
 use ferrite_app::settings::Settings;
 use ferrite_app::App;
 use ferrite_core::freq::{mhz, Freq10};
-use ferrite_core::layout::{APRS, CHANNELS, CONTACTS, EVENT_LOG, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MESSAGES, MIGRATE_MARK, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
+use ferrite_core::ftxlog;
+use ferrite_core::layout::{APRS, BEACON_LOG, CHANNELS, CONTACTS, EVENT_LOG, FONTS, FTX_LOG, FTX_QSO, HEARD, LAYOUT_HEADER, LAYOUT_MOVING, MAP, MESSAGES, MIGRATE_MARK, NAME_MARK, NAME_POOL, PAGER_NAMES, PRESETS, SATELLITES, SETTINGS, TRIMS, V2_HEADER, WAYPOINTS, ZONES};
+use ferrite_core::link::map::{self, MapWrite};
 use ferrite_core::txplan::Region;
 use ferrite_ui::text::Buf;
+
+/// The pager names' sector once the pager was removed: its first 16 bytes, written after the sector has been
+/// erased. The four leading bytes are no capcode a name record could hold (21 bits at most), so names left from
+/// before can never look like the mark.
+const PURGED: [u8; 16] = *b"\xF0\xF1\xF2\xF3PAGERGONE\0\0\0";
 
 /// The layout header (UPD-16): magic, layout version, 10 bytes the installer may fill (0xFF until then), CRC-32 of
 /// the 16 bytes before. Bytes 6-9 hold the calibration sector's CRC-32 (CAL-7), programmed into the erased bytes on
@@ -99,12 +110,17 @@ pub enum Job {
     /// The settings and slots in the save buffer: `len` bytes whose state CRC is `crc`; `seed` the region whose
     /// range presets a first boot gets.
     Save { crc: u32, len: u16, seed: Option<Region> },
+    /// The pager was removed: erase its names' sector and leave the mark that says it is done ([`Self::load_settings`]).
+    PagerNamesPurge,
     /// An event for the log ([`logs::event_job`]), stamped when it is written.
     Log([u8; logs::EVENT_JOB]),
     /// An APRS message: one for us (unread), or ours (pending).
     Msg { inbound: bool, peer: Buf<10>, text: Buf<67>, id: Buf<5>, to: Buf<10>, ago_s: u32 },
     /// Our message to `peer` with `text` moved on (tried again, acked, failed).
     MsgState { peer: Buf<10>, text: Buf<67>, state: MsgState },
+    /// APRS-13.5 soft restart: our messages left Pending/Retrying (their tries were in the dropped APRS task's
+    /// RAM) end as Failed, as at power-on, so they can be sent again.
+    MsgCloseOpen,
     /// A heard station's row (APRS-4, [`logs::heard_job`]), stamped when it is written.
     Heard([u8; logs::HEARD_JOB]),
     /// Event (`log`) or message `seq` read.
@@ -134,16 +150,32 @@ pub enum Job {
     PicErase(u8),
     /// LINK-73: a step of the SSB patch's write over the link, in its own region (the store's own job, no update).
     Ssb(SsbWrite),
+    /// APRS map v2 §10: a step of the tile map image's write, in its own region (the store's own job, no update).
+    Map(MapWrite),
+    /// CHANUTF: one chunk of the name pool (kind 0), the glyph pack (1) or the maintenance mark (2).
+    NameChunk { kind: u8, idx: u16, slot: u8, len: u8 },
+    /// One FTX log job payload ([`ftxlog::JOB`] bytes: record bytes 4..8 and 11..50).
+    Ftx([u8; ftxlog::JOB]),
+    /// One 64-bit beacon history record ([`ferrite_core::beaconlog`]).
+    BeaconLog([u8; 8]),
 }
+
+// The satellite binding grew AprsCfg by 29 bytes; `Job::Op(Op)` holds it by value, so the queue's job grows
+// from 132 to 160 bytes (8 queued jobs: +224 bytes of static RAM).
+#[cfg(target_arch = "arm")]
+const _: () = assert!(core::mem::size_of::<Job>() == 160);
 
 /// SSTV-4: received rows waiting to be written (a row comes every 75 ms at the most, Robot 36's pairs).
 const PIC_RING: usize = 4;
+/// CHANUTF: queued name/font chunks (one frame of `WRITE_MANY` carries one 200-byte chunk).
+const NAME_RING: usize = 4;
 
 /// The APRS record: the settings (4), the quick messages (each a length, 0xFF for the factory text, and 67
 /// bytes), then the settings added later (path, digipeater, beacon after voice with telemetry as its bit 1
-/// (APRS-54) and the beacon text's rate as bits 2-3 (APRS-50.1), the SSID: [`APRS_MORE`]), then the custom path (0 5 9 2, zero-padded: [`APRS_PATH`]), then FX.25 on transmit (0 5 9 5, APRS-45:
+/// (APRS-54) and the beacon text's rate as bits 2-3 (APRS-50.1), the SSID: [`APRS_MORE`]), then the custom path (0 5 4 3, zero-padded: [`APRS_PATH`]), then FX.25 on transmit (0 5 9 3, APRS-45:
 /// [`APRS_FX25`]), the message sound, symbol, TX delay and level, then the comment and ambiguity
-/// ([`APRS_COMMENT`]), then Mic-E ([`APRS_MIC_E`]), then auto reply ([`APRS_REPLY`]). A record from before them
+/// ([`APRS_COMMENT`]), then Mic-E ([`APRS_MIC_E`]), then auto reply ([`APRS_REPLY`]), then message retries
+/// ([`APRS_RETRIES`]), then the satellite binding (0 5 4 4 - 0 5 4 6: [`APRS_SAT_ID`]). A record from before them
 /// is shorter and reads them as their defaults.
 const QUICK_LEN: usize = 68;
 const APRS_MORE: usize = 4 + ferrite_app::words::QUICK * QUICK_LEN;
@@ -163,7 +195,15 @@ const APRS_REPLY_TO: usize = APRS_REPLY + 1;
 const APRS_REPLY_TEXT: usize = APRS_REPLY_TO + ferrite_app::aprs::REPLY_TO_LEN;
 const APRS_RETRIES: usize = APRS_REPLY_TEXT + ferrite_app::aprs::REPLY_TEXT_LEN;
 /// APRS-13.6: message retries, 0-4 (a record without it: the default, 4).
-const APRS_PAYLOAD: usize = APRS_RETRIES + 1;
+const APRS_RETRIES_REC: usize = APRS_RETRIES + 1;
+/// Satellite binding (0 5 4 4 - 0 5 4 6): NORAD id (u32 LE, 0 = Off), nominal down/up (u32 LE, 10 Hz), sat path
+/// and the sat custom path (zero-padded). A record without it reads as Off, the default sat path and no custom.
+const APRS_SAT_ID: usize = APRS_RETRIES_REC;
+const APRS_SAT_DOWN: usize = APRS_SAT_ID + 4;
+const APRS_SAT_UP: usize = APRS_SAT_DOWN + 4;
+const APRS_SAT_PATH: usize = APRS_SAT_UP + 4;
+const APRS_SAT_CUSTOM: usize = APRS_SAT_PATH + 1;
+const APRS_PAYLOAD: usize = APRS_SAT_CUSTOM + ferrite_app::aprs::CUSTOM_LEN;
 const APRS_COPIES: [u32; 2] = [APRS.start, APRS.start + SECTOR];
 const _: () = assert!(APRS.end - APRS.start >= 2 * SECTOR);
 /// APRS-32: the stored messages [`FlashStore::message_heard`] looks through, newest first.
@@ -174,6 +214,20 @@ const TIME0: u32 = 1_790_000_000;
 
 /// APRS-46.1: words of [`FlashStore::msgs_gone`]: a bit per message slot (the ring holds 16 sectors of 31).
 const MSGS_GONE_WORDS: usize = ((MESSAGES.end - MESSAGES.start) / SECTOR * logs::PER).div_ceil(32) as usize;
+
+/// APRS map v2 §10: the tile map image write under way, or the last one's error. `erased` counts the sectors
+/// erased from `MAP.start` on the image's behalf (the header's sector first).
+#[derive(Clone, Copy, Default)]
+struct MapState {
+    total_len: u32,
+    #[allow(dead_code)] // carried with the write's record; the image's header holds it for the check on finish
+    generation: u32,
+    crc: u32,
+    off: u32,
+    erased: u32,
+    state: u8,
+    error: u8,
+}
 
 pub struct FlashStore<N: Nor, D: Data> {
     pub(crate) f: Flash<N>,
@@ -230,10 +284,22 @@ pub struct FlashStore<N: Nor, D: Data> {
     /// HF-20: the SSB patch held and verified (by [`Store::ssb_check`] at boot, or by the install that wrote it);
     /// None from a link write's begin until its finish checks (LINK-73).
     ssb: Cell<Option<ferrite_core::ssb::Patch>>,
+    /// APRS map v2 §10: the tile map image write under way (or its last error).
+    map: Cell<MapState>,
     jobs: RefCell<[Option<Job>; QUEUE]>,
     /// SSTV-4: received rows for [`Job::PicRow`], and the next to fill.
+    /// Host and simulator keep the ring here. The radio binds it to the decoder slot.
+    #[cfg(feature = "std")]
     pic_rows: RefCell<[[u8; ferrite_core::sstv::ROW_LEN]; PIC_RING]>,
+    #[cfg(not(feature = "std"))]
+    pic_rows: Cell<*mut [[u8; ferrite_core::sstv::ROW_LEN]; PIC_RING]>,
+    #[cfg(not(feature = "std"))]
+    pic_open: AtomicBool,
+    pic_hold: AtomicU8,
     pic_next: Cell<u8>,
+    /// CHANUTF: the queued name-pool/font-pack/mark chunk bytes.
+    name_chunks: RefCell<[[u8; ferrite_core::name::NAME_CHUNK]; NAME_RING]>,
+    name_next: Cell<u8>,
     head: Cell<u8>,
     queued: Cell<u8>,
     running: Cell<bool>,
@@ -242,15 +308,25 @@ pub struct FlashStore<N: Nor, D: Data> {
     /// The settings and slots being saved, and whether a save is under way (the UI leaves the buffer alone).
     save_buf: RefCell<[u8; MAX_PAYLOAD]>,
     saving: Cell<bool>,
-    events: Ring,
-    msgs: Ring,
+    events: Ring<128, 31>,
+    msgs: Ring<128, 31>,
     /// APRS-46.1: the message ring's deleted records, a bit per slot (seq % its capacity), kept from the
     /// records' marks at mount so the list skips them without reading flash.
     msgs_gone: Cell<[u32; MSGS_GONE_WORDS]>,
-    /// APRS-13.8: the number of our newest message stored with one, as found at mount.
+    /// APRS-13.8: the number of our newest message stored (or queued) with one: found at mount, advanced as each
+    /// outgoing message is written, so an APRS soft restart continues the numbering without a scan.
     last_out: Cell<Option<u8>>,
+    /// APRS-13.5 soft restart: the close-open-messages job could not be queued (the write queue was full); the
+    /// next queueing pass (or autosave) puts it in before any later job, so new messages stay Pending.
+    close_open_due: Cell<bool>,
     /// The heard list's rows (APRS-4).
-    heard: Ring,
+    heard: Ring<128, 31>,
+    /// The FTX log's rows (`FTX_LOG`: 48 sectors of 63 records of 64 B).
+    ftx: Ring<64, 63>,
+    /// APRS beacons sent with a real GPS fix (`BEACON_LOG`: 56 sectors of 8-byte records, one kept erased).
+    beacon: RawRing<8, 512>,
+    /// FTX log records lost since power-on.
+    ftx_lost: Cell<u32>,
     wps: Waypoints,
     contacts: Contacts,
     /// The APRS settings, and when they last changed while not yet written (saved like the settings).
@@ -258,14 +334,18 @@ pub struct FlashStore<N: Nor, D: Data> {
     aprs_changed: Cell<Option<u32>>,
     /// The message being written (APRS-7): RAM only, as it changes with every key.
     draft: Cell<Draft>,
-    /// The store's clock: seconds at uptime 0, and the uptime the UI last gave.
-    time0: Cell<u32>,
-    pub(crate) now_ms: Cell<u32>,
-    /// The clock is UTC (GPS, or set by hand), and what it was at mount: this power-on's own frame (INBOX-6.1).
-    utc: Cell<bool>,
+    /// The store's latest derived UTC view (`App::utc_at(app.now_tick())`), kept by every UI pass.
+    utc_ms: Cell<Option<u64>>,
+    /// The monotonic 2000 Hz tick the derived UTC view was taken at (also gives this boot's uptime).
+    view_tick: Cell<u64>,
+    /// This power-on's own frame at uptime 0: seconds from the newest record stored at mount (INBOX-6.1).
     boot0: Cell<u32>,
+    /// Relative scheduling only (autosave, member counts, satellite preferences): never a clock.
+    pub(crate) now_ms: Cell<u32>,
     /// Satellite mode's records (SAT-2, [`crate::sats`]).
     pub(crate) sats: crate::sats::SatState,
+    /// Persistent FT8 QSO log (`FTX_QSO`, 252 records of 64 B).
+    ftx_qso: crate::ftx_qso::FtxQsoLog,
 }
 
 impl<N: Nor, D: Data> FlashStore<N, D> {
@@ -303,9 +383,18 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             raw: Cell::new(false),
             begun: Cell::new(false),
             ssb: Cell::new(None),
+            map: Cell::new(MapState::default()),
             jobs: RefCell::new([None; QUEUE]),
+            #[cfg(feature = "std")]
             pic_rows: RefCell::new([[0xFF; ferrite_core::sstv::ROW_LEN]; PIC_RING]),
+            #[cfg(not(feature = "std"))]
+            pic_rows: Cell::new(core::ptr::null_mut()),
+            #[cfg(not(feature = "std"))]
+            pic_open: AtomicBool::new(false),
+            pic_hold: AtomicU8::new(0),
             pic_next: Cell::new(0),
+            name_chunks: RefCell::new([[0; ferrite_core::name::NAME_CHUNK]; NAME_RING]),
+            name_next: Cell::new(0),
             head: Cell::new(0),
             queued: Cell::new(0),
             running: Cell::new(false),
@@ -316,17 +405,22 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             msgs: Ring::new(MESSAGES.start, MESSAGES.end, logs::MSG_END),
             msgs_gone: Cell::new([0; MSGS_GONE_WORDS]),
             last_out: Cell::new(None),
+            close_open_due: Cell::new(false),
             heard: Ring::new(HEARD.start, HEARD.end, logs::HEARD_END),
+            ftx: Ring::new(FTX_LOG.start, FTX_LOG.end, ftxlog::BODY_END),
+            beacon: RawRing::new(BEACON_LOG.start, BEACON_LOG.end),
+            ftx_lost: Cell::new(0),
             wps: Waypoints::new(WAYPOINTS.start),
             contacts: Contacts::new(CONTACTS.start),
             aprs: Cell::new(AprsCfg::DEFAULT),
             aprs_changed: Cell::new(None),
             draft: Cell::new(Draft::default()),
-            time0: Cell::new(TIME0),
-            now_ms: Cell::new(0),
-            utc: Cell::new(false),
+            utc_ms: Cell::new(None),
+            view_tick: Cell::new(0),
             boot0: Cell::new(TIME0),
+            now_ms: Cell::new(0),
             sats: crate::sats::SatState::new(),
+            ftx_qso: crate::ftx_qso::FtxQsoLog::new(),
         }
     }
 
@@ -384,15 +478,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.msgs.mount(&self.f).await?;
         // APRS-13.5: ours left open at power-off (their tries were in RAM) end as failed, so nothing stale goes out
         // at power-on; Send again (APRS-13.2) sends one on purpose.
-        if let Some((at, v)) = logs::msg_state_byte(MsgState::Failed) {
-            for i in 0..self.msgs.len() {
-                if let (Some(seq), Some(b)) = (self.msgs.seq(i), self.msgs.read(&self.f, i)) {
-                    if logs::msg_is_open(&b) {
-                        self.msgs.mark(&self.f, seq, at, v).await?;
-                    }
-                }
-            }
-        }
+        self.close_open_messages_async().await?;
         // APRS-46.1: which records were deleted; APRS-13.8: the newest number of ours, read in the same pass
         self.msgs_gone.set([0; MSGS_GONE_WORDS]);
         self.last_out.set(None);
@@ -407,12 +493,24 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             }
         }
         self.heard.mount(&self.f).await?;
+        self.ftx.mount(&self.f).await?;
+        // Layout 4's beacon region held the old terminal template part; its FVTP header means the region still
+        // holds that part from a firmware before BEACON_LOG, so erase it before mounting the raw ring.
+        let mut magic = [0u8; 4];
+        if self.f.raw_read(BEACON_LOG.start, &mut magic).is_ok() && &magic == b"FVTP" {
+            for s in BEACON_LOG.step_by(SECTOR as usize) {
+                if !self.f.blank(s, SECTOR)? {
+                    self.f.erase_blanked(s).await?;
+                }
+            }
+        }
+        self.beacon.mount(&self.f)?;
+        self.ftx_qso.mount(&self.f).await?;
         self.wps.mount(&self.f).await?;
         self.sat_mount()?;
         self.contacts.0.mount(&self.f).await?;
         let t = [self.events.newest_time(&self.f), self.msgs.newest_time(&self.f), self.heard.newest_time(&self.f)].into_iter().flatten().max();
-        self.time0.set(t.map_or(TIME0, |t| t.saturating_add(1)).max(TIME0));
-        self.boot0.set(self.time0.get());
+        self.boot0.set(t.map_or(TIME0, |t| t.saturating_add(1)).max(TIME0));
         if let Some(c) = settings::latest_of(&self.f, APRS_COPIES, APRS_PAYLOAD)? {
             let mut b = [0u8; 4];
             self.f.raw_read(c.at, &mut b)?;
@@ -432,6 +530,31 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 }
             }
             if c.len as usize >= APRS_PAYLOAD {
+                // Satellite binding (0 5 4 4 - 0 5 4 6): out-of-range values read as defaults
+                let mut x = [0u8; 4];
+                self.f.raw_read(c.at + APRS_SAT_ID as u32, &mut x)?;
+                let id = u32::from_le_bytes(x);
+                self.f.raw_read(c.at + APRS_SAT_DOWN as u32, &mut x)?;
+                let down = u32::from_le_bytes(x);
+                self.f.raw_read(c.at + APRS_SAT_UP as u32, &mut x)?;
+                let up = u32::from_le_bytes(x);
+                let mut p = [0u8; 1];
+                self.f.raw_read(c.at + APRS_SAT_PATH as u32, &mut p)?;
+                let mut custom = [0u8; ferrite_app::aprs::CUSTOM_LEN];
+                self.f.raw_read(c.at + APRS_SAT_CUSTOM as u32, &mut custom)?;
+                let n = custom.iter().position(|&b| b == 0).unwrap_or(custom.len());
+                let custom_ok = custom[n..].iter().all(|&b| b == 0) && (n == 0 || ferrite_app::aprs::path_ok(&custom[..n]));
+                if custom_ok {
+                    cfg.sat_custom[..n].copy_from_slice(&custom[..n]);
+                }
+                if (p[0] as usize) < ferrite_app::aprs::PATHS.len() && (p[0] != ferrite_app::aprs::PATH_CUSTOM || custom_ok && n > 0) {
+                    cfg.sat_path = p[0];
+                }
+                if id != 0 && ferrite_core::sat::sat_band(down) && ferrite_core::sat::sat_band(up) && down == up {
+                    (cfg.sat_id, cfg.sat_down, cfg.sat_up) = (id, down, up);
+                }
+            }
+            if c.len as usize >= APRS_RETRIES_REC {
                 // APRS-13.6: message retries, only in range
                 let mut x = [0u8; 1];
                 self.f.raw_read(c.at + APRS_RETRIES as u32, &mut x)?;
@@ -632,7 +755,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// skipped; never calibration, the SSB patch or the update area), then the header (a cut before it formats
     /// again next time). Stock's old codeplug, record and voice prompts are in the install's backup (decision 333).
     async fn format(&self) -> Result {
-        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, EVENT_LOG] {
+        for r in [LAYOUT_HEADER, MIGRATE_MARK, SETTINGS, TRIMS, PRESETS, SATELLITES, PAGER_NAMES, CHANNELS, ZONES, APRS, CONTACTS, HEARD, MESSAGES, WAYPOINTS, FTX_QSO, FTX_LOG, BEACON_LOG, EVENT_LOG, NAME_POOL, FONTS, NAME_MARK] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase(s).await?;
@@ -666,6 +789,51 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         }
     }
 
+    /// CHANUTF: one name-pool/font-pack/mark chunk. Index 0 erases the whole region first.
+    async fn name_chunk_job(&self, kind: u8, idx: u16, slot: u8, len: u8) -> Result {
+        let n = len as usize;
+        if n > ferrite_core::name::NAME_CHUNK {
+            return Err(NorError);
+        }
+        let mut buf = [0u8; ferrite_core::name::NAME_CHUNK];
+        buf[..n].copy_from_slice(&self.name_chunks.borrow()[slot as usize % NAME_RING][..n]);
+        let f = &self.f;
+        match kind {
+            0 | 1 => {
+                let (start, end) = if kind == 0 {
+                    (ferrite_core::layout::NAME_POOL.start, ferrite_core::layout::NAME_POOL.end)
+                } else {
+                    (ferrite_core::layout::FONTS.start, ferrite_core::layout::FONTS.end)
+                };
+                if idx == 0 {
+                    for s in (start..end).step_by(SECTOR as usize) {
+                        if !f.blank(s, SECTOR)? {
+                            f.erase(s).await?;
+                        }
+                    }
+                }
+                let at = start + idx as u32 * ferrite_core::name::NAME_CHUNK as u32;
+                if at + n as u32 > end {
+                    return Err(NorError);
+                }
+                f.program(at, &buf[..n]).await
+            }
+            2 => {
+                if idx != 0 || n != 16 {
+                    return Err(NorError);
+                }
+                let s = ferrite_core::layout::CONFIG_FREE.start;
+                // Clearing the mark is simply programming zeroes over it; setting it again needs the sector erased
+                // (NOR cannot set bits back).
+                if buf[..16].iter().any(|&b| b != 0) && !f.blank(s, SECTOR)? {
+                    f.erase(s).await?;
+                }
+                f.program(ferrite_core::layout::NAME_MARK.start, &buf[..16]).await
+            }
+            _ => Err(NorError),
+        }
+    }
+
     /// LINK-73: one step of the SSB patch's write, the boot install's own steps (`ssb.rs`): the region erased, bytes
     /// programmed, the header written once they check. The patch counts as held again only after that.
     async fn ssb_job(&self, w: SsbWrite) -> Result {
@@ -681,6 +849,126 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 r
             }
         }
+    }
+
+    /// APRS map v2 §10: one step of the tile map image's write, inside `MAP` only. `BEGIN` erases the header's
+    /// sector first, so the old image is invalid from then on; `PROGRAM` erases sectors as it reaches them and
+    /// programs the piece; `FINISH` reads the whole image back for its CRC before programming the header, then reads
+    /// the header back; `ABORT` leaves it invalid. Any failure keeps its error for `MAP_INFO`.
+    async fn map_job(&self, w: MapWrite) -> Result {
+        let st = self.map.get();
+        match w {
+            MapWrite::Begin { version, total_len, generation, crc } => {
+                if st.state == map::STATE_WRITING {
+                    return Err(NorError);
+                }
+                let v = u16::from(version);
+                if v != ferrite_core::tmap::image::VERSION
+                    || total_len < ferrite_core::tmap::image::DIR_OFF
+                    || total_len as usize > MAP.len()
+                    || total_len % 4 != 0
+                {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                if self.f.erase(MAP.start).await.is_err() {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                self.map.set(MapState {
+                    total_len,
+                    generation,
+                    crc,
+                    off: ferrite_core::tmap::image::HEADER_LEN,
+                    erased: 1,
+                    state: map::STATE_WRITING,
+                    error: map::ERR_NONE,
+                });
+                Ok(())
+            }
+            MapWrite::Program { off, len, bytes } => {
+                let n = len as usize;
+                let end = off as u64 + len as u64;
+                if st.state != map::STATE_WRITING
+                    || off != st.off
+                    || len == 0
+                    || n > map::PROGRAM_MAX
+                    || end > st.total_len as u64
+                    || end > MAP.len() as u64
+                {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                let mut st = st;
+                // Erase every sector the piece reaches that this write hasn't erased yet.
+                let last = (end - 1) / SECTOR as u64;
+                while st.erased as u64 <= last {
+                    if self.f.erase(MAP.start + st.erased * SECTOR).await.is_err() {
+                        return self.map_fail(st, map::ERR_FLASH);
+                    }
+                    st.erased += 1;
+                }
+                if self.f.program(MAP.start + off, &bytes[..n]).await.is_err() {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                st.off = off + len as u32;
+                self.map.set(st);
+                Ok(())
+            }
+            MapWrite::Finish { header } => {
+                if st.state != map::STATE_WRITING || st.off != st.total_len {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                match ferrite_core::tmap::image::Header::parse(&header) {
+                    Ok(h) if h.total_len == st.total_len => {}
+                    _ => return self.map_fail(st, map::ERR_CRC),
+                }
+                // The whole image read back: the header's bytes first, then [64, total_len).
+                let mut crc = ferrite_core::part::crc32(0, &header);
+                let mut buf = [0u8; 512];
+                let mut at = ferrite_core::tmap::image::HEADER_LEN;
+                let mut chunks = 0u32;
+                while at < st.total_len {
+                    let k = (st.total_len - at).min(buf.len() as u32) as usize;
+                    if self.f.raw_read(MAP.start + at, &mut buf[..k]).is_err() {
+                        return self.map_fail(st, map::ERR_FLASH);
+                    }
+                    crc = ferrite_core::part::crc32(crc, &buf[..k]);
+                    at += k as u32;
+                    chunks += 1;
+                    if chunks.is_multiple_of(8) {
+                        N::pause().await;
+                    }
+                }
+                if crc != st.crc {
+                    let mut st = st;
+                    (st.state, st.error) = (map::STATE_INVALID, map::ERR_CRC);
+                    self.map.set(st);
+                    return Err(NorError);
+                }
+                if self.f.program(MAP.start, &header).await.is_err() {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                let mut back = [0u8; 64];
+                if self.f.raw_read(MAP.start, &mut back).is_err() || back != header {
+                    return self.map_fail(st, map::ERR_FLASH);
+                }
+                let mut st = st;
+                (st.state, st.error) = (map::STATE_INVALID, map::ERR_NONE);
+                self.map.set(st);
+                Ok(())
+            }
+            MapWrite::Abort => {
+                let mut st = st;
+                (st.state, st.error) = (map::STATE_INVALID, map::ERR_ABORTED);
+                self.map.set(st);
+                Ok(())
+            }
+        }
+    }
+
+    /// APRS map v2 §10: remember a map write's failure and go idle.
+    fn map_fail(&self, mut st: MapState, error: u8) -> Result {
+        (st.state, st.error) = (map::STATE_INVALID, error);
+        self.map.set(st);
+        Err(NorError)
     }
 
     /// Decision 339: before the first raw write of a power-on, in this order (a cut anywhere leaves the old header,
@@ -844,7 +1132,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.deferred.set(on);
     }
 
-    fn push(&self, j: Job) -> bool {
+    fn enqueue(&self, j: Job) -> bool {
         let n = self.queued.get() as usize;
         if n == QUEUE {
             return false;
@@ -852,6 +1140,28 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.jobs.borrow_mut()[(self.head.get() as usize + n) % QUEUE] = Some(j);
         self.queued.set(n as u8 + 1);
         true
+    }
+
+    /// The soft-restart close-open job waiting for queue room goes ahead of any later write, so messages
+    /// sent after the restart are appended after it and stay Pending.
+    fn flush_close_open(&self) -> bool {
+        if !self.close_open_due.get() {
+            return true;
+        }
+        if !self.deferred.get() {
+            self.close_open_due.set(false);
+            return true;
+        }
+        if self.enqueue(Job::MsgCloseOpen) {
+            self.close_open_due.set(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push(&self, j: Job) -> bool {
+        self.flush_close_open() && self.enqueue(j)
     }
 
     /// The next queued write, for the Storage task.
@@ -888,7 +1198,11 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         // `DATA_READ` and a restart wait for it (LINK-59, LINK-62)
         self.running.set(true);
         self.running_write.set(matches!(job, Job::Write(_)));
+        let pic = matches!(job, Job::PicRow { .. });
         let ok = self.run_job(job).await;
+        if pic {
+            self.pic_hold.fetch_sub(1, Release);
+        }
         self.running.set(false);
         ok
     }
@@ -910,18 +1224,26 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         }
         if !self.ok() {
             self.saving.set(false);
+            if matches!(job, Job::Ftx(_)) {
+                self.ftx_log_lost_inc(); // rejected during an update or a chip failure
+            }
             return false;
         }
         let ok = match job {
             Job::Write(w) => self.apply_async(w).await.is_ok(),
             Job::Op(op) => self.perform(op).await.is_ok(),
             Job::Save { crc, len, seed } => self.save_async(crc, len as usize, seed).await,
+            Job::PagerNamesPurge => self.pager_purge_async().await,
             Job::Log(j) => {
-                let mut r = logs::event_rec(&j, self.now_s(), self.utc.get());
+                let c = self.clock();
+                let (t, utc) = c.stamp(0);
+                let mut r = logs::event_rec(&j, t, utc);
                 self.events.append(&self.f, &mut r).await.is_ok()
             }
             Job::Msg { inbound, peer, text, id, to, ago_s } => {
-                let mut r = logs::msg_rec(inbound, &peer, &text, &id, &to, self.now_s().saturating_sub(ago_s), self.utc.get());
+                let c = self.clock();
+                let (t, utc) = c.stamp(ago_s);
+                let mut r = logs::msg_rec(inbound, &peer, &text, &id, &to, t, utc);
                 match self.msgs.append(&self.f, &mut r).await {
                     Ok(seq) => {
                         self.set_gone(seq, false); // a slot a deleted one had
@@ -931,8 +1253,11 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 }
             }
             Job::MsgState { peer, text, state } => self.msg_state_async(peer, text, state).await.is_ok(),
+            Job::MsgCloseOpen => self.close_open_messages_async().await.is_ok(),
             Job::Heard(j) => {
-                let mut r = logs::heard_rec(&j, self.now_s(), self.utc.get());
+                let c = self.clock();
+                let (t, utc) = c.stamp(0);
+                let mut r = logs::heard_rec(&j, t, utc);
                 match self.heard.append(&self.f, &mut r).await {
                     Ok(seq) => {
                         self.extra.row_stored(&logs::heard_call(&r), seq); // APRS-4.5: where its details are now
@@ -969,10 +1294,12 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 ok
             }
             Job::PicRow { addr, i } => {
-                let row = self.pic_rows.borrow()[i as usize % PIC_RING];
+                let row = self.pic_row(i);
                 self.f.program(addr, &row).await.is_ok()
             }
             Job::Ssb(w) => self.ssb_job(w).await.is_ok(),
+            Job::Map(w) => self.map_job(w).await.is_ok(),
+            Job::NameChunk { kind, idx, slot, len } => self.name_chunk_job(kind, idx, slot, len).await.is_ok(),
             Job::PicErase(slot) => {
                 let mut ok = slot < ferrite_core::sstv::SLOTS;
                 let a = ferrite_core::sstv::slot_addr(slot);
@@ -983,6 +1310,17 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
                 }
                 ok
             }
+            Job::Ftx(j) => {
+                let mut r = [0xFFu8; ftxlog::REC];
+                ftxlog::write_job(&mut r, &j);
+                if self.ftx.append(&self.f, &mut r).await.is_ok() {
+                    true
+                } else {
+                    self.ftx_log_lost_inc();
+                    false
+                }
+            }
+            Job::BeaconLog(b) => self.beacon.append(&self.f, &b).await.is_ok(),
         };
         self.bump();
         ok
@@ -1012,6 +1350,14 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
 
     /// The stored settings into `set` (left as they are when none are stored).
     pub fn load_settings(&self, set: &mut Settings) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        // The pager is gone: its names' sector is erased once and then says so in its first bytes. Nothing else
+        // marks it, so an erase the chip refused is simply tried again at the next start.
+        if !self.pager_names_purged() {
+            let _ = self.submit(Job::PagerNamesPurge);
+        }
         self.with_record(&mut |r| {
             let mut n = 0u16;
             n.load(r);
@@ -1020,8 +1366,15 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             set.load(&mut sub);
             sub.skip();
             set.mic_upgrade();
+            set.ftx_upgrade();
             set.sanitize();
         })
+    }
+
+    /// Whether the pager names' sector already holds the purge's mark (its first 16 bytes).
+    fn pager_names_purged(&self) -> bool {
+        let mut b = [0u8; PURGED.len()];
+        self.f.read(PAGER_NAMES.start, &mut b).is_ok() && b == PURGED
     }
 
     /// The stored slots into the App (after [`FlashStore::load_settings`] and `App::new`), and the save timer set
@@ -1045,9 +1398,6 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         // INBOX-3.1: the mail badge counts unread messages to us; the log keeps its own unread count.
         let mail = (0..self.messages()).filter(|&i| self.message(i).is_some_and(|m| m.inbound && m.state == MsgState::Unread)).count();
         app.set_inbox(mail as u16, (0..self.events.len()).filter(|&i| self.event(i).is_some_and(|e| e.unread)).count() as u16);
-        // DEC-22: unread pages count in the badge too
-        let pages = (0..self.events.len()).filter(|&i| self.event(i).is_some_and(|e| e.unread && e.src == ferrite_app::data::Src::Pocsag)).count();
-        app.set_pages_unread(pages as u16);
         self.mark_saved(app);
         found
     }
@@ -1076,6 +1426,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// [`SAVE_DELAY_MS`] since their last change. Returns true when it wrote (or queued the write).
     pub fn autosave(&self, now: u32, app: &App) -> bool {
         self.now_ms.set(now);
+        self.flush_close_open();
         // CHAN-36: zone counts written once channel writes have been quiet for the save delay
         if self.counts_at.get().is_some_and(|t| now.wrapping_sub(t) >= SAVE_DELAY_MS) && !self.has_jobs() && !self.running.get() {
             self.queue_counts();
@@ -1172,6 +1523,17 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         }
         self.saving.set(false);
         ok
+    }
+
+    /// Erases the pager names' sector and leaves [`PURGED`] at its start ([`Self::load_settings`]). False when the
+    /// chip refused: the mark is not there, so the next start tries again.
+    async fn pager_purge_async(&self) -> bool {
+        for s in PAGER_NAMES.clone().step_by(SECTOR as usize) {
+            if self.f.erase(s).await.is_err() {
+                return false;
+            }
+        }
+        self.f.program(PAGER_NAMES.start, &PURGED).await.is_ok()
     }
 
     // ---- reading ----
@@ -1623,7 +1985,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
     /// zone as on a new radio.
     async fn wipe(&self) -> Result {
         self.zones.set(0);
-        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES] {
+        for r in [CHANNELS, ZONES, PRESETS, APRS, EVENT_LOG, TRIMS, WAYPOINTS, CONTACTS, HEARD, MESSAGES, SATELLITES, PAGER_NAMES, FTX_QSO, FTX_LOG, BEACON_LOG, NAME_POOL, FONTS, NAME_MARK] {
             for s in r.step_by(SECTOR as usize) {
                 if !self.f.blank(s, SECTOR)? {
                     self.f.erase_blanked(s).await?;
@@ -1634,6 +1996,9 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.msgs.forget();
         self.msgs_gone.set([0; MSGS_GONE_WORDS]);
         self.heard.forget();
+        self.ftx.forget();
+        self.beacon.forget();
+        self.ftx_qso.clear_index();
         self.wps.forget();
         self.contacts.0.forget();
         self.sats.held.set(0);
@@ -1759,8 +2124,9 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             Op::PutPreset(i, _) => self.preset_slot(i).is_some() || (i == self.presets() && self.presets() < MAX_PRESETS),
             Op::Dtmf(i, _) | Op::DtmfName(i, _) => i < DTMF_MEMS,
             Op::AcarsOwn(_) => true,
-            Op::PagerName(i, _) => i < ferrite_app::pager::NAMES,
-            Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal => true,
+            // FT8 QSO log: a finished or unfinished exchange. Not a satellite op; RadioData drops it.
+            Op::PutFtxQso(_) | Op::ClearFtxQsos | Op::AppendFtxQso(_) => true,
+            Op::Wipe | Op::ReadAll | Op::ClearLog | Op::MessagesReadAll | Op::MessagesReadFrom(_) | Op::ClearMessages | Op::ClearHeard | Op::AcceptCal | Op::ClearBeaconLog => true,
             Op::Quick(i, _) => (i as usize) < ferrite_app::words::QUICK,
             _ => return self.sat_accepts(op),
         })
@@ -1836,9 +2202,6 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             // ACARS-3.2: into the erased record by programming; a change rewrites the sector (one erase)
             Op::AcarsOwn(own) if own == [0; ferrite_app::acars::OWN] => self.clear(acars_own_addr(), ACARS_OWN_LEN as u32).await,
             Op::AcarsOwn(own) => self.put_rec(acars_own_addr(), &acars_own_encode(&own)).await,
-            // DEC-24: into the erased record by programming; a change or a clear rewrites the sector (one erase)
-            Op::PagerName(i, None) => self.clear(pager_name_addr(i), PAGER_NAME_LEN as u32).await,
-            Op::PagerName(i, Some(n)) => self.put_rec(pager_name_addr(i), &pager_name_encode(&n)).await,
             Op::ReadAll => {
                 for i in 0..self.events.len() {
                     if let Some(seq) = self.events.seq(i) {
@@ -1852,14 +2215,6 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             // APRS-46, INBOX-7.1: each unread message to us read, and its log entry (among the last 64) with it.
             Op::MessagesReadAll => {
                 self.messages_read(None).await?;
-                // DEC-22: the pages shown among the messages are read with them
-                for j in 0..self.events.len() {
-                    if self.event(j).is_some_and(|e| e.unread && e.src == Src::Pocsag) {
-                        if let Some(seq) = self.events.seq(j) {
-                            self.events.mark(&self.f, seq, 10, 0).await?;
-                        }
-                    }
-                }
                 Ok(())
             }
             Op::MessagesReadFrom(from) => self.messages_read(Some(from.as_bytes())).await, // LINK-52.1
@@ -1869,6 +2224,18 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
             }
             Op::Quick(i, t) => self.aprs_save(Some((i, t))).await,
             Op::PutSat(_) | Op::DeleteSat(_) | Op::ClearSats | Op::SatInfo(_) | Op::SatPrefs(..) => self.sat_perform(op).await,
+            Op::PutFtxQso(q) => self.ftx_qso.upsert(&self.f, &q).await,
+            Op::ClearFtxQsos => self.ftx_qso.wipe(&self.f).await,
+            Op::AppendFtxQso(q) => self.ftx_qso.append(&self.f, &q).await,
+            Op::ClearBeaconLog => {
+                for s in BEACON_LOG.step_by(SECTOR as usize) {
+                    if !self.f.blank(s, SECTOR)? {
+                        self.f.erase_blanked(s).await?;
+                    }
+                }
+                self.beacon.forget();
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1877,21 +2244,53 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
 impl<N: Nor, D: Data> FlashStore<N, D> {
     // ---- the event log, messages, waypoints and APRS settings ([`crate::logs`]) ----
 
-    /// The store's clock, in seconds ([`crate::logs`]).
-    pub fn now_s(&self) -> u32 {
-        self.time0.get().wrapping_add(self.now_ms.get() / 1000)
+    /// FR-10/T7: whether the store's cached view has a UTC clock (`heard_rows` ages are real).
+    pub fn utc_known(&self) -> bool {
+        self.utc_ms.get().is_some()
     }
 
-    /// The clock is known (GPS, or set by hand): `secs` UTC now. Records stored from now on are stamped in UTC.
-    pub fn set_time(&self, secs: u32) {
-        self.time0.set(secs.wrapping_sub(self.now_ms.get() / 1000));
-        self.utc.set(true);
-        self.bump();
+    /// FR-10/T7: derive the store's clock view from the App's one UTC clock at its current monotonic tick.
+    /// Returns true on the first `None -> Some` UTC transition so callers can refresh restored heard ages.
+    pub fn sync_clock(&self, app: &App) -> bool {
+        let tick = app.now_tick();
+        self.observe_clock(app.utc_at(tick), tick)
     }
 
-    /// What records' ages are reckoned from (INBOX-6.1).
+    /// FR-10/T7: cache the latest derived UTC view (`None`: no clock yet) and the monotonic 2000 Hz tick it
+    /// was taken at. This is only a view: the App's `UtcClock` remains the single UTC clock. Bumps the list
+    /// version when UTC availability changes or when UTC jumps away from the tick-implied advance (a manual
+    /// setting, a GPS correction), never per pass/ticks/seconds. Returns true on `None -> Some`.
+    pub fn observe_clock(&self, utc_ms: Option<u64>, tick: u64) -> bool {
+        let prev = self.utc_ms.get();
+        let prev_tick = self.view_tick.get();
+        let was = prev.is_some();
+        let now = utc_ms.is_some();
+        let dt_ms = tick.saturating_sub(prev_tick) / ferrite_core::utc::TICKS_PER_MS;
+        let jumped = match (prev, utc_ms) {
+            (Some(a), Some(b)) => {
+                let expected = i128::from(a) + i128::from(dt_ms);
+                (i128::from(b) - expected).abs() > 1_000
+            }
+            _ => false,
+        };
+        self.utc_ms.set(utc_ms);
+        self.view_tick.set(tick);
+        if was != now || jumped {
+            self.bump();
+        }
+        !was && now
+    }
+
+    /// What records' ages and new stamps are reckoned from, at the latest view tick (INBOX-6.1). With UTC
+    /// known, `now` is the derived UTC seconds and `utc` is true; otherwise both timestamps use this
+    /// power-on's boot timeline `boot0 + u64 uptime` (no 49.7-day ms wrap), marked non-UTC.
     fn clock(&self) -> logs::Clock {
-        logs::Clock { now: self.now_s(), utc: self.utc.get(), boot_now: self.boot0.get().wrapping_add(self.now_ms.get() / 1000) }
+        let uptime_s = self.view_tick.get() / (ferrite_core::utc::TICKS_PER_MS * 1000);
+        let boot_now = (u64::from(self.boot0.get()) + uptime_s) as u32;
+        match self.utc_ms.get() {
+            Some(ms) => logs::Clock { now: (ms / 1000) as u32, utc: true, boot_now },
+            None => logs::Clock { now: boot_now, utc: false, boot_now },
+        }
     }
 
     /// An event for the log (INBOX-6): a decoder's, an alert, a message. On the radio it is queued and stamped
@@ -1904,7 +2303,9 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         if self.deferred.get() {
             return self.submit(Job::Log(j));
         }
-        let mut r = logs::event_rec(&j, self.now_s().saturating_sub(e.ago_s), self.utc.get());
+        let c = self.clock();
+        let (t, utc) = c.stamp(e.ago_s);
+        let mut r = logs::event_rec(&j, t, utc);
         let ok = block(self.events.append(&self.f, &mut r)).is_ok();
         self.bump();
         ok
@@ -1943,25 +2344,92 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         self.heard.len()
     }
 
+    /// Submits one FTX log job payload (`ftxlog::JOB` bytes) for writing: queued on the radio, written at once in
+    /// the simulator and the tests. True when accepted (queued, or written at once); false when the queue is full,
+    /// in which case nothing is counted (`ftx_log_lost_inc` is the caller's call). An append that fails when
+    /// written at once is counted lost in [`FlashStore::run_job`], which is why true is returned there.
+    pub fn ftx_log_submit(&self, job: [u8; ftxlog::JOB]) -> bool {
+        if self.deferred.get() {
+            self.push(Job::Ftx(job))
+        } else {
+            let _ = block(self.run(Job::Ftx(job)));
+            true
+        }
+    }
+
+    /// Appends one 64-bit beacon history record: queued on the radio, written at once in the simulator and the
+    /// tests. False only when the queue is full.
+    pub fn beacon_log_submit(&self, rec: u64) -> bool {
+        let b = rec.to_le_bytes();
+        if self.deferred.get() {
+            self.push(Job::BeaconLog(b))
+        } else {
+            let ok = block(self.beacon.append(&self.f, &b)).is_ok();
+            self.bump();
+            ok
+        }
+    }
+
+    /// Counts one FTX log record as lost (the queue refused it, or it never reached the store).
+    pub fn ftx_log_lost_inc(&self) {
+        self.ftx_lost.set(self.ftx_lost.get().wrapping_add(1));
+    }
+
+    /// FTX log records lost since power-on.
+    pub fn ftx_log_lost(&self) -> u32 {
+        self.ftx_lost.get()
+    }
+
     /// An APRS message: for us (`inbound`, unread) or ours (pending, the APRS task tries it); `ago_s` dates it
     /// back from now (the simulator's sample).
     /// APRS-13.8: ours keeps the number the APRS task gives it next (it is saved just before the task takes it),
     /// in the same write: no write more per message.
     pub fn message_in(&self, inbound: bool, peer: &[u8], text: &[u8], ago_s: u32) -> bool {
         let mut id = Buf::new();
-        if let Some(n) = self.extra.next_msg_id().filter(|_| !inbound) {
+        let num = self.extra.next_msg_id().filter(|_| !inbound);
+        if let Some(n) = num {
             if n >= 10 {
                 id.push(&[b'0' + n / 10]);
             }
             id.push(&[b'0' + n % 10]);
         }
-        self.ok() && self.submit(Job::Msg { inbound, peer: Buf::from(peer), text: Buf::from(text), id, to: Buf::new(), ago_s })
+        let ok = self.ok() && self.submit(Job::Msg { inbound, peer: Buf::from(peer), text: Buf::from(text), id, to: Buf::new(), ago_s });
+        // APRS-13.8: the number is used as soon as its message is accepted (written or queued), so an APRS soft
+        // restart before a queued write runs still continues from it; a failed write leaves a gap, never a repeat.
+        if ok {
+            if let Some(n) = num {
+                self.last_out.set(Some(n));
+            }
+        }
+        ok
     }
 
-    /// APRS-13.8: the number of our newest stored message that has one, as found at mount (deleted ones count:
-    /// their number was used), for the APRS task's numbers to go on from at power-on. None: none stored.
+    /// APRS-13.8: the number of our newest message that has one: as found at mount, or advanced by each outgoing
+    /// message since (deleted ones count: their number was used). None: none stored.
     pub fn last_sent_id(&self) -> Option<u8> {
         self.last_out.get()
+    }
+
+    /// APRS-13.5: our messages left Pending/Retrying end as Failed, as at power-on. The APRS task's RAM queue is
+    /// dropped on a soft restart, so a message it was trying would otherwise stay open with Resend refused. On
+    /// the radio this queues a job for the Storage task; at once in the simulator and the tests.
+    pub fn fail_open_messages(&self) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        if !self.deferred.get() {
+            self.close_open_due.set(false);
+            return block(self.run(Job::MsgCloseOpen));
+        }
+        if self.close_open_due.get() {
+            return false; // already waiting for queue room; autosave retries
+        }
+        if self.enqueue(Job::MsgCloseOpen) {
+            true
+        } else {
+            self.close_open_due.set(true);
+            false
+        }
     }
 
     /// A message to us with its sender's message number `id` (empty: none), kept for APRS-32's check after a power
@@ -2041,6 +2509,20 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         Ok(())
     }
 
+    /// APRS-13.5: every message of ours still open (Pending/Retrying) marked Failed: boot mount and the APRS
+    /// soft restart share this pass. One record's failure stops the pass, as at mount.
+    async fn close_open_messages_async(&self) -> Result {
+        let Some((at, v)) = logs::msg_state_byte(MsgState::Failed) else { return Ok(()) };
+        for i in 0..self.msgs.len() {
+            if let (Some(seq), Some(b)) = (self.msgs.seq(i), self.msgs.read(&self.f, i)) {
+                if logs::msg_is_open(&b) {
+                    self.msgs.mark(&self.f, seq, at, v).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the APRS record: the settings from RAM, the quick messages as stored, quick message `q` changed.
     async fn aprs_save(&self, q: Option<(u8, Option<Buf<67>>)>) -> Result {
         let mut p = [0xFFu8; APRS_PAYLOAD];
@@ -2059,6 +2541,11 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
         p[APRS_REPLY_TO..APRS_REPLY_TEXT].copy_from_slice(&c.reply_to);
         p[APRS_REPLY_TEXT..APRS_RETRIES].copy_from_slice(&c.reply_text);
         p[APRS_RETRIES] = c.retries;
+        p[APRS_SAT_ID..APRS_SAT_DOWN].copy_from_slice(&c.sat_id.to_le_bytes());
+        p[APRS_SAT_DOWN..APRS_SAT_UP].copy_from_slice(&c.sat_down.to_le_bytes());
+        p[APRS_SAT_UP..APRS_SAT_PATH].copy_from_slice(&c.sat_up.to_le_bytes());
+        p[APRS_SAT_PATH] = c.sat_path;
+        p[APRS_SAT_CUSTOM..APRS_PAYLOAD].copy_from_slice(&c.sat_custom);
         for i in 0..ferrite_app::words::QUICK {
             let t = match q {
                 Some((k, t)) if k as usize == i => t,
@@ -2277,7 +2764,7 @@ fn key(b: &[u8; CH_LEN]) -> ZoneId {
 pub fn default_presets(r: Region) -> impl Iterator<Item = RangePreset> {
     use Region::*;
     let na = matches!(r, Us | Canada);
-    let wide2m = matches!(r, Us | Canada | Australia | NewZealand);
+    let wide2m = matches!(r, Us | Canada | Australia | NewZealand | China);
     let wide70 = matches!(r, Us | Canada | Australia);
     let eu = matches!(r, Uk | Europe);
     // name, start, end (10 Hz), step, mode, narrow
@@ -2364,6 +2851,77 @@ impl Source for Limit<'_> {
         }
         self.left -= out.len() as u32;
         true
+    }
+}
+
+impl<N: Nor, D: Data> FlashStore<N, D> {
+    /// CHANUTF: queue one chunk (kind 0 name pool, 1 font pack, 2 mark) for the Storage task.
+    fn queue_name_chunk(&self, kind: u8, idx: u16, rec: &[u8]) -> bool {
+        if rec.len() > ferrite_core::name::NAME_CHUNK || !self.ok() {
+            return false;
+        }
+        if self.deferred.get() && QUEUE - self.queued.get() as usize == 0 {
+            return false;
+        }
+        let slot = self.name_next.get() as usize % NAME_RING;
+        self.name_chunks.borrow_mut()[slot][..rec.len()].copy_from_slice(rec);
+        self.name_next.set(((slot + 1) % NAME_RING) as u8);
+        self.submit(Job::NameChunk { kind, idx, slot: slot as u8, len: rec.len() as u8 })
+    }
+
+    /// Radio only: the flash-row ring lives in the decoder slot. Call once, before any picture row.
+    #[cfg(not(feature = "std"))]
+    pub fn bind_pic_rows(&self, rows: *mut [[u8; ferrite_core::sstv::ROW_LEN]; PIC_RING]) {
+        self.pic_rows.set(rows);
+    }
+
+    /// Radio only: the slot's `POOL_OTHER` arm currently holds the flash-row ring.
+    #[cfg(not(feature = "std"))]
+    pub fn set_pic_rows_open(&self, open: bool) {
+        self.pic_open.store(open, Release);
+    }
+
+    /// A received SSTV row is queued or being written. The slot must not reuse that memory yet.
+    pub fn pic_rows_busy(&self) -> bool {
+        self.pic_hold.load(Acquire) != 0
+    }
+
+    fn pic_rows_ready(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            true
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.pic_open.load(Acquire) && !self.pic_rows.get().is_null()
+        }
+    }
+
+    fn pic_row(&self, i: u8) -> [u8; ferrite_core::sstv::ROW_LEN] {
+        #[cfg(feature = "std")]
+        {
+            self.pic_rows.borrow()[i as usize % PIC_RING]
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            // SAFETY: the radio binds this pointer to the slot ring, and `pic_rows_ready` is checked
+            // before a row is queued. The storage task reads a row only while its job holds it.
+            unsafe { (*self.pic_rows.get())[i as usize % PIC_RING] }
+        }
+    }
+
+    fn pic_row_mut(&self, i: u8) -> &mut [u8; ferrite_core::sstv::ROW_LEN] {
+        #[cfg(feature = "std")]
+        {
+            // SAFETY: the UI task is the only writer, and the storage task reads a slot only after
+            // the matching `PicRow` job is queued. Host `submit` finishes that job before return.
+            unsafe { &mut (*self.pic_rows.as_ptr())[i as usize % PIC_RING] }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            // SAFETY: same as `pic_row`. The UI task writes the next free ring slot.
+            unsafe { &mut (*self.pic_rows.get())[i as usize % PIC_RING] }
+        }
     }
 }
 
@@ -2466,6 +3024,56 @@ impl<N: Nor, D: Data> ChannelStore for FlashStore<N, D> {
         ch_position(&self.read_ch(num))
     }
 
+    fn name_valid(&self, r: &ferrite_core::name::NameRef) -> bool {
+        self.ok() && crate::names::record_valid(&self.f, r)
+    }
+
+    fn name_glyph(&self, r: &ferrite_core::name::NameRef, i: u16, out: &mut ferrite_core::name::GlyphRef) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        match crate::names::record_glyph(&self.f, r, i) {
+            Some(g) => {
+                *out = g;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn glyph(&self, id: u16, size: u8, out: &mut ferrite_core::name::GlyphBuf) -> bool {
+        self.ok() && crate::names::glyph(&self.f, id, size, out)
+    }
+
+    fn name_pool_write(&self, idx: u16, rec: &[u8]) -> bool {
+        self.queue_name_chunk(0, idx, rec)
+    }
+
+    fn font_pack_write(&self, idx: u16, rec: &[u8]) -> bool {
+        self.queue_name_chunk(1, idx, rec)
+    }
+
+    fn name_mark_write(&self, rec: &[u8]) -> bool {
+        self.queue_name_chunk(2, 0, rec)
+    }
+
+    fn name_chunk_read(&self, kind: u8, idx: u16, out: &mut [u8]) -> bool {
+        if !self.ok() {
+            return false;
+        }
+        let range = match kind {
+            0 => NAME_POOL,
+            1 => FONTS,
+            _ => return false,
+        };
+        let at = range.start + idx as u32 * ferrite_core::name::NAME_CHUNK as u32;
+        at.checked_add(out.len() as u32).is_some_and(|end| end <= range.end) && self.f.raw_read(at, out).is_ok()
+    }
+
+    fn name_mark_read(&self, out: &mut [u8; 16]) -> bool {
+        self.ok() && self.f.raw_read(NAME_MARK.start, out).is_ok()
+    }
+
     fn chan_version(&self) -> u32 {
         self.cver.get()
     }
@@ -2490,6 +3098,18 @@ impl<N: Nor, D: Data> ChannelStore for FlashStore<N, D> {
         Some((ch_decode(num, &r)?, ch_position(&r)?))
     }
 
+    fn channel_pos(&self, num: u16) -> Option<(Channel, Option<Pos>)> {
+        if num >= MAX_CHANNELS || self.peek_empty(num) {
+            return None;
+        }
+        let r = self.read_ch(num);
+        Some((ch_decode(num, &r)?, ch_position(&r)))
+    }
+
+    fn known_zone_len(&self, zone: ZoneId) -> Option<u16> {
+        self.known_len(zone)
+    }
+
     fn data(&self) -> &dyn Data {
         self
     }
@@ -2510,6 +3130,70 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
     }
     fn acars(&self) -> Option<&ferrite_app::acars::AcarsLive> {
         self.extra.acars()
+    }
+    fn ftx(&self) -> Option<&ferrite_app::ftx::FtxLive> {
+        self.extra.ftx()
+    }
+    fn ftx_recent(&self) -> Option<&ferrite_app::ftx_recent::RecentFields> {
+        self.extra.ftx_recent()
+    }
+    fn map_marks(&self) -> Option<&ferrite_app::screens::ftx_map::MapMarks> {
+        self.extra.map_marks()
+    }
+    fn aprs_map(&self) -> Option<&ferrite_app::screens::aprs_map::MapSession> {
+        self.extra.aprs_map()
+    }
+    fn ftx_qsos(&self) -> u16 {
+        self.ftx_qso.len()
+    }
+    fn ftx_qso(&self, i: u16) -> Option<ferrite_core::ftx_qso::FtxQso> {
+        self.ftx_qso.read(&self.f, i)
+    }
+    fn ftx_qso_clear_gen(&self) -> u32 {
+        self.ftx_qso.clear_gen()
+    }
+    fn ftx_logs(&self) -> u16 {
+        self.ftx.len()
+    }
+    fn ftx_log(&self, i: u16) -> Option<ferrite_core::ftxlog::FtxLog> {
+        self.ftx.read(&self.f, i).and_then(|b| ferrite_core::ftxlog::decode_record(&b))
+    }
+    fn ftx_log_capacity(&self) -> u16 {
+        self.ftx.cap() as u16
+    }
+    fn ftx_log_submit(&self, job: [u8; ferrite_core::ftxlog::JOB]) -> bool {
+        FlashStore::ftx_log_submit(self, job)
+    }
+    fn ftx_log_lost_inc(&self) {
+        FlashStore::ftx_log_lost_inc(self);
+    }
+    fn ftx_log_lost(&self) -> u32 {
+        FlashStore::ftx_log_lost(self)
+    }
+    fn beacon_logs(&self) -> u16 {
+        self.beacon.len() as u16
+    }
+    fn beacon_log(&self, i: u16) -> Option<u64> {
+        self.beacon.read(&self.f, i as u32).map(u64::from_le_bytes)
+    }
+    fn beacon_log_capacity(&self) -> u16 {
+        self.beacon.cap() as u16
+    }
+    fn beacon_log_slice(&self, start: Option<i32>, stop: Option<i32>, step: i32, each: &mut dyn FnMut(u64)) -> u32 {
+        self.beacon.slice(&self.f, start, stop, step, |b| each(u64::from_le_bytes(b)))
+    }
+    fn ftx_worked(
+        &self,
+        my_call: &[u8],
+        my_grid4: Option<[u8; 4]>,
+        band: u8,
+        peer_call: &[u8],
+        peer_grid4: Option<[u8; 4]>,
+    ) -> (bool, bool) {
+        self.ftx_qso.worked(&self.f, my_call, my_grid4, band, peer_call, peer_grid4)
+    }
+    fn gps(&self) -> Option<&ferrite_app::gpsdata::GpsData> {
+        self.extra.gps()
     }
     fn stations(&self) -> u16 {
         self.extra.stations()
@@ -2663,21 +3347,6 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
         }
         acars_own_decode(&b)
     }
-    fn pager_name(&self, i: u8) -> Option<ferrite_app::pager::PagerName> {
-        let mut b = [0xFFu8; PAGER_NAME_LEN];
-        if !self.ok() || i >= ferrite_app::pager::NAMES || self.f.read(pager_name_addr(i), &mut b).is_err() {
-            return None;
-        }
-        pager_name_decode(&b)
-    }
-    /// DEC-24.1: the capcodes alone first (4 bytes each), the one record that has it then.
-    fn pager_name_of(&self, capcode: u32) -> Option<Buf<{ ferrite_app::pager::NAME_MAX }>> {
-        let mut c = [0u8; 4];
-        (0..ferrite_app::pager::NAMES)
-            .filter(|&i| self.ok() && self.f.read(pager_name_addr(i), &mut c).is_ok() && u32::from_le_bytes(c) == capcode)
-            .find_map(|i| self.pager_name(i))
-            .map(|n| n.name)
-    }
     fn dtmf_name(&self, i: u8) -> Buf<10> {
         let mut b = [0xFFu8; DTMF_NAME_LEN];
         if !self.ok() || i >= DTMF_MEMS || self.f.read(dtmf_name_addr(i), &mut b).is_err() {
@@ -2758,6 +3427,23 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
         self.submit(Job::Ssb(w))
     }
 
+    /// APRS map v2 §10: not on a failed chip, nor while the chip's data waits for an update or a raw write runs
+    /// (UPD-16, LINK-61). The store's queue runs the steps in order, as one write.
+    fn map_write(&self, w: MapWrite) -> bool {
+        if !self.ok() || self.raw.get() {
+            return false;
+        }
+        self.submit(Job::Map(w))
+    }
+
+    fn map_writing(&self) -> bool {
+        self.map.get().state == map::STATE_WRITING
+    }
+
+    fn map_error(&self) -> u8 {
+        self.map.get().error
+    }
+
     fn picture_row(&self, addr: u32, row: &[u8]) -> bool {
         if self.mounted.get() == Mounted::Failed || self.raw.get() || row.len() != ferrite_core::sstv::ROW_LEN {
             return false;
@@ -2767,10 +3453,24 @@ impl<N: Nor, D: Data> Data for FlashStore<N, D> {
         if waiting >= PIC_RING {
             return false;
         }
+        if !self.pic_rows_ready() {
+            return false;
+        }
+        // Hold before the ring write so DSP cannot reuse `pic_rows` under the copy.
+        self.pic_hold.fetch_add(1, Release);
+        if !self.pic_rows_ready() {
+            self.pic_hold.fetch_sub(1, Release);
+            return false;
+        }
         let i = self.pic_next.get();
-        self.pic_rows.borrow_mut()[i as usize % PIC_RING].copy_from_slice(row);
+        self.pic_row_mut(i).copy_from_slice(row);
         self.pic_next.set((i + 1) % PIC_RING as u8);
-        self.submit(Job::PicRow { addr, i })
+        if self.submit(Job::PicRow { addr, i }) {
+            true
+        } else {
+            self.pic_hold.fetch_sub(1, Release);
+            false
+        }
     }
 
     fn picture_erase(&self, slot: u8) -> bool {
@@ -2846,6 +3546,185 @@ mod tests {
 
     type Store = FlashStore<SimFlash, NoData>;
 
+    /// BEACON_LOG: a submitted 64-bit record lands in the raw ring; a wipe erases it and forgets the ring.
+    #[test]
+    fn beacon_log_submit_and_wipe() {
+        let s = Store::mount(SimFlash::new(), NoData);
+        let rec = ferrite_core::beaconlog::encode(ferrite_core::beaconlog::EPOCH_S * 1000 + 5000, 231_290_000, 1_133_200_000).unwrap();
+        assert!(s.beacon_log_submit(rec));
+        assert_eq!(s.beacon.len(), 1);
+        assert_eq!(u64::from_le_bytes(s.beacon.read(&s.f, 0).unwrap()), rec);
+        block(s.wipe()).unwrap();
+        assert_eq!(s.beacon.len(), 0);
+        assert!(s.beacon_log_submit(rec));
+        assert_eq!(s.beacon.len(), 1);
+    }
+
+    /// BEACON_LOG clear op: erases the sectors and forgets the ring; appends go on from the start and read back.
+    #[test]
+    fn beacon_log_clear_op() {
+        let s = Store::mount(SimFlash::new(), NoData);
+        let rec = |slot: u64| ferrite_core::beaconlog::encode(ferrite_core::beaconlog::EPOCH_S * 1000 + slot * 5000, 231_290_000, 1_133_200_000).unwrap();
+        for k in 1..=3 {
+            assert!(s.beacon_log_submit(rec(k)));
+        }
+        assert_eq!(s.beacon_logs(), 3);
+        assert!(!s.f.blank(BEACON_LOG.start, SECTOR).unwrap());
+        block(s.perform(Op::ClearBeaconLog)).unwrap();
+        assert_eq!(s.beacon_logs(), 0);
+        assert!(s.f.blank(BEACON_LOG.start, SECTOR).unwrap());
+        assert!(s.beacon_log_submit(rec(4)));
+        assert_eq!(s.beacon_logs(), 1);
+        assert_eq!(s.beacon_log(0), Some(rec(4)));
+    }
+
+    /// The old terminal template part in the beacon region (before BEACON_LOG) is erased on mount, not read as
+    /// beacon records; the ring then starts empty and takes new records.
+    #[test]
+    fn beacon_log_erases_the_old_terminal_template() {
+        let mut sf = SimFlash::new();
+        let at = SimFlash::place(BEACON_LOG.start).unwrap();
+        sf.mem[at..at + 4].copy_from_slice(b"FVTP");
+        sf.mem[at + SECTOR as usize..at + SECTOR as usize + 4].copy_from_slice(b"FVTP");
+        let s = Store::mount(sf, NoData);
+        assert_eq!(s.beacon_logs(), 0);
+        assert!(s.f.blank(BEACON_LOG.start, SECTOR).unwrap());
+        let rec = ferrite_core::beaconlog::encode(ferrite_core::beaconlog::EPOCH_S * 1000 + 5000, 231_290_000, 1_133_200_000).unwrap();
+        assert!(s.beacon_log_submit(rec));
+        assert_eq!(s.beacon_log(0), Some(rec));
+    }
+
+    /// CHANUTF: a name-pool record written as a chunk reads back through its pointer; the mark hides it and
+    /// clearing the mark restores it.
+    #[test]
+    fn name_pool_and_mark_read_back() {
+        let s = Store::mount(SimFlash::new(), NoData);
+        let mut rec = vec![0u8; 24];
+        rec[0..4].copy_from_slice(b"NAR1");
+        rec[4] = 1;
+        rec[6..8].copy_from_slice(&24u16.to_le_bytes());
+        rec[8..10].copy_from_slice(&1u16.to_le_bytes());
+        rec[10..12].copy_from_slice(&1u16.to_le_bytes());
+        rec[12..14].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rec[16..22].copy_from_slice(&[7, 0, 26, 22, 12, 0]);
+        rec[22] = b'A';
+        let crc = ferrite_core::link::crc16(&rec);
+        rec[12..14].copy_from_slice(&crc.to_le_bytes());
+        let mut chunk = vec![0u8; 32];
+        chunk[0..4].copy_from_slice(b"FNP1");
+        chunk[4] = 1;
+        chunk[5] = 32;
+        let cap = (ferrite_core::layout::NAME_POOL.end - ferrite_core::layout::NAME_POOL.start) as u32;
+        chunk[8..12].copy_from_slice(&cap.to_le_bytes());
+        let hc = ferrite_core::link::crc16(&chunk[..28]);
+        chunk[28..30].copy_from_slice(&hc.to_le_bytes());
+        chunk.extend_from_slice(&rec);
+        assert!(s.name_pool_write(0, &chunk));
+        let r = ferrite_core::name::NameRef { off: 32, raw_len: 1, glyphs: 1, flags: 0, crc };
+        assert!(s.name_valid(&r));
+        let mut g = ferrite_core::name::GlyphRef::default();
+        assert!(s.name_glyph(&r, 0, &mut g));
+        assert_eq!(g.id, 7);
+        // READ_MANY of the pool reads the same chunk back.
+        let mut read = [0u8; 32];
+        assert!(s.name_chunk_read(0, 0, &mut read));
+        assert_eq!(read[..32], chunk[..32]);
+        assert!(!s.name_chunk_read(0, 1000, &mut read), "past the pool");
+        // A bad CRC or a pointer into erased pool gives no name.
+        let mut bad = r;
+        bad.crc ^= 1;
+        assert!(!s.name_valid(&bad));
+        let gone = ferrite_core::name::NameRef { off: 0x10_0000, ..r };
+        assert!(!s.name_valid(&gone));
+        // The glyph pack: one FFP1 glyph with 26 px 2×1 mask; the other sizes are absent and draw `?`.
+        let mut pack = vec![0u8; 65];
+        pack[0..4].copy_from_slice(b"FFP1");
+        pack[4] = 1;
+        pack[6..8].copy_from_slice(&1u16.to_le_bytes());
+        pack[8..12].copy_from_slice(&32u32.to_le_bytes());
+        pack[12..16].copy_from_slice(&64u32.to_le_bytes());
+        pack[16..20].copy_from_slice(&1u32.to_le_bytes());
+        pack[32..34].copy_from_slice(&7u16.to_le_bytes());
+        pack[35] = 2;
+        pack[36] = 1;
+        pack[64] = 0x41; // two pixels of 15
+        let pc = ferrite_core::link::crc16(&pack[..28]);
+        pack[28..30].copy_from_slice(&pc.to_le_bytes());
+        assert!(s.font_pack_write(0, &pack));
+        let mut gb = ferrite_core::name::GlyphBuf::new();
+        assert!(s.glyph(7, ferrite_core::name::SIZE_26, &mut gb));
+        assert_eq!((gb.w, gb.h, gb.len, gb.bits[0]), (2, 1, 1, 0x41));
+        assert!(!s.glyph(8, ferrite_core::name::SIZE_26, &mut gb), "missing glyph");
+        assert!(!s.glyph(7, ferrite_core::name::SIZE_22, &mut gb), "no 22 px mask");
+        let mut chunk_out = [0u8; 65];
+        assert!(s.name_chunk_read(1, 0, &mut chunk_out));
+        assert_eq!(chunk_out, pack[..65]);
+        // The mark, as `READ` of what 22 gives it: bytes set, then zeroed.
+        let mut mark = [0u8; 16];
+        mark[0..4].copy_from_slice(b"FNM1");
+        mark[4] = 1;
+        let mc = ferrite_core::link::crc16(&mark[..14]);
+        mark[14..16].copy_from_slice(&mc.to_le_bytes());
+        assert!(s.name_mark_write(&mark));
+        assert!(!s.name_valid(&r), "the mark hides pooled names");
+        let mut seen = [0u8; 16];
+        assert!(s.name_mark_read(&mut seen));
+        assert_eq!(seen, mark);
+        assert!(s.name_mark_write(&[0u8; 16]));
+        assert!(s.name_valid(&r), "clearing the mark brings them back");
+        assert!(s.name_mark_read(&mut seen));
+        assert_eq!(seen, [0u8; 16]);
+
+        // CHANUTF-13: erasing just the channels keeps the pool, glyph pack and mark; a full wipe clears them.
+        s.apply(ChanWrite::EraseAll);
+        assert!(s.name_valid(&r), "EraseAll leaves the name pool in place");
+        assert!(s.glyph(7, ferrite_core::name::SIZE_26, &mut gb), "and the glyph pack");
+        assert!(s.request(Op::Wipe));
+        assert!(!s.name_valid(&r), "wipe erases the pool");
+        assert!(s.name_mark_read(&mut seen));
+        assert_eq!(seen, [0xFFu8; 16], "wipe erases the mark");
+        let mut after = [0u8; 65];
+        assert!(s.name_chunk_read(1, 0, &mut after));
+        assert!(after.iter().all(|&b| b == 0xFF), "wipe erases the glyph pack");
+    }
+
+    /// A completed FT8 QSO must land in the flash log the Records page reads. `accepts` used to skip
+    /// `Op::PutFtxQso`, so the radio handed it to `RadioData`, which refused it, and the page stayed empty.
+    #[test]
+    fn ftx_qso_request_reaches_flash() {
+        use ferrite_core::ftx_qso::{FtxQso, StrBuf};
+        let s = FlashStore::mount(SimFlash::new(), ferrite_app::radio_data::RadioData::default());
+        s.set_deferred(true); // the radio queues; the Storage task writes
+        let q = FtxQso {
+            start_time: 1_700_000_000,
+            end_time: 1_700_000_045,
+            my_call: StrBuf::from_bytes(b"BG7NZL"),
+            peer_call: StrBuf::from_bytes(b"K1ABC"),
+            stage: 5,
+            complete: true,
+            rst_sent: -8,
+            rst_rcvd: -12,
+            my_grid: *b"OL63",
+            peer_grid: *b"FN42",
+            tx_freq_hz: 14_074_000 + 1_500,
+            tx_offset_hz: 1500,
+            rx_carrier_hz: 14_074_000,
+            rx_offset_hz: 1420,
+            proto: ferrite_core::msg::FtxProto::Ft8,
+            prop: ferrite_core::ftx_qso::FtxProp::Terrestrial,
+            submode: 0,
+        };
+        assert!(s.request(Op::PutFtxQso(q)), "store must queue the QSO");
+        let j = s.next_job().expect("queued write");
+        assert!(block(s.run(j)));
+        assert!(s.next_job().is_none());
+        assert_eq!(Data::ftx_qsos(&s), 1);
+        let got = Data::ftx_qso(&s, 0).unwrap();
+        assert_eq!(got.peer_call.as_bytes(), b"K1ABC");
+        assert!(got.complete);
+        assert_eq!(got.stage, 5);
+    }
+
     /// APRS-17.2: the KISS card's counts reach the screens through the store (they stayed 0 on the radio while the
     /// store didn't pass them on: fix-batch, black, Oct 22).
     #[test]
@@ -2863,7 +3742,9 @@ mod tests {
         comment[..7].copy_from_slice(b"On foot");
         let mut custom = [0u8; ferrite_app::aprs::CUSTOM_LEN];
         custom[..7].copy_from_slice(b"WIDE2-2");
-        AprsCfg { f5k: 28_878, beacon: 3, power: 1, path: ferrite_app::aprs::PATH_CUSTOM, digi: 0x23, after_voice: true, custom, ssid: 9, fx25: 32, sound: 3, symbol: 4, txdelay: 45, tx_level: 2, comment, ambiguity: 3, mic_e: 5, telemetry: true, text_every: 2, reply: 0x21, reply_to: *b"VE7*\0\0\0\0\0", reply_text: reply_text(), retries: 1 }
+        let mut sat_custom = [0u8; ferrite_app::aprs::CUSTOM_LEN];
+        sat_custom[..6].copy_from_slice(b"APRSAT");
+        AprsCfg { f5k: 28_878, beacon: 3, power: 1, path: ferrite_app::aprs::PATH_CUSTOM, digi: 0x23, after_voice: true, custom, ssid: 9, fx25: 32, sound: 3, symbol: 4, txdelay: 45, tx_level: 2, comment, ambiguity: 3, mic_e: 5, telemetry: true, text_every: 2, reply: 0x21, reply_to: *b"VE7*\0\0\0\0\0", reply_text: reply_text(), retries: 1, sat_id: 25_544, sat_down: 14_582_500, sat_up: 14_582_500, sat_path: ferrite_app::aprs::PATH_CUSTOM, sat_custom }
     }
 
     fn reply_text() -> [u8; ferrite_app::aprs::REPLY_TEXT_LEN] {
@@ -2900,7 +3781,7 @@ mod tests {
         assert_eq!(p.len(), APRS_PAYLOAD);
         assert!(mounted_with(&p) == full, "a whole record reads back");
         let d = AprsCfg::DEFAULT;
-        for len in [APRS_MORE, APRS_PATH, APRS_FX25, APRS_SOUND, APRS_SYMBOL, APRS_COMMENT, APRS_MIC_E, APRS_REPLY, APRS_RETRIES] {
+        for len in [APRS_MORE, APRS_PATH, APRS_FX25, APRS_SOUND, APRS_SYMBOL, APRS_COMMENT, APRS_MIC_E, APRS_REPLY, APRS_RETRIES, APRS_RETRIES_REC] {
             let c = mounted_with(&p[..len]);
             let pick = |kept: bool, f: &dyn Fn(&AprsCfg) -> u32| if kept { f(&full) } else { f(&d) };
             assert_eq!((c.f5k, c.beacon, c.power), (full.f5k, full.beacon, full.power), "{len}: the first settings");
@@ -2918,8 +3799,20 @@ mod tests {
             assert_eq!(c.mic_e as u32, pick(len >= APRS_REPLY, &|x| x.mic_e as u32), "{len}: Mic-E");
             let reply = if len >= APRS_RETRIES { (full.reply, full.reply_to, full.reply_text) } else { (d.reply, d.reply_to, d.reply_text) };
             assert!((c.reply, c.reply_to, c.reply_text) == reply, "{len}: auto reply (APRS-57)");
-            assert_eq!(c.retries, d.retries, "{len}: message retries (APRS-13.6): the default, 4");
+            assert_eq!(c.retries as u32, pick(len >= APRS_RETRIES_REC, &|x| x.retries as u32), "{len}: message retries (APRS-13.6)");
+            assert_eq!((c.sat_id, c.sat_down, c.sat_up, c.sat_path), (d.sat_id, d.sat_down, d.sat_up, d.sat_path), "{len}: satellite binding defaults");
+            assert!(c.sat_custom == d.sat_custom, "{len}: satellite custom path default");
         }
+    }
+
+    /// A 70 cm simplex APRS binding (437.550 MHz) is kept when the record is read back from flash.
+    #[test]
+    fn a_70_cm_satellite_binding_reads_back() {
+        let mut cfg = full_cfg();
+        cfg.sat_down = 43_755_000;
+        cfg.sat_up = 43_755_000;
+        let p = aprs_payload(cfg);
+        assert!(mounted_with(&p) == cfg, "70 cm satellite binding reads back");
     }
 
     /// A record whose later bytes are out of range (a damaged record, or a value a newer build added) reads each of
@@ -2939,6 +3832,11 @@ mod tests {
         p[APRS_AMBIG] = 5;
         p[APRS_MIC_E] = 200;
         p[APRS_RETRIES] = 9; // APRS-13.6: 0-4 only
+        p[APRS_SAT_ID..APRS_SAT_ID + 4].copy_from_slice(&1234u32.to_le_bytes());
+        p[APRS_SAT_DOWN..APRS_SAT_DOWN + 4].copy_from_slice(&10u32.to_le_bytes()); // out of satellite bands
+        p[APRS_SAT_UP..APRS_SAT_UP + 4].copy_from_slice(&20u32.to_le_bytes()); // and unequal
+        p[APRS_SAT_PATH] = 200;
+        p[APRS_SAT_CUSTOM..APRS_SAT_CUSTOM + 3].copy_from_slice(b"!!!");
         let c = mounted_with(&p);
         let d = AprsCfg::DEFAULT;
         assert_eq!((c.f5k, c.beacon, c.power), (28_878, 3, 2));
@@ -2946,6 +3844,8 @@ mod tests {
         assert!(c.custom == d.custom && c.comment == d.comment);
         assert_eq!((c.fx25, c.sound, c.symbol, c.txdelay, c.tx_level, c.ambiguity, c.mic_e), (d.fx25, d.sound, d.symbol, d.txdelay, d.tx_level, 0, d.mic_e));
         assert_eq!(c.retries, d.retries, "message retries out of range: the default");
+        assert_eq!((c.sat_id, c.sat_down, c.sat_up, c.sat_path), (d.sat_id, d.sat_down, d.sat_up, d.sat_path), "satellite binding out of range: the defaults");
+        assert!(c.sat_custom == d.sat_custom, "satellite custom path out of range: none");
     }
 
     /// Zone names count from 1: "Zone 1", "Zone 10", "Zone 100", "Zone 512".
@@ -2956,6 +3856,40 @@ mod tests {
             zone_name(&mut b, z);
             assert_eq!(b.as_bytes(), want);
         }
+    }
+
+    /// Decision 542: China's default presets follow New Zealand's 2 m span (144-148, narrow/NFM) and keep
+    /// 70 cm at 430-440; wide 70 cm and the European and North American presets are unchanged.
+    #[test]
+    fn china_default_presets() {
+        let presets: Vec<RangePreset> = default_presets(Region::China).collect();
+        let find = |name: &[u8]| presets.iter().find(|p| p.name.as_bytes() == name).copied().unwrap_or_else(|| panic!("no preset {}", String::from_utf8_lossy(name)));
+        let two = find(b"2 m");
+        assert_eq!((two.start, two.end), (mhz(144), mhz(148)));
+        assert!(two.narrow, "2 m stays narrow in the tuple");
+        let mut two_nfm = two;
+        two_nfm.fold_bw();
+        assert_eq!((two_nfm.mode, two_nfm.narrow), (1, true), "FM + narrow reads as NFM");
+        let seventy = find(b"70 cm");
+        assert_eq!((seventy.start, seventy.end), (mhz(430), mhz(440)));
+        assert!(seventy.narrow);
+        let mut seventy_nfm = seventy;
+        seventy_nfm.fold_bw();
+        assert_eq!((seventy_nfm.mode, seventy_nfm.narrow), (1, true));
+        assert!(!presets.iter().any(|p| p.name.as_bytes() == b"PMR446"));
+
+        for r in [Region::Us, Region::Canada, Region::Australia] {
+            let p: Vec<RangePreset> = default_presets(r).collect();
+            let seventy = p.iter().find(|p| p.name.as_bytes() == b"70 cm").unwrap();
+            assert_eq!((seventy.start, seventy.end), (mhz(420), mhz(450)), "{r:?}");
+        }
+        let nz: Vec<RangePreset> = default_presets(Region::NewZealand).collect();
+        let nz70 = nz.iter().find(|p| p.name.as_bytes() == b"70 cm").unwrap();
+        assert_eq!((nz70.start, nz70.end), (mhz(430), mhz(440)));
+        let eu: Vec<RangePreset> = default_presets(Region::Europe).collect();
+        let eu2 = eu.iter().find(|p| p.name.as_bytes() == b"2 m").unwrap();
+        assert_eq!((eu2.start, eu2.end), (mhz(144), mhz(146)));
+        assert!(eu.iter().any(|p| p.name.as_bytes() == b"PMR446"));
     }
 
     /// Settings that outgrow the save buffer are refused whole rather than written in part.

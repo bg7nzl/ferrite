@@ -4,7 +4,7 @@
 //! module only does what it is told. [`Bk4829::tx_on`] keys the chip on the frequency already set;
 //! [`Bk4829::tx_off`] takes it out of transmit (receive is the next tune's).
 
-use crate::{dcs_codeword, int, reg, tone_word, Bk4829, Bus, Fsk};
+use crate::{dcs_codeword, int, reg, tone_word, Bk4829, Bus, Fsk, VernierCache, VernierTune};
 
 /// REG_30 values stock uses for transmit: VCO calibration, PLL, PA gain, transmit DSP, with the microphone ADC
 /// (voice) or with the AF DAC (tones and data, microphone off).
@@ -69,11 +69,50 @@ impl<B: Bus> Bk4829<B> {
         self.write(reg::POWER, if src == Source::Mic { POWER_TX_MIC } else { POWER_TX_TONE });
     }
 
+    /// The modulation source switched on a chip already keyed (by [`Bk4829::tx_on`]): REG_30 straight from one
+    /// transmit value to the other, 0xC1FE (the microphone) or 0xC3FA (the generators and the modem). Stock's mode
+    /// set (0x0801E5CC) steps through 0x0200 or 0, about 50 us, for this too; Ferrite doesn't (ferrite#354): that
+    /// step drops the chip's VCO, PLL and PA drive out of transmit for 50 us and recalibrates the VCO while the
+    /// external PA is still biased for full power, and on UHF High an end tone through it shut a radio off at the
+    /// unkey. Bit 15 (VCO calibration) is set in both values: no 0-to-1 edge, so no new calibration.
+    pub fn tx_source(&mut self, src: Source) {
+        self.write(reg::POWER, if src == Source::Mic { POWER_TX_MIC } else { POWER_TX_TONE });
+    }
+
     /// The start of stock's TX set-up (0x0801E5EA): REG_30 = 0, then about 50 us, before the frequency and the
     /// rest are written.
     pub fn tx_start(&mut self) {
         self.write(reg::POWER, 0);
         self.bus.delay_us(TX_ON_GAP_US);
+    }
+
+    /// Re-latch `REG_38` / `REG_39` / `REG_3B` while already keyed by pulsing `REG_30` through 0 and back to its
+    /// active word (recalibrating the VCO). Does nothing when `REG_30` is 0.
+    pub fn tx_relock(&mut self) {
+        let p = self.read(reg::POWER);
+        if p != 0 {
+            self.write(reg::POWER, 0);
+            self.write(reg::POWER, p);
+        }
+    }
+
+    /// Re-latch `REG_38` / `REG_39` / `REG_3B` while already keyed by pulsing only `REG_30`'s bit 15 (the VCO
+    /// calibration trigger) through 0 and back, leaving every other bit as it is: the other blocks stay powered
+    /// across the latch. Experiment A of `ft8tx-eval/TEST_PLAN.md`. Does nothing when `REG_30` is 0.
+    pub fn tx_relock_bit15(&mut self) {
+        let p = self.read(reg::POWER);
+        if p != 0 {
+            self.write(reg::POWER, p & !0x8000);
+            self.write(reg::POWER, p);
+        }
+    }
+
+    /// Step to `mhz` (millihertz) while keyed: resolves and writes `REG_38`, `REG_39` and `REG_3B` via `cache`,
+    /// then pulses `REG_30` ([`Bk4829::tx_relock`]) so the PLL locks to the new frequency.
+    pub fn tx_set_freq_mhz(&mut self, mhz: u64, base_3b: u16, cache: &mut VernierCache) -> VernierTune {
+        let t = self.set_freq_mhz(mhz, base_3b, cache);
+        self.tx_relock();
+        t
     }
 
     /// Out of transmit as stock's unkey leaves it (0x0801D224, TX audit F4): PA control off, then REG_30 = 0. The
@@ -162,7 +201,7 @@ impl<B: Bus> Bk4829<B> {
         self.write(reg::TONE, t);
     }
 
-    /// A single tone at [`TONE_TX_GAIN`] (`hz` 0: tones off). While keyed, switch with [`Bk4829::tx_on`] to
+    /// A single tone at [`TONE_TX_GAIN`] (`hz` 0: tones off). While keyed, switch with [`Bk4829::tx_source`] to
     /// [`Source::Tones`] first, as stock moves REG_30 to its mode 4 for any internal tone.
     pub fn tone_tx(&mut self, hz: u32) {
         if hz == 0 {

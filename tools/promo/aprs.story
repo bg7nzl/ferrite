@@ -82,14 +82,14 @@ packet_at: 8.6
 ---
 title: FX.25, both ways
 layout: left
-left: Forward error correction around each packet, so one with a few bad bits still decodes. Ferrite hears FX.25 beside plain AX.25 and sends its own packets with it: on by default, 16 check bytes (0 5 9 5).
+left: Forward error correction around each packet, so one with a few bad bits still decodes. Ferrite hears FX.25 beside plain AX.25 and sends its own packets with it: on by default, 16 check bytes (0 5 9 3).
 right: Radios without FX.25 still decode them as plain packets. A station's page says when it came as FX.25, and how many bytes were fixed. || APRS without compromise: error correction usually left to a PC TNC, built into the radio.
 # All four of the simulator's live stations heard (the second, VA3MBK-9, comes as FX.25: sample/aprs.rs), so it is
 # third in the heard list.
 setup: home; wait 15s
 script:
   wait 600ms
-  menu 0 5 9 5
+  menu 0 5 9 3
   wait 700ms
   knob 1
   wait 700ms

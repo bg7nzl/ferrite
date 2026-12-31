@@ -1,4 +1,4 @@
-//! APRS over the link and its events, against the sample store: what Ferrite Console's APRS section and Live View
+//! APRS over the link and its events, against the sample store: what Ferrite Console's APRS section and events
 //! see.
 
 use super::*;
@@ -6,7 +6,6 @@ use crate::data::Data;
 use crate::sample::Sample;
 use ferrite_core::link::what;
 use ferrite_core::keys::Key;
-use ferrite_core::liveview::{self, Lines};
 use std::vec::Vec;
 
 struct Wire(Vec<u8>);
@@ -20,12 +19,11 @@ impl Sink for Wire {
     }
 }
 
-/// A PC on a session, with the Live View's tracker the ports would give it.
+/// A PC on a session.
 struct Pc {
     app: App,
     st: Sample,
     link: Session,
-    ui: Track,
     now: u32,
     seq: u8,
     dev: Device,
@@ -34,10 +32,10 @@ struct Pc {
 
 impl Pc {
     fn new(trusted: bool) -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         let dev = Device { tx_built: true, ..Device::default() };
-        Pc { app, st: Sample::new(), link: Session::new(trusted), ui: Track::new(), now: 1000, seq: 0, dev, live: LiveAll::default() }
+        Pc { app, st: Sample::new(), link: Session::new(trusted), now: 1000, seq: 0, dev, live: LiveAll::default() }
     }
 
     fn ask(&mut self, ty: u8, payload: &[u8]) -> (u8, Vec<u8>) {
@@ -45,12 +43,12 @@ impl Pc {
         let mut w = [0u8; MAX_WIRE];
         let n = wire::build(ty, self.seq, payload, &mut w).unwrap();
         for &c in &w[..n] {
-            self.link.feed(c, self.now);
+            self.link.feed(c, self.now, if c == 0 { Some(0) } else { None });
         }
         let mut out = Wire(Vec::new());
         for _ in 0..4 {
             self.now += 10;
-            self.link.poll(&mut self.app, &self.st, &self.dev, &self.live, self.now, &mut out);
+            self.link.poll(&mut self.app, &self.st, &self.dev, &self.live, self.now, &|| 0, &mut out);
             while let Some(wr) = self.app.pop_write() {
                 self.st.apply(wr);
             }
@@ -70,7 +68,7 @@ impl Pc {
         let end = self.now + ms;
         while self.now < end {
             self.now += 50;
-            self.link.events(&mut self.app, &self.st, &self.dev, &self.live, self.now, Some(&mut self.ui), &mut out);
+            self.link.events(&mut self.app, &self.st, &self.dev, &self.live, self.now, &mut out);
         }
         out.0
             .split(|&b| b == 0)
@@ -87,7 +85,7 @@ impl Pc {
     /// A second of the sample's APRS traffic (APRS mode on).
     fn aprs_second(&mut self) {
         self.now += 1000;
-        self.st.aprs_tick(self.now / 1000, true, true);
+        self.st.aprs_tick(self.now / 1000, true, true, self.app.beacon_fix(self.st.fix()));
     }
 
     fn aprs_rec(&mut self) -> Vec<u8> {
@@ -179,9 +177,9 @@ fn aprs_settings_record() {
     b[t] = 4;
     assert_eq!(pc.aprs_write(&b).0, Status::Invalid as u8, "text rate past every 8th");
     b[t] = 2;
-    // APRS-13.6 (0.9.6): message retries, the record's last byte; a record without it (0.9.5's Console) keeps them
+    // APRS-13.6 (0.9.6): message retries, before the satellite binding; a record without it (0.9.5's Console) keeps them
     let r = crate::link::APRS_RETRIES_AT;
-    assert_eq!((r, b.len()), (t + 1, r + 1));
+    assert_eq!((r, b.len()), (t + 1, crate::link::APRS_REC));
     assert_eq!(b[r], crate::aprs::RETRIES_DEFAULT, "four by default");
     b[r] = 0; // off: sent once
     assert_eq!(pc.aprs_write(&b).0, 0);
@@ -192,6 +190,153 @@ fn aprs_settings_record() {
     assert_eq!((pc.app.aprs_cfg().text_every, pc.app.aprs_cfg().retries), (1, 0), "its text rate taken, the retries kept");
     b[r] = 5;
     assert_eq!(pc.aprs_write(&b).0, Status::Invalid as u8, "retries past 4");
+}
+
+/// LINK-43: the satellite binding at the record's end (0 5 4 4 - 0 5 4 6): read and written, old lengths read
+/// the defaults (Off, 0/0, ARISS, no custom), bad values refused without changing anything, and Off clears the
+/// frequency snapshot.
+#[test]
+fn aprs_record_carries_sat_binding() {
+    let mut pc = Pc::new(true);
+    let (id_at, down_at, up_at, path_at, custom_at) = (super::APRS_SAT_ID, super::APRS_SAT_DOWN, super::APRS_SAT_UP, super::APRS_SAT_PATH, super::APRS_SAT_CUSTOM);
+    assert_eq!((id_at, down_at, up_at, path_at, custom_at, APRS_REC), (129, 133, 137, 141, 142, 158));
+    assert_eq!(
+        (crate::link::APRS_REC, crate::link::APRS_SAT_ID, crate::link::APRS_SAT_DOWN, crate::link::APRS_SAT_UP, crate::link::APRS_SAT_PATH, crate::link::APRS_SAT_CUSTOM),
+        (158, 129, 133, 137, 141, 142)
+    );
+    let rec = pc.aprs_rec();
+    assert_eq!(rec.len(), APRS_REC);
+    assert_eq!(&rec[id_at..path_at], &[0u8; 12], "off, no snapshot");
+    assert_eq!(rec[path_at], crate::aprs::PATH_SAT_DEFAULT, "ARISS by default");
+    assert!(rec[custom_at..].iter().all(|&b| b == 0), "no sat custom path by default");
+    // ISS (NORAD 25544) on 145.825 MHz (14_582_500 in 10 Hz), sat path custom
+    let mut bound = rec.clone();
+    bound[id_at..down_at].copy_from_slice(&25_544u32.to_le_bytes());
+    bound[down_at..up_at].copy_from_slice(&14_582_500u32.to_le_bytes());
+    bound[up_at..path_at].copy_from_slice(&14_582_500u32.to_le_bytes());
+    bound[path_at] = crate::aprs::PATH_CUSTOM;
+    bound[custom_at..custom_at + 7].copy_from_slice(b"WIDE2-2");
+    assert_eq!(pc.aprs_write(&bound).0, 0);
+    let c = pc.app.aprs_cfg();
+    assert!(c.sat_bound());
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up, c.sat_path), (25_544, 14_582_500, 14_582_500, crate::aprs::PATH_CUSTOM));
+    assert_eq!(&c.sat_custom[..7], b"WIDE2-2");
+    assert_eq!(pc.aprs_rec(), bound, "read back as written");
+    // Seven kinds of bad satellite fields are refused and change nothing.
+    let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+    let mut b = bound.clone();
+    b[path_at] = crate::aprs::PATHS.len() as u8;
+    cases.push((b, "sat path"));
+    let mut b = bound.clone();
+    b[path_at] = crate::aprs::PATH_CUSTOM;
+    b[custom_at..].fill(0);
+    cases.push((b, "sat custom path"));
+    let mut b = bound.clone();
+    b[path_at] = crate::aprs::PATH_SAT_DEFAULT;
+    b[custom_at..custom_at + 3].copy_from_slice(b"!!!");
+    cases.push((b, "sat custom path"));
+    let mut b = bound.clone();
+    b[custom_at..custom_at + 7].copy_from_slice(b"WIDE2-2");
+    b[custom_at + 8] = b'X';
+    cases.push((b, "zero-padded"));
+    let mut b = bound.clone();
+    b[down_at..up_at].copy_from_slice(&14_300_000u32.to_le_bytes());
+    b[up_at..path_at].copy_from_slice(&14_300_000u32.to_le_bytes());
+    cases.push((b, "satellite frequency"));
+    let mut b = bound.clone();
+    b[down_at..up_at].copy_from_slice(&14_800_010u32.to_le_bytes());
+    b[up_at..path_at].copy_from_slice(&14_800_010u32.to_le_bytes());
+    cases.push((b, "satellite frequency"));
+    let mut b = bound.clone();
+    b[up_at..path_at].copy_from_slice(&14_582_000u32.to_le_bytes());
+    cases.push((b, "must match"));
+    for (b, why) in cases {
+        let (s, text) = pc.aprs_write(&b);
+        assert_eq!(s, Status::Invalid as u8, "{why}");
+        assert!(core::str::from_utf8(&text).unwrap().contains(why), "{why}: {text:?}");
+        assert_eq!(pc.aprs_rec(), bound, "unchanged after {why}");
+    }
+    // Off zeroes any stale snapshot, keeping the path settings.
+    let mut off = bound.clone();
+    off[id_at..down_at].fill(0);
+    assert_eq!(pc.aprs_write(&off).0, 0);
+    let c = pc.app.aprs_cfg();
+    assert!(!c.sat_bound());
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (0, 0, 0), "snapshot cleared when Off");
+    assert_eq!((c.sat_path, &c.sat_custom[..7]), (crate::aprs::PATH_CUSTOM, &b"WIDE2-2"[..]));
+    let read = pc.aprs_rec();
+    assert_eq!(&read[id_at..path_at], &[0u8; 12], "snapshot not kept");
+    // Old lengths (0.9.6's 129 bytes and each record before it) read the satellite fields as defaults.
+    let old = [super::APRS_RETRIES_REC, crate::link::APRS_RETRIES_AT, crate::link::APRS_TEXT_AT, crate::link::APRS_REPLY_AT, super::APRS_V1, super::APRS_V1 - 1];
+    for len in old {
+        assert_eq!(pc.aprs_write(&bound).0, 0, "bound before len {len}");
+        assert_eq!(pc.aprs_write(&bound[..len]).0, 0, "old length {len}");
+        let c = pc.app.aprs_cfg();
+        assert_eq!((c.sat_id, c.sat_down, c.sat_up, c.sat_path), (0, 0, 0, crate::aprs::PATH_SAT_DEFAULT), "len {len}: binding defaults");
+        assert!(c.sat_custom.iter().all(|&b| b == 0), "len {len}: no sat custom path");
+        let read = pc.aprs_rec();
+        assert_eq!(read.len(), APRS_REC);
+        assert_eq!(&read[id_at..path_at], &[0u8; 12], "len {len}: off");
+        assert_eq!(read[path_at], crate::aprs::PATH_SAT_DEFAULT, "len {len}: ARISS");
+        assert!(read[custom_at..].iter().all(|&b| b == 0), "len {len}: no custom");
+    }
+}
+
+/// LINK-43: a 70 cm simplex APRS binding (437.550 MHz) passes the record's checks and reads back as written.
+#[test]
+fn aprs_record_accepts_70_cm_satellite_binding() {
+    let mut pc = Pc::new(true);
+    let (id_at, down_at, up_at, path_at) = (super::APRS_SAT_ID, super::APRS_SAT_DOWN, super::APRS_SAT_UP, super::APRS_SAT_PATH);
+    let mut rec = pc.aprs_rec();
+    rec[id_at..down_at].copy_from_slice(&25_544u32.to_le_bytes());
+    rec[down_at..up_at].copy_from_slice(&43_755_000u32.to_le_bytes());
+    rec[up_at..path_at].copy_from_slice(&43_755_000u32.to_le_bytes());
+    assert_eq!(pc.aprs_write(&rec).0, 0);
+    let c = pc.app.aprs_cfg();
+    assert!(c.sat_bound());
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (25_544, 43_755_000, 43_755_000));
+    assert_eq!(pc.aprs_rec(), rec, "70 cm binding read back as written");
+}
+
+/// LINK-43: the satellite binding accepts both ends of the 70 cm and 2 m satellite bands (430.000000, 440.000000,
+/// 144.000000, 148.000000 MHz) and refuses just past either end without changing the binding.
+#[test]
+fn aprs_record_satellite_binding_endpoints() {
+    let mut pc = Pc::new(true);
+    let (id_at, down_at, up_at, path_at) = (super::APRS_SAT_ID, super::APRS_SAT_DOWN, super::APRS_SAT_UP, super::APRS_SAT_PATH);
+    let base = pc.aprs_rec();
+    let tryrec = |pc: &mut Pc, f: u32| -> (u8, Vec<u8>) {
+        let mut rec = base.clone();
+        rec[id_at..down_at].copy_from_slice(&25_544u32.to_le_bytes());
+        rec[down_at..up_at].copy_from_slice(&f.to_le_bytes());
+        rec[up_at..path_at].copy_from_slice(&f.to_le_bytes());
+        pc.aprs_write(&rec)
+    };
+    let cases = [
+        (43_000_000u32, true),
+        (44_000_000, true),
+        (42_999_999, false),
+        (44_000_001, false),
+        (14_400_000, true),
+        (14_800_000, true),
+        (14_399_999, false),
+        (14_800_001, false),
+    ];
+    let mut prev = 0u32;
+    for (f, ok) in cases {
+        let (s, text) = tryrec(&mut pc, f);
+        let c = pc.app.aprs_cfg();
+        if ok {
+            assert_eq!(s, 0, "{f} accepted: {text:?}");
+            assert_eq!((c.sat_id, c.sat_down, c.sat_up), (25_544, f, f), "{f} kept");
+            prev = f;
+        } else {
+            assert_eq!(s, Status::Invalid as u8, "{f} refused");
+            let why = core::str::from_utf8(&text).unwrap();
+            assert!(why.contains("satellite frequency"), "{f}: {why:?}");
+            assert_eq!((c.sat_id, c.sat_down, c.sat_up), (25_544, prev, prev), "{f} left the previous binding");
+        }
+    }
 }
 
 /// LINK-44: the heard list and the messages read in answers that hold whole records, from any index.
@@ -300,73 +445,38 @@ fn aprs_events() {
     assert_eq!(pc.ask(msg::SUBSCRIBE, &[0x40]).0, Status::BadArg as u8);
 }
 
-#[derive(Default)]
-struct Screen(Vec<Vec<u8>>, Option<u8>);
-
-impl Lines for Screen {
-    fn count(&self) -> usize {
-        self.0.len()
-    }
-    fn set_count(&mut self, n: usize) {
-        self.0.resize(n, Vec::new());
-    }
-    fn line(&self, i: usize) -> &[u8] {
-        &self.0[i]
-    }
-    fn set_line(&mut self, i: usize, t: &[u8]) {
-        self.0[i] = t.to_vec();
-    }
-}
-
-impl Screen {
-    fn take(&mut self, e: &[u8]) {
-        assert_eq!(e[0], ev::UI);
-        self.1 = Some(liveview::apply(self, &e[1..], self.1).unwrap());
-    }
-}
-
-/// The readback now, as the compact form has it.
-fn compacted(pc: &Pc) -> Vec<Vec<u8>> {
-    let mut v = Vec::new();
-    let mut l = Line::new();
-    while crate::uistate::line(&pc.app, &pc.st, &pc.dev, &pc.live, v.len() as u16, &mut l) {
-        let mut b = [0u8; 256];
-        let n = liveview::compact(l.as_bytes(), &mut b);
-        v.push(b[..n].to_vec());
-    }
-    v
-}
-
-/// LINK-47, LINK-48: subscribed to the UI, the session gets the whole compact state, then a delta when a key
-/// changes the screen (at once, not waiting for the gap), each applying exactly; the cable's rate cap holds.
+/// LINK-47, LINK-48 retired: a SUBSCRIBE asking for the UI event stream (bit 4) is refused with UnknownType (2),
+/// even alongside other bits or as a renew, and leaves the existing subscription unchanged; masks without it are
+/// answered `[mask, 1]` as ever; unknown bits stay BadArg; no UI event is ever sent while the other events still are.
 #[test]
 fn live_view_events() {
     let mut pc = Pc::new(true);
-    pc.ask(msg::SUBSCRIBE, &[ev::SUB_UI, 5]);
-    let mut scr = Screen::default();
-    for e in pc.events(200) {
-        scr.take(&e);
+    let all = ev::SUB_HEARD | ev::SUB_MSGS | ev::SUB_LOG | ev::SUB_STATE | ev::SUB_LISTS;
+    let (s, a) = pc.ask(msg::SUBSCRIBE, &[all]);
+    assert_eq!((s, a), (0, std::vec![all, DICT_VERSION]));
+    // Old consoles ask for the UI event stream: UnknownType (2), with nothing else in the answer.
+    let refused = [
+        std::vec![ev::SUB_UI],
+        std::vec![ev::SUB_UI | ev::SUB_HEARD | ev::SUB_MSGS | ev::SUB_LOG | ev::SUB_STATE],
+        std::vec![ev::SUB_UI | all],
+        std::vec![ev::SUB_UI, 5, ev::RENEW],
+    ];
+    for p in &refused {
+        let (s, a) = pc.ask(msg::SUBSCRIBE, p);
+        assert_eq!((s, a.as_slice()), (Status::UnknownType as u8, &[][..]), "{p:?}");
     }
-    assert_eq!(scr.0, compacted(&pc));
-    // nothing changes: nothing sent
-    assert!(pc.events(1000).is_empty());
-    // a key: the delta within 100 ms
+    // Nothing about the earlier subscription changed: LOG and STATE still arrive, and no UI event is ever sent,
+    // even after a key redraws the screen.
+    pc.st.log_aprs();
     pc.app.key_down(Key::Down, pc.now, &pc.st);
     pc.app.key_up(Key::Down, pc.now + 50, &pc.st);
-    pc.ask(msg::SUBSCRIBE, &[ev::SUB_UI, 5, ev::RENEW]);
-    let e = pc.events(150);
-    assert!(!e.is_empty(), "a delta after the key");
-    for e in e {
-        scr.take(&e);
-    }
-    assert_eq!(scr.0, compacted(&pc));
-    // MENU: a whole new screen, in more than one event within the cap
-    pc.app.key_down(Key::Menu, pc.now, &pc.st);
-    pc.app.key_up(Key::Menu, pc.now + 50, &pc.st);
-    for e in pc.events(1000) {
-        scr.take(&e);
-    }
-    assert_eq!(scr.0, compacted(&pc));
+    let e = pc.events(500);
+    assert!(e.iter().any(|e| e[0] == ev::LOG), "LOG still works: {e:?}");
+    assert!(e.iter().any(|e| e[0] == ev::STATE), "STATE still works: {e:?}");
+    assert!(e.iter().all(|e| e[0] != ev::UI), "no UI event is ever sent: {e:?}");
+    // An unknown bit without bit 4 is still BadArg, and an empty payload too.
+    assert_eq!(pc.ask(msg::SUBSCRIBE, &[0x40]).0, Status::BadArg as u8);
+    assert_eq!(pc.ask(msg::SUBSCRIBE, &[]).0, Status::BadArg as u8);
 }
 
 /// APRS-34, LINK-44: a rejected message reads as state 6, a value of its own (0-5 keep their meaning, so an
@@ -454,31 +564,31 @@ fn event_log_events() {
     assert_eq!((s, a[0]), (0, ev::SUB_LOG));
     assert!(pc.events(500).is_empty(), "the events logged before aren't sent");
     let top = pc.st.event_seq(0).unwrap() + 1;
-    pc.st.log_dtmf();
-    pc.st.log_dtmf();
-    pc.st.log_dtmf();
+    pc.st.log_aprs();
+    pc.st.log_aprs();
+    pc.st.log_aprs();
     let mut got = Vec::new();
     for _ in 0..4 {
         for e in pc.events(300) {
             assert_eq!(e[0], ev::LOG);
             let seq = u32::from_le_bytes(e[1..5].try_into().unwrap());
-            assert_eq!(e[9], crate::data::Src::Dtmf as u8, "the source");
+            assert_eq!(e[9], crate::data::Src::Aprs as u8, "the source");
             let (nl, at) = (e[1 + ferrite_core::link::LOG_FIXED] as usize, 2 + ferrite_core::link::LOG_FIXED);
             let tl = e[at + nl] as usize;
             got.push((seq, std::string::String::from_utf8(e[at + nl + 1..at + nl + 1 + tl].to_vec()).unwrap()));
         }
         pc.ask(msg::SUBSCRIBE, &[ev::SUB_LOG, 0, ev::RENEW]);
     }
-    let want: Vec<(u32, std::string::String)> = (0..3).map(|k| (top + k, std::format!("*7{k}#"))).collect();
+    let want: Vec<(u32, std::string::String)> = (0..3).map(|k| (top + k, std::format!("APRS {k}"))).collect();
     assert_eq!(got, want, "oldest first, each once");
     // without the bit: nothing
     pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD]);
-    pc.st.log_dtmf();
+    pc.st.log_aprs();
     assert!(pc.events(500).is_empty());
 }
 
-/// LINK-13.6 (decision 331): while the cable's session listens, its events (here a Live View drawn as the screen
-/// changes every 100 ms) stay within `RATE_CABLE_LISTEN`, so the audio keeps its share of the cable.
+/// LINK-13.6 (decision 331): while the cable's session listens, its events (here the event log and the radio state
+/// changing as the radio works) stay within `RATE_CABLE_LISTEN`, so the audio keeps its share of the cable.
 #[test]
 fn listening_slows_the_events() {
     let bytes = |listen: bool| {
@@ -486,20 +596,20 @@ fn listening_slows_the_events() {
         if listen {
             assert_eq!(pc.ask(msg::AUDIO, &[1]).0, 0);
         }
-        pc.ask(msg::SUBSCRIBE, &[ev::SUB_UI, 1, ev::TEXTS]);
+        let mask = ev::SUB_LOG | ev::SUB_STATE;
+        assert_eq!(pc.ask(msg::SUBSCRIBE, &[mask, 1]).0, 0);
         let mut out = Wire(Vec::new());
         let start = pc.now;
-        let keys = [Key::Menu, Key::Down, Key::Down, Key::Exit, Key::Up, Key::Exit];
         for i in 0..60u32 {
             if i % 20 == 19 {
-                pc.ask(msg::SUBSCRIBE, &[ev::SUB_UI, 1, ev::TEXTS | ev::RENEW]); // the PC keeps it going
+                pc.ask(msg::SUBSCRIBE, &[mask, 1, ev::RENEW]); // the PC keeps it going
             }
-            let k = keys[i as usize % keys.len()];
-            pc.app.key_down(k, pc.now, &pc.st);
-            pc.app.key_up(k, pc.now + 20, &pc.st);
+            pc.live.slots[0].squelch_open = true;
+            pc.live.slots[0].rssi = if i % 2 == 0 { -93 } else { -80 }; // slot A's part changes every 100 ms
             for _ in 0..10 {
                 pc.now += 10;
-                pc.link.events(&mut pc.app, &pc.st, &pc.dev, &pc.live, pc.now, Some(&mut pc.ui), &mut out);
+                pc.st.log_aprs(); // one more event log entry each poll
+                pc.link.events(&mut pc.app, &pc.st, &pc.dev, &pc.live, pc.now, &mut out);
             }
         }
         (out.0.len() as u32, pc.now - start)
@@ -621,4 +731,554 @@ fn phone_position_message() {
     assert_eq!(pc.ask(msg::PHONE_POS, &p[..13]).0, Status::BadArg as u8);
     p[..4].copy_from_slice(&910_000_000i32.to_le_bytes());
     assert_eq!(pc.ask(msg::PHONE_POS, &p).0, Status::Invalid as u8);
+}
+
+// ---- T4: the Link APRS gate, allowed records/settings while unavailable, and the restore event ----
+
+use core::cell::{Cell, RefCell};
+use crate::data::{Draft, Message, MsgState, Op};
+use ferrite_core::slot::SlotReason;
+
+/// A store whose APRS runtime proxies are traps: with the APRS arm unavailable no handler may read them or write
+/// the draft/send queue/beacon, while message records, settings and the phone position still work.
+struct GateStore {
+    s: Sample,
+    msgs: RefCell<Vec<Message>>,
+    call: Cell<Option<Buf<10>>>,
+    draft: Cell<Draft>,
+    cfg: Cell<AprsCfg>,
+    phone: Cell<u32>,
+    live_reads: Cell<u32>,
+    draft_reads: Cell<u32>,
+    msg_reads: Cell<u32>,
+    fix_reads: Cell<u32>,
+    draft_reqs: Cell<u32>,
+    send_reqs: Cell<u32>,
+    beacon_reqs: Cell<u32>,
+    live_reqs: Cell<u32>,
+    unqueues: Cell<u32>,
+    version: Cell<u32>,
+}
+
+impl GateStore {
+    fn new() -> Self {
+        let msg = |inbound: bool, peer: &[u8], text: &[u8], state| Message {
+            inbound,
+            peer: Buf::from(peer),
+            text: Buf::from(text),
+            ago_s: 5,
+            state,
+            to: Buf::new(),
+        };
+        GateStore {
+            s: Sample::new(),
+            msgs: RefCell::new(std::vec![msg(false, b"VE3XYZ", b"Out", MsgState::Pending), msg(true, b"VE3KPW-9", b"Hi", MsgState::Unread)]),
+            call: Cell::new(Some(Buf::from(&b"VE3ABC"[..]))),
+            draft: Cell::new(Draft { to: Buf::from(&b"VE3OLD"[..]), text: Buf::from(&b"old draft"[..]) }),
+            cfg: Cell::new(AprsCfg::DEFAULT),
+            phone: Cell::new(0),
+            live_reads: Cell::new(0),
+            draft_reads: Cell::new(0),
+            msg_reads: Cell::new(0),
+            fix_reads: Cell::new(0),
+            draft_reqs: Cell::new(0),
+            send_reqs: Cell::new(0),
+            beacon_reqs: Cell::new(0),
+            live_reqs: Cell::new(0),
+            unqueues: Cell::new(0),
+            version: Cell::new(1),
+        }
+    }
+
+    fn clear_counts(&self) {
+        for c in [&self.live_reads, &self.draft_reads, &self.msg_reads, &self.fix_reads, &self.draft_reqs, &self.send_reqs, &self.beacon_reqs, &self.live_reqs, &self.unqueues] {
+            c.set(0);
+        }
+    }
+
+    fn bump(&self) {
+        self.version.set(self.version.get().wrapping_add(1));
+    }
+}
+
+impl crate::chan::ChannelStore for GateStore {
+    fn zones(&self) -> crate::chan::ZoneId {
+        self.s.zones()
+    }
+    fn zone_name(&self, z: crate::chan::ZoneId) -> Option<crate::chan::Name> {
+        self.s.zone_name(z)
+    }
+    fn zone_len(&self, z: crate::chan::ZoneId) -> u16 {
+        self.s.zone_len(z)
+    }
+    fn zone_at(&self, z: crate::chan::ZoneId, i: u16) -> Option<crate::chan::Channel> {
+        self.s.zone_at(z, i)
+    }
+    fn count(&self) -> u16 {
+        self.s.count()
+    }
+    fn queue_write(&self, w: crate::chan::ChanWrite) -> bool {
+        self.s.queue_write(w)
+    }
+    fn lists_versions(&self) -> [u32; 3] {
+        self.s.lists_versions()
+    }
+    fn data(&self) -> &dyn Data {
+        self
+    }
+}
+
+impl Data for GateStore {
+    fn version(&self) -> u32 {
+        self.version.get()
+    }
+    fn stations(&self) -> u16 {
+        self.live_reads.set(self.live_reads.get() + 1);
+        0
+    }
+    fn station(&self, _i: u16) -> Option<Station> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn station_ram(&self, _i: u16) -> Option<Station> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn row_of(&self, _i: u16) -> Option<(u32, u8)> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn row_stored(&self, _call: &Buf<10>, _seq: u32) {
+        self.live_reads.set(self.live_reads.get() + 1);
+    }
+    fn callsign(&self) -> Option<Buf<10>> {
+        self.call.get()
+    }
+    fn aprs_cfg(&self) -> AprsCfg {
+        self.cfg.get()
+    }
+    fn beacon(&self) -> crate::data::Beacon {
+        self.live_reads.set(self.live_reads.get() + 1);
+        crate::data::Beacon::default()
+    }
+    fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn beacons_sent(&self) -> u16 {
+        self.live_reads.set(self.live_reads.get() + 1);
+        0
+    }
+    fn beacon_sent(&self, _i: u16) -> Option<crate::data::SentBeacon> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn kiss_counts(&self) -> (u16, u16) {
+        self.live_reads.set(self.live_reads.get() + 1);
+        (0, 0)
+    }
+    fn aprs_malformed(&self) -> (u16, &'static str) {
+        self.live_reads.set(self.live_reads.get() + 1);
+        (0, "")
+    }
+    fn messages(&self) -> u16 {
+        self.msg_reads.set(self.msg_reads.get() + 1);
+        self.msgs.borrow().len() as u16
+    }
+    fn message(&self, i: u16) -> Option<Message> {
+        self.msg_reads.set(self.msg_reads.get() + 1);
+        self.msgs.borrow().get(i as usize).copied()
+    }
+    fn notices(&self) -> u16 {
+        self.live_reads.set(self.live_reads.get() + 1);
+        0
+    }
+    fn notice(&self, _i: u16) -> Option<crate::data::Notice> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn notice_read(&self, _i: u16) -> bool {
+        self.live_reads.set(self.live_reads.get() + 1);
+        false
+    }
+    fn draft(&self) -> Draft {
+        self.draft_reads.set(self.draft_reads.get() + 1);
+        self.draft.get()
+    }
+    fn send_room(&self) -> bool {
+        self.live_reads.set(self.live_reads.get() + 1);
+        false
+    }
+    fn next_msg_id(&self) -> Option<u8> {
+        self.live_reads.set(self.live_reads.get() + 1);
+        None
+    }
+    fn fix(&self) -> Option<crate::data::Fix> {
+        self.fix_reads.set(self.fix_reads.get() + 1);
+        None
+    }
+    fn phone_position(&self, _p: crate::data::PhonePos) {
+        self.phone.set(self.phone.get() + 1);
+    }
+    fn request(&self, op: Op) -> bool {
+        match op {
+            Op::Draft(d) => {
+                self.draft_reqs.set(self.draft_reqs.get() + 1);
+                self.draft.set(d);
+                true
+            }
+            Op::Send => {
+                self.send_reqs.set(self.send_reqs.get() + 1);
+                false
+            }
+            Op::BeaconNow => {
+                self.beacon_reqs.set(self.beacon_reqs.get() + 1);
+                false
+            }
+            Op::Queue(..) | Op::AfterVoice | Op::ClearHeard | Op::ClearMessages | Op::ResendMessage(_) => {
+                self.live_reqs.set(self.live_reqs.get() + 1);
+                false
+            }
+            Op::Unqueue(..) => {
+                self.unqueues.set(self.unqueues.get() + 1);
+                true // safe no-op: no live APRS state to touch
+            }
+            Op::StopMessage(i) => match self.msgs.borrow_mut().get_mut(i as usize) {
+                Some(m) if !m.inbound && matches!(m.state, MsgState::Pending | MsgState::Retrying(_)) => {
+                    m.state = MsgState::Cancelled;
+                    true
+                }
+                _ => false,
+            },
+            Op::DeleteMessage(i) => {
+                let mut ms = self.msgs.borrow_mut();
+                (i as usize) < ms.len() && { ms.remove(i as usize); true }
+            }
+            Op::MessageRead(i) => match self.msgs.borrow_mut().get_mut(i as usize) {
+                Some(m) if m.inbound => {
+                    m.state = MsgState::Read;
+                    true
+                }
+                _ => false,
+            },
+            Op::MessagesReadFrom(from) => {
+                for m in self.msgs.borrow_mut().iter_mut() {
+                    if m.inbound && m.state == MsgState::Unread && m.peer.as_bytes().eq_ignore_ascii_case(from.as_bytes()) {
+                        m.state = MsgState::Read;
+                    }
+                }
+                true
+            }
+            Op::MessagesReadAll => {
+                for m in self.msgs.borrow_mut().iter_mut() {
+                    if m.inbound && m.state == MsgState::Unread {
+                        m.state = MsgState::Read;
+                    }
+                }
+                true
+            }
+            Op::AprsCfg(c) => {
+                self.cfg.set(c);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+struct GatePc {
+    app: App,
+    st: GateStore,
+    link: Session,
+    now: u32,
+    seq: u8,
+    dev: Device,
+    live: LiveAll,
+}
+
+impl GatePc {
+    fn new() -> Self {
+        let mut app = App::new(crate::tests::set());
+        while app.pop_cmd().is_some() {}
+        GatePc { app, st: GateStore::new(), link: Session::new(true), now: 1000, seq: 0, dev: Device { tx_built: true, ..Device::default() }, live: LiveAll::default() }
+    }
+
+    fn ask(&mut self, ty: u8, payload: &[u8]) -> (u8, Vec<u8>) {
+        self.seq = self.seq.wrapping_add(1);
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(ty, self.seq, payload, &mut w).unwrap();
+        for &c in &w[..n] {
+            self.link.feed(c, self.now, if c == 0 { Some(0) } else { None });
+        }
+        let mut out = Wire(Vec::new());
+        for _ in 0..4 {
+            self.now += 10;
+            self.link.poll(&mut self.app, &self.st, &self.dev, &self.live, self.now, &|| 0, &mut out);
+            if !out.0.is_empty() {
+                break;
+            }
+        }
+        let k = out.0.len() - 1;
+        let f = wire::parse(&mut out.0[..k]).unwrap();
+        assert_eq!((f.ty, f.seq), (ty | wire::ANSWER, self.seq));
+        (f.payload[0], f.payload[1..].to_vec())
+    }
+
+    /// Events with their sequence numbers: `(seq, payload)`.
+    fn events_seq(&mut self, ms: u32) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Wire(Vec::new());
+        let end = self.now + ms;
+        while self.now < end {
+            self.now += 50;
+            self.link.events(&mut self.app, &self.st, &self.dev, &self.live, self.now, &mut out);
+        }
+        out.0
+            .split(|&b| b == 0)
+            .filter(|f| !f.is_empty())
+            .map(|f| {
+                let mut f = f.to_vec();
+                let p = wire::parse(&mut f).unwrap();
+                assert_eq!(p.ty, msg::EVENT);
+                (p.seq, p.payload.to_vec())
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn aprs_unavailable_rejects_live_commands_without_side_effects() {
+    for reason in [
+        SlotReason::Ftx,
+        SlotReason::Sstv,
+        SlotReason::Acars,
+        SlotReason::Dsc,
+        SlotReason::Switching,
+        SlotReason::Aborting,
+        SlotReason::Restoring,
+        SlotReason::AbortFailed,
+    ] {
+        let mut pc = GatePc::new();
+        pc.app.set_aprs_slot_reason(reason);
+        let why = crate::text::load(crate::aprs::unavailable_text(reason).unwrap());
+        assert!(why.as_bytes().starts_with(b"APRS unavailable: "), "{reason:?}: {}", why.as_str());
+        let before = pc.st.msgs.borrow().to_vec();
+        let draft = pc.st.draft.get();
+        // MSG_SEND: refused before validation/draft/store/queue, with the reason text.
+        let (s, a) = pc.ask(msg::MSG_SEND, &send_payload(b"VE3KPW-9", b"Hi"));
+        assert_eq!((s, a.as_slice()), (Status::Invalid as u8, why.as_bytes()), "{reason:?}");
+        assert!(pc.st.msgs.borrow().as_slice() == before.as_slice(), "{reason:?}: no message queued");
+        assert!(pc.st.draft.get() == draft, "{reason:?}: draft untouched");
+        assert_eq!((pc.st.draft_reqs.get(), pc.st.send_reqs.get()), (0, 0), "{reason:?}");
+        assert_eq!((pc.st.draft_reads.get(), pc.st.live_reads.get()), (0, 0), "{reason:?}: no store/APRS reads");
+        assert!(!pc.app.toast_up(), "{reason:?}: no toast on a refused link send");
+        assert!(pc.app.pop_cmd().is_none(), "{reason:?}: no radio command");
+        // BEACON: refused before asking the APRS task; no beacon, no fix read, no toast.
+        let (s, a) = pc.ask(msg::BEACON, &[]);
+        assert_eq!((s, a.as_slice()), (Status::Invalid as u8, why.as_bytes()), "{reason:?}");
+        assert_eq!((pc.st.beacon_reqs.get(), pc.st.fix_reads.get(), pc.st.live_reads.get()), (0, 0, 0), "{reason:?}");
+        assert!(!pc.app.toast_up(), "{reason:?}: no toast from BEACON");
+        assert!(pc.app.pop_cmd().is_none(), "{reason:?}: no radio command");
+        // HEARD: refused without reading the heard list/details.
+        let (s, a) = pc.ask(msg::HEARD, &[0]);
+        assert_eq!((s, a.as_slice()), (Status::Invalid as u8, why.as_bytes()), "{reason:?}");
+        assert_eq!(pc.st.live_reads.get(), 0, "{reason:?}: HEARD must not read AprsLive");
+        assert_eq!((pc.st.draft_reqs.get(), pc.st.send_reqs.get(), pc.st.beacon_reqs.get(), pc.st.live_reqs.get()), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn aprs_unavailable_allows_messages_settings_and_phone_pos() {
+    use ferrite_core::link::what;
+    let mut pc = GatePc::new();
+    pc.app.set_aprs_mode(true);
+    while pc.app.pop_cmd().is_some() {}
+    pc.app.aprs_tick(&pc.st);
+    while pc.app.pop_cmd().is_some() {}
+    pc.app.set_aprs_slot_reason(SlotReason::Ftx);
+    pc.st.clear_counts();
+
+    // Message records and read/stop/delete still work, without touching APRS runtime state.
+    let (s, a) = pc.ask(msg::MSGS, &[0, 0]);
+    assert_eq!(s, 0);
+    assert_eq!(u16::from_le_bytes([a[0], a[1]]), 2);
+    assert_eq!(pc.st.live_reads.get(), 0);
+    let (s, a) = pc.ask(msg::MSG_READ, &[8, b'V', b'E', b'3', b'K', b'P', b'W', b'-', b'9']);
+    assert_eq!((s, a.as_slice()), (0, [1].as_slice()));
+    assert_eq!(pc.st.msgs.borrow()[1].state, MsgState::Read);
+    let (s, _) = pc.ask(msg::MSG_STOP, &send_payload(b"VE3XYZ", b"Out"));
+    assert_eq!(s, 0);
+    assert_eq!(pc.st.msgs.borrow()[0].state, MsgState::Cancelled);
+    let mut del = std::vec![1u8];
+    del.extend_from_slice(&send_payload(b"VE3KPW-9", b"Hi"));
+    let (s, _) = pc.ask(msg::MSG_DELETE, &del);
+    assert_eq!(s, 0);
+    assert_eq!(pc.st.msgs.borrow().len(), 1);
+    assert_eq!((pc.st.live_reads.get(), pc.st.live_reqs.get(), pc.st.unqueues.get()), (0, 0, 0), "message records never touch AprsLive");
+
+    // APRS settings READ/WRITE keep working; while unavailable the slot C retune is deferred, not sent.
+    let (s, rec) = pc.ask(msg::READ, &[what::APRS, 0, 0, 0, 0, 200]);
+    assert_eq!(s, 0);
+    let total = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+    assert_eq!(total, APRS_REC);
+    let mut nr = rec[2..].to_vec();
+    nr[7] = 9; // SSID
+    nr[3] = 2; // power
+    let mut wp = std::vec![what::APRS, 0, 0, 0, 0];
+    wp.extend_from_slice(&(nr.len() as u16).to_le_bytes());
+    wp.extend_from_slice(&nr);
+    let (s, _) = pc.ask(msg::WRITE, &wp);
+    assert_eq!(s, 0, "APRS config write succeeds while FTX owns the slot");
+    assert_eq!((pc.app.aprs_cfg().ssid, pc.app.aprs_cfg().power), (9, 2));
+    assert!(pc.app.pop_cmd().is_none(), "no RadioCmd retune while unavailable");
+    pc.app.aprs_tick(&pc.st);
+    assert_eq!(pc.st.cfg.get(), *pc.app.aprs_cfg(), "the config is still written back");
+    assert!(pc.app.pop_cmd().is_none(), "retune still deferred");
+    // Once APRS is available again the deferred retune is applied.
+    pc.app.set_aprs_slot_reason(SlotReason::None);
+    pc.app.aprs_tick(&pc.st);
+    let mut tuned = false;
+    while let Some(c) = pc.app.pop_cmd() {
+        if matches!(c, crate::RadioCmd::TuneSlot { slot, .. } if slot == crate::aprs::APRS_SLOT) {
+            tuned = true;
+        }
+    }
+    assert!(tuned, "the deferred slot C retune is applied when APRS is available");
+    assert_eq!((pc.st.live_reads.get(), pc.st.draft_reads.get()), (0, 0));
+
+    // PHONE_POS writes the phone position, not the APRS runtime state.
+    pc.st.clear_counts();
+    let mut pp = std::vec::Vec::new();
+    pp.extend_from_slice(&491_000_000i32.to_le_bytes());
+    pp.extend_from_slice(&(-1_231_000_000i32).to_le_bytes());
+    pp.extend_from_slice(&0x7FFFi16.to_le_bytes());
+    pp.extend_from_slice(&8u16.to_le_bytes());
+    pp.extend_from_slice(&5u16.to_le_bytes());
+    assert_eq!(pc.ask(msg::PHONE_POS, &pp).0, 0);
+    assert_eq!((pc.st.phone.get(), pc.st.live_reads.get()), (1, 0));
+}
+
+#[test]
+fn subscribe_unavailable_is_empty_and_restore_sends_reset_event() {
+    let mut pc = GatePc::new();
+    pc.app.set_aprs_slot_reason(SlotReason::Restoring);
+    // Established and renewed while unavailable: the initial APRS snapshot reads nothing.
+    let (s, a) = pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD | ev::SUB_MSGS, 1]);
+    assert_eq!((s, a), (0, std::vec![ev::SUB_HEARD | ev::SUB_MSGS, DICT_VERSION]));
+    assert_eq!((pc.st.live_reads.get(), pc.st.msg_reads.get(), pc.st.draft_reads.get()), (0, 0, 0));
+    let (s, _) = pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD | ev::SUB_MSGS, 1, ev::RENEW]);
+    assert_eq!(s, 0);
+    pc.st.bump(); // store changes while unavailable
+    assert!(pc.events_seq(500).is_empty(), "no APRS event while unavailable");
+    assert_eq!((pc.st.live_reads.get(), pc.st.msg_reads.get()), (0, 0), "events never read the APRS runtime while unavailable");
+
+    // Leave then restore (the firmware sequence): reset signatures, publish restored, send APRS_RESET.
+    pc.link.reset_aprs_events();
+    pc.link.aprs_restored();
+    pc.app.set_aprs_slot_reason(SlotReason::None);
+    pc.link.reset_aprs_events(); // restore_aprs clears the old signatures
+    pc.link.aprs_restored();
+    let evs = pc.events_seq(500);
+    assert!(!evs.is_empty(), "{evs:?}");
+    assert_eq!(evs[0].1, std::vec![ev::APRS_RESET], "the explicit restore event comes first");
+    for w in evs.windows(2) {
+        assert_eq!(w[1].0, w[0].0.wrapping_add(1), "event sequence numbers stay consecutive: {evs:?}");
+    }
+    assert_eq!(evs.iter().filter(|e| e.1[0] == ev::APRS_RESET).count(), 1, "one reset event");
+
+    // A session without an APRS mask gets no reset event; restore does not invent events for it.
+    let mut other = GatePc::new();
+    assert_eq!(other.ask(msg::SUBSCRIBE, &[ev::SUB_LOG]).0, 0);
+    other.link.reset_aprs_events();
+    other.link.aprs_restored();
+    other.app.set_aprs_slot_reason(SlotReason::None);
+    assert!(other.events_seq(500).is_empty(), "only APRS subscriptions get APRS_RESET");
+
+    // An APRS-restored flag while still unavailable is dropped, not emitted when unavailable.
+    let mut late = GatePc::new();
+    assert_eq!(late.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD]).0, 0);
+    late.app.set_aprs_slot_reason(SlotReason::Restoring);
+    late.link.reset_aprs_events();
+    late.link.aprs_restored();
+    assert!(late.events_seq(500).is_empty());
+    late.app.set_aprs_slot_reason(SlotReason::None);
+    assert!(late.events_seq(500).is_empty(), "a reset flag cleared while unavailable is not sent later");
+}
+
+#[test]
+fn stream_heard_midway_unavailable_is_refused() {
+    use crate::link::Stream;
+    let mut pc = Pc::new(true);
+    // Start a HEARD stream while available; the sample has more stations than one frame holds.
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(msg::STREAM, 5, &[msg::HEARD], &mut w).unwrap();
+    for &c in &w[..n] {
+        pc.link.feed(c, pc.now, if c == 0 { Some(0) } else { None });
+    }
+    let mut out = Wire(Vec::new());
+    pc.now += 10;
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &pc.live, pc.now, &|| 0, &mut out);
+    let k = out.0.len() - 1;
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!(f.ty, msg::STREAM_MORE | wire::ANSWER, "the first HEARD stream frame has more to come");
+    assert!(matches!(pc.link.stream, Some(Stream { ty: msg::HEARD, .. })));
+    // The slot becomes another owner's mid-stream: the continuation is refused with the reason and ends the stream.
+    pc.app.set_aprs_slot_reason(SlotReason::Ftx);
+    let mut out = Wire(Vec::new());
+    pc.now += 10;
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &pc.live, pc.now, &|| 0, &mut out);
+    let k = out.0.iter().position(|&b| b == 0).expect("one final stream frame");
+    let f = wire::parse(&mut out.0[..k]).unwrap();
+    assert_eq!(f.ty, msg::STREAM | wire::ANSWER, "no more frames after the refusal");
+    assert_eq!(f.payload[0], Status::Invalid as u8);
+    assert_eq!(&f.payload[1..], crate::text::load(crate::aprs::unavailable_text(SlotReason::Ftx).unwrap()).as_bytes());
+    assert!(pc.link.stream.is_none(), "the stream ended");
+    // No continuation frame is produced afterwards either.
+    let mut out = Wire(Vec::new());
+    pc.link.poll(&mut pc.app, &pc.st, &pc.dev, &pc.live, pc.now + 10, &|| 0, &mut out);
+    assert!(out.0.is_empty());
+}
+
+/// T4 blocker 2: an abort that resolves back to the same APRS arm (no soft restart) must still notify an APRS
+/// subscription so a Console that subscribed while unavailable (empty snapshot) reads again, with consecutive seq.
+#[test]
+fn abort_resume_notifies_aprs_subscription_without_soft_restart() {
+    let mut pc = GatePc::new();
+    pc.app.set_aprs_slot_reason(SlotReason::Aborting);
+    assert_eq!(pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD | ev::SUB_MSGS, 1]).0, 0);
+    assert_eq!((pc.st.live_reads.get(), pc.st.msg_reads.get()), (0, 0), "unavailable snapshot reads nothing");
+    assert!(pc.events_seq(300).is_empty(), "no event while aborting");
+    // Same-epoch abort resume: reset signatures + notify, no leave_aprs_arm/restore_aprs.
+    pc.app.set_aprs_slot_reason(SlotReason::None);
+    pc.link.reset_aprs_events();
+    pc.link.aprs_restored();
+    let evs = pc.events_seq(500);
+    assert!(!evs.is_empty(), "{evs:?}");
+    assert_eq!(evs[0].1, std::vec![ev::APRS_RESET], "resume sends the explicit reset event");
+    assert_eq!(evs.iter().filter(|e| e.1[0] == ev::APRS_RESET).count(), 1);
+    for w in evs.windows(2) {
+        assert_eq!(w[1].0, w[0].0.wrapping_add(1), "seq stays consecutive: {evs:?}");
+    }
+}
+
+/// T6/B1: a same-epoch resume after the target is withdrawn (Aborting, or AbortFailed with no non-APRS owner
+/// taking the arm) follows the UI resume path: signatures reset and subscribers get APRS_RESET, so a Console
+/// that subscribed while unavailable reads again, with consecutive seq.
+#[test]
+fn abort_resume_after_target_withdrawn_or_failed_notifies_subscription() {
+    for reason in [SlotReason::Aborting, SlotReason::AbortFailed] {
+        let mut pc = GatePc::new();
+        pc.app.set_aprs_slot_reason(reason);
+        assert_eq!(pc.ask(msg::SUBSCRIBE, &[ev::SUB_HEARD, 1]).0, 0);
+        assert_eq!(pc.st.live_reads.get(), 0, "{reason:?}: unavailable snapshot reads nothing");
+        assert!(pc.events_seq(300).is_empty(), "{reason:?}: no event while unavailable");
+        pc.app.set_aprs_slot_reason(SlotReason::None);
+        pc.link.reset_aprs_events();
+        pc.link.aprs_restored();
+        let evs = pc.events_seq(500);
+        assert_eq!(evs.first().map(|e| e.1.clone()), Some(std::vec![ev::APRS_RESET]), "{reason:?}: resume sends reset");
+        assert_eq!(evs.iter().filter(|e| e.1[0] == ev::APRS_RESET).count(), 1, "{reason:?}: one reset");
+        for w in evs.windows(2) {
+            assert_eq!(w[1].0, w[0].0.wrapping_add(1), "{reason:?}: seq contiguous");
+        }
+    }
 }

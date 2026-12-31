@@ -1,6 +1,6 @@
 //! The two remote ports (roadmap 3d): the terminal and the link on Bluetooth, the cable's priority for the
-//! terminal, a link session on each port at once (LINK-28), KISS beside them, and the PIN Bluetooth gives
-//! (TERM-25, LINK-7, LINK-30).
+//! terminal, one link session owned by the cable or Bluetooth (single-link: cable first, Bluetooth when the
+//! cable's link is idle), KISS beside them, and the PIN Bluetooth gives (TERM-25, LINK-7, LINK-30).
 #![cfg_attr(not(feature = "line-cmds"), allow(unused))] // helpers for the tests gated on the line commands
 
 use crate::link;
@@ -26,21 +26,32 @@ impl Sink for Out {
     }
 }
 
+/// A link frame as a PC sends it: leading sync `0x00`, the coded frame and its delimiter.
+fn frame(ty: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut w = [0u8; MAX_WIRE];
+    let n = wire::build(ty, seq, payload, &mut w).unwrap();
+    let mut f = std::vec![0u8];
+    f.extend_from_slice(&w[..n]);
+    f
+}
+
 struct Rig {
     app: App,
     st: Sample,
     p: Ports,
     now: u32,
+    /// FM-2: the real monotonic u64 tick at the poll seam; a `0x00` fed now takes it as T2.
+    tick: u64,
     cable: Out,
     bt: Out,
 }
 
 impl Rig {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         app.set.bt = true;
-        Rig { app, st: Sample::new(), p: Ports::new(), now: 1000, cable: Out::default(), bt: Out::default() }
+        Rig { app, st: Sample::new(), p: Ports::new(), now: 1000, tick: 10_000, cable: Out::default(), bt: Out::default() }
     }
 
     /// Bytes from a port, each routed and fed; then a few polls. What each byte was routed to.
@@ -49,7 +60,8 @@ impl Rig {
         for &b in bytes {
             let t = self.p.route(&self.app, port, b, self.now);
             to.push(t);
-            self.p.feed(&mut self.app, &self.st, &Default::default(), &Default::default(), t, b, self.now);
+            let frame_t2 = if b == 0 { Some(self.tick) } else { None };
+            self.p.feed(&mut self.app, &self.st, &Default::default(), &Default::default(), t, b, self.now, frame_t2);
             while let Some(w) = self.app.pop_write() {
                 self.st.apply(w);
             }
@@ -63,7 +75,9 @@ impl Rig {
 
     fn poll(&mut self) {
         self.now = self.now.wrapping_add(10); // the firmware's count wraps (fuzz_ports_recover starts anywhere in it)
-        self.p.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &mut self.cable, &mut self.bt);
+        self.tick = self.tick.wrapping_add(20);
+        let tick = self.tick;
+        self.p.poll(&mut self.app, &self.st, &Device::default(), &LiveAll::default(), self.now, &|| tick, &mut self.cable, &mut self.bt);
         while let Some(w) = self.app.pop_write() {
             self.st.apply(w);
         }
@@ -270,66 +284,105 @@ fn bluetooth_off_by_default() {
     assert!(!set.bt, "Bluetooth off by default");
 }
 
-/// LINK-28 (decision 152): a link session on the cable and one on Bluetooth at the same time, each answered on its
-/// own port; a Bluetooth link session neither takes nor is blocked by the cable's terminal, and the cable's link
-/// frames leave a Bluetooth terminal open.
+/// One link session shared by both ports: the cable has it, and any cable Link byte takes it back from Bluetooth,
+/// starting the session over (its PIN, subscription and write session end). Bluetooth's Link bytes are dropped
+/// while the cable's link is active; once the cable's link has gone quiet past `link::ACTIVE_MS`, Bluetooth takes
+/// the session at a frame boundary.
 #[cfg(feature = "line-cmds")]
 #[test]
-fn a_session_on_each_port() {
+fn cable_preempts_bluetooth_session() {
     let mut r = Rig::new();
     let hello = [ferrite_core::link::PROTOCOL];
-    assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
+    (r.app.set.pin, r.app.set.pin_len, r.app.set.pin_mode) = (2468, 4, 1);
+    // The cable has never used its link: Bluetooth takes the session at the first frame boundary.
     assert_eq!(r.ask(Port::Bt, msg::HELLO, &hello), 0);
-    assert!(r.p.link_on(Port::Cable, r.now) && r.p.link_on(Port::Bt, r.now), "both running");
-    assert_eq!(r.ask(Port::Cable, msg::INFO, &[]), 0);
-    assert_eq!(r.ask(Port::Bt, msg::INFO, &[]), 0);
-    // the cable's terminal open: Bluetooth's link goes on
-    let mut c = Rig::new();
-    c.app.set.cable_port = 2; // Terminal: the cable's bytes are the terminal's
-    c.send(Port::Cable, b"\r");
-    assert!(c.p.term.on() && c.p.owner() == Port::Cable);
-    assert_eq!(c.ask(Port::Bt, msg::HELLO, &hello), 0, "Bluetooth's session beside the cable's terminal");
-    assert!(c.p.term.on() && c.p.owner() == Port::Cable, "the terminal stays the cable's");
-    // a Bluetooth terminal stays open through the cable's link frames
-    let mut b = Rig::new();
-    b.send(Port::Bt, b"\r");
-    assert!(b.p.term.on() && b.p.owner() == Port::Bt);
-    assert_eq!(b.ask(Port::Cable, msg::HELLO, &hello), 0);
-    assert!(b.p.term.on() && b.p.owner() == Port::Bt, "the cable's session took nothing");
-    // a CMD on each, at once: each gets its own output
-    let (s, a) = b.ask_full(Port::Cable, msg::CMD, b"get 0 9 2 1");
+    assert_eq!(r.ask(Port::Bt, msg::AUTH, b"2468"), 0, "Bluetooth's PIN");
+    assert_eq!(r.ask(Port::Bt, msg::SUBSCRIBE, &[ferrite_core::link::event::SUB_LOG, 5]), 0);
+    assert_eq!(r.ask(Port::Bt, msg::BEGIN, &4u16.to_le_bytes()), 0);
+    assert_eq!(r.p.progress(), Some(0));
+    // A cable HELLO preempts: the session starts over as the cable's and the old write session ends.
+    assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
+    assert_eq!(r.p.progress(), None, "the old write session ended with the port switch");
+    assert!(!matches!(r.app.screen(), Screen::Link(_)), "its progress screen closed");
+    // While the cable's link is active, Bluetooth's frames are dropped: no answer, no terminal, no session change.
+    let to = r.send(Port::Bt, &frame(msg::INFO, 7, &[]));
+    assert!(to.iter().all(|&t| t == To::Drop), "dropped: {to:?}");
+    assert!(r.bt.0.is_empty(), "no answer on Bluetooth");
+    assert_eq!(r.p.owner(), Port::Cable, "the terminal stays the cable's");
+    assert!(!r.p.term.on(), "Bluetooth Link bytes do not open the terminal");
+    assert_eq!(r.ask(Port::Cable, msg::INFO, &[]), 0, "the cable's session is usable at once");
+    // Once the cable's link is quiet past ACTIVE_MS, Bluetooth takes over again and starts at the PIN anew.
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    let (s, a) = r.ask_full(Port::Bt, msg::HELLO, &hello);
     assert_eq!(s, 0);
-    assert!(std::string::String::from_utf8_lossy(&a).contains("Bluetooth"), "{:?}", a);
+    assert_eq!(a[2], 0, "PIN lock: AUTH first again (the old PIN ended with the session)");
 }
 
-/// LINK-28: writes go one port at a time. While the cable's write session runs (BEGIN .. END), or a record is half
-/// written, Bluetooth's `BEGIN`, `WRITE` and `DELETE` answer `busy`, and the reverse; reads go on.
+/// While the cable's link is active, Bluetooth's Link bytes are dropped even if a Bluetooth terminal is open:
+/// they neither move the terminal nor pollute it.
 #[test]
-fn writes_one_port_at_a_time() {
+fn bluetooth_link_bytes_do_not_touch_its_terminal() {
+    let mut r = Rig::new();
+    let hello = [ferrite_core::link::PROTOCOL];
+    r.send(Port::Bt, b"\r");
+    assert_eq!(r.p.owner(), Port::Bt);
+    assert!(r.p.term.on());
+    r.bt.0.clear();
+    assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
+    assert_eq!(r.p.owner(), Port::Bt, "the cable's link leaves the Bluetooth terminal");
+    assert!(r.p.term.on());
+    r.bt.0.clear();
+    let to = r.send(Port::Bt, &frame(msg::INFO, 9, &[]));
+    assert!(to.iter().all(|&t| t == To::Drop), "dropped: {to:?}");
+    assert_eq!(r.p.owner(), Port::Bt);
+    assert!(r.p.term.on() && r.bt.0.is_empty(), "nothing reached the terminal");
+}
+
+/// Bluetooth takes the session only at a frame boundary: after the cable's link has gone quiet, a lone non-zero
+/// Link byte is dropped (not fed as the start of a new session), and the next frame's leading 0x00 hands over.
+#[test]
+fn bluetooth_takes_over_only_at_a_frame_boundary() {
     let mut r = Rig::new();
     let hello = [ferrite_core::link::PROTOCOL];
     assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
-    assert_eq!(r.ask(Port::Bt, msg::HELLO, &hello), 0);
-    assert_eq!(r.ask(Port::Cable, msg::BEGIN, &1u16.to_le_bytes()), 0);
-    assert_eq!(r.ask(Port::Bt, msg::BEGIN, &1u16.to_le_bytes()), Status::Busy as u8);
-    assert_eq!(r.ask(Port::Bt, msg::DELETE, &[ferrite_core::link::what::CHANNEL, 0, 0]), Status::Busy as u8);
-    let read = [ferrite_core::link::what::SETTINGS, 0, 0, 0, 0, 100];
-    assert_eq!(r.ask(Port::Bt, msg::READ, &read), 0, "reads go on");
-    assert_eq!(r.ask(Port::Cable, msg::END, &[]), 0);
-    assert_eq!(r.ask(Port::Bt, msg::BEGIN, &1u16.to_le_bytes()), 0, "free again");
-    assert_eq!(r.ask(Port::Cable, msg::BEGIN, &1u16.to_le_bytes()), Status::Busy as u8, "and the other way");
-    assert_eq!(r.ask(Port::Bt, msg::END, &[]), 0);
-    // a record half written counts too
-    let mut w = std::vec![ferrite_core::link::what::SETTINGS, 0, 0, 0, 0];
-    w.extend_from_slice(&300u16.to_le_bytes());
-    w.extend_from_slice(&[0u8; 100]);
-    assert_eq!(r.ask(Port::Cable, msg::WRITE, &w), 0, "the first part of three");
-    assert_eq!(r.ask(Port::Bt, msg::WRITE, &w), Status::Busy as u8);
+    // While the cable is still active, Bluetooth's leading 0x00 is dropped but marks Bluetooth's link activity.
+    r.now += 1_000;
+    assert_eq!(r.send(Port::Bt, &[0x00]), [To::Drop]);
+    // Let the cable's link expire while Bluetooth's later activity is still inside ACTIVE_MS.
+    r.now = r.now.wrapping_add(9_000);
+    r.poll();
+    let to = r.send(Port::Bt, &[0x41]);
+    assert_eq!(to, [To::Drop], "not a frame boundary: no takeover");
+    assert!(!r.p.term.on() && r.p.owner() == Port::Cable, "not a terminal byte either");
+    let to = r.send(Port::Bt, &frame(msg::INFO, 3, &[]));
+    assert!(to.iter().all(|&t| t == To::Link), "the leading 0x00 handed the session over: {to:?}");
+    assert!(!r.bt.0.is_empty(), "answered on Bluetooth after the handover");
 }
 
-/// LINK-20.5, LINK-20.6, LINK-28: one keyer at a time. The cable's session keys; Bluetooth's key-up and keepalives are
-/// refused and don't hold it; Bluetooth's session starting over leaves the cable's transmission alone; `KEY` off from
-/// either port unkeys.
+/// One link session: a write session belongs to the port that holds the link; the other port's frames are
+/// dropped while it does (no second session to answer `busy`), and a handover after the cable's link is quiet
+/// starts the session over.
+#[test]
+fn link_write_session_resets_when_bluetooth_takes_over() {
+    let mut r = Rig::new();
+    let hello = [ferrite_core::link::PROTOCOL];
+    assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
+    assert_eq!(r.ask(Port::Cable, msg::BEGIN, &1u16.to_le_bytes()), 0);
+    assert_eq!(r.p.progress(), Some(0));
+    let to = r.send(Port::Bt, &frame(msg::BEGIN, 1, &1u16.to_le_bytes()));
+    assert!(to.iter().all(|&t| t == To::Drop), "dropped while the cable's session holds the link: {to:?}");
+    assert_eq!(r.p.progress(), Some(0), "the cable's session is untouched");
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.p.progress(), None, "the old write session ended");
+    assert_eq!(r.ask(Port::Bt, msg::BEGIN, &1u16.to_le_bytes()), 0, "Bluetooth's own write session");
+    assert_eq!(r.p.progress(), Some(0));
+}
+
+/// LINK-20.5, LINK-20.6: the shared session keys remotely. While the cable holds the link, Bluetooth's KEY frames
+/// are dropped (neither key nor keepalive counts); a handover ends the old port's remote transmission as the
+/// session closes (LINK-20.5), and KEY off on the port that owns the session unkeys.
 #[test]
 fn one_remote_keyer() {
     use ferrite_core::link::{key, Ptt};
@@ -344,25 +397,35 @@ fn one_remote_keyer() {
     };
     assert_eq!(r.ask(Port::Cable, msg::KEY, &ptt(Ptt::On(key::ACTIVE))), 0);
     assert!(r.app.remote_keyed());
-    let (s, a) = r.ask_full(Port::Bt, msg::KEY, &ptt(Ptt::On(key::ACTIVE)));
-    assert_eq!((s, a.as_slice()), (Status::Invalid as u8, crate::remote::OTHER_PORT.as_bytes()));
-    let (s, a) = r.ask_full(Port::Bt, msg::KEY, &ptt(Ptt::Alive));
-    assert_eq!((s, a.as_slice()), (Status::Invalid as u8, crate::remote::OTHER_PORT.as_bytes()));
+    // Bluetooth's KEY frames are dropped while the cable's link is active: neither a second keyer nor an unkey.
+    let to = r.send(Port::Bt, &frame(msg::KEY, 1, &ptt(Ptt::On(key::ACTIVE))));
+    assert!(to.iter().all(|&t| t == To::Drop));
+    let to = r.send(Port::Bt, &frame(msg::KEY, 2, &ptt(Ptt::Alive)));
+    assert!(to.iter().all(|&t| t == To::Drop));
+    assert!(r.app.remote_keyed(), "Bluetooth's dropped frames didn't touch the keyer");
     assert_eq!(r.ask(Port::Cable, msg::KEY, &ptt(Ptt::Alive)), 0, "the keyer's own keepalive");
-    // Bluetooth's connection ends: the cable's transmission goes on
+    // Bluetooth's connection ending alone changes nothing (the session is still the cable's).
     r.app.set.bt = false;
     r.poll();
     r.app.set.bt = true;
     assert!(r.app.remote_keyed(), "not Bluetooth's to end");
-    // keepalives are the keyer's: Bluetooth's alone don't hold it past 2 s
+    // Keepalives are the session's: Bluetooth's dropped ones don't hold it past 2 s.
     for _ in 0..25 {
         r.now += 100;
-        let _ = r.ask(Port::Bt, msg::KEY, &ptt(Ptt::Alive));
+        let to = r.send(Port::Bt, &frame(msg::KEY, 3, &ptt(Ptt::Alive)));
+        assert!(to.iter().all(|&t| t == To::Drop));
         r.app.tick(r.now, &LiveAll::default(), &r.st);
     }
-    assert!(!r.app.remote_keyed(), "the cable's keepalives stopped: unkeyed");
-    // KEY off from either port unkeys
+    assert!(!r.app.remote_keyed(), "the keyer's keepalives stopped: unkeyed");
+    // A new cable key; when Bluetooth takes the session over at a frame boundary, the old port's transmission ends.
     assert_eq!(r.ask(Port::Cable, msg::KEY, &ptt(Ptt::On(key::ACTIVE))), 0);
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.ask(Port::Bt, msg::KEY, &ptt(Ptt::Off)), 0, "Bluetooth's session takes over and stops it");
+    assert!(!r.app.remote_keyed(), "the cable's transmission ended with the handover");
+    // Bluetooth can key and unkey on its own session.
+    assert_eq!(r.ask(Port::Bt, msg::KEY, &ptt(Ptt::On(key::ACTIVE))), 0);
+    assert!(r.app.remote_keyed());
     assert_eq!(r.ask(Port::Bt, msg::KEY, &ptt(Ptt::Off)), 0);
     assert!(!r.app.remote_keyed(), "stopping is always allowed");
 }
@@ -391,6 +454,7 @@ fn live_for_the_clock() {
 }
 
 /// A PC's side of LINK-51: its windows and counts, its requests coded, the radio's frames decoded.
+#[cfg(feature = "lz")]
 struct Pc {
     up: ferrite_core::linkz::LzEnc<{ ferrite_core::linkz::UP }>,
     down: ferrite_core::linkz::LzDec<{ ferrite_core::linkz::DOWN }>,
@@ -398,6 +462,7 @@ struct Pc {
     down_n: u8,
 }
 
+#[cfg(feature = "lz")]
 impl Pc {
     fn new() -> Self {
         Pc { up: ferrite_core::linkz::LzEnc::new(), down: ferrite_core::linkz::LzDec::new(), up_n: 0, down_n: 0 }
@@ -441,10 +506,10 @@ impl Pc {
 }
 
 /// LINK-51: a `HELLO` asking for compression gets it while the one block is free (the caps byte says so), and from
-/// its answer on that session's frames go coded both ways when shorter, each window and count in step (plain frames
-/// too); the other port's `HELLO` doesn't get it while it is taken, and gets it once the first session ends; a
-/// frame with the wrong count is dropped, and a new `HELLO` starts both ends over. LINK-41.2: a `WRITE_MANY` record
-/// of length 0 deletes the channel.
+/// its answer on the session's frames go coded both ways when shorter, each window and count in step (plain frames
+/// too); a frame with the wrong count is dropped, and a new `HELLO` starts both ends over. A handover to the other
+/// port releases and resets the block. LINK-41.2: a `WRITE_MANY` record of length 0 deletes the channel.
+#[cfg(feature = "lz")]
 #[test]
 /// (The caps byte is the seventh from last: the two layout bytes, LINK-62, and the lists generation, LINK-71, end the
 /// answer.)
@@ -456,8 +521,6 @@ fn compression_first_come_first_served() {
     let (s, a) = r.ask_full(Port::Cable, msg::HELLO, &hello);
     assert_eq!(s, 0);
     assert!(a.iter().rev().nth(6).is_some_and(|c| c & caps::LZ != 0), "granted: {a:?}");
-    let (_, b) = r.ask_full(Port::Bt, msg::HELLO, &hello);
-    assert!(b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0), "taken: Bluetooth runs plain");
     // the cable's session, compressed
     let mut pc = Pc::new();
     let mut got = Vec::new();
@@ -510,27 +573,119 @@ fn compression_first_come_first_served() {
     r.send(Port::Cable, &pc.request(msg::INFO, 23, &[]));
     let mut out = core::mem::take(&mut r.cable.0);
     assert!(pc.frames(&mut out)[0].is_some(), "in step again");
-    // the cable's session ends (a HELLO not asking): Bluetooth may have it now
+    // A HELLO not asking ends the cable's compression and gives the block back.
     hello[1] = 0;
     let (_, a) = r.ask_full(Port::Cable, msg::HELLO, &hello);
     assert!(a.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0));
     r.poll();
+    // Once the cable's link is quiet past ACTIVE_MS, Bluetooth takes over and gets the block fresh.
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
     hello[1] = 1;
+    let (s, b) = r.ask_full(Port::Bt, msg::HELLO, &hello);
+    assert!(s == 0 && b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ != 0), "Bluetooth gets it now: {b:?}");
+    let mut btpc = Pc::new();
+    let mut got = Vec::new();
+    for k in 0..2u8 {
+        let req = btpc.request(msg::UI, 40 + k, &[0]);
+        r.send(Port::Bt, &req);
+        let mut out = core::mem::take(&mut r.bt.0);
+        got.extend(btpc.frames(&mut out));
+    }
+    assert!(got.iter().all(|g| g.is_some()), "every count in step after the handover");
+    assert!(got.iter().flatten().any(|g| g.2), "Bluetooth compresses on the fresh block");
+    // A cable HELLO preempts: the block is released/reset and granted to the cable's fresh session.
+    let (s, a) = r.ask_full(Port::Cable, msg::HELLO, &hello);
+    assert!(s == 0 && a.iter().rev().nth(6).is_some_and(|c| c & caps::LZ != 0), "the cable takes the block back: {a:?}");
+    let mut cablepc = Pc::new();
+    r.send(Port::Cable, &cablepc.request(msg::UI, 50, &[0]));
+    let mut out = core::mem::take(&mut r.cable.0);
+    let got = cablepc.frames(&mut out);
+    assert!(got.iter().all(|g| g.is_some()), "in step again after preemption: {got:?}");
+}
+
+/// LINK-51 builds without compression (`lz` off): a `HELLO` asking for it never gets `caps::LZ` or enters
+/// compression, a `Z` frame is just an unknown type, and TIME_SYNC, TIME_SET, the old CLOCK setting and ordinary
+/// reads and writes all answer plain.
+#[cfg(not(feature = "lz"))]
+#[test]
+fn no_lz_keeps_link_plain_and_time_and_records_working() {
+    use ferrite_core::link::caps;
+    use ferrite_core::link::time::{self, SetAnswer, SetRequest};
+    let mut r = Rig::new();
+    // A HELLO asking for compression (bit 0 of the first reserved byte) is not granted.
+    let mut hello = std::vec![wire::PROTOCOL, 1, 0, 0, 0, 0, 0, 0, 0];
+    hello.extend_from_slice(b"test");
+    let (s, a) = r.ask_full(Port::Cable, msg::HELLO, &hello);
+    assert_eq!(s, 0);
+    assert!(a.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0), "not granted: {a:?}");
+    assert!(!r.p.link.lz, "the session stays plain");
+
+    // A Z frame is an unknown type: the session stays plain and answers it as such.
+    let (s, _) = r.ask_full(Port::Cable, link::z::Z, &[msg::INFO, 0]);
+    assert_eq!(s, Status::UnknownType as u8);
+    assert!(!r.p.link.lz);
+
+    // FR-2: TIME_SYNC answers the historical ticks plainly.
+    let (s, ans) = r.ask_full(Port::Cable, msg::TIME_SYNC, &[]);
+    assert_eq!(s, 0);
+    let a = time::SyncAnswer::decode(&ans).unwrap();
+    assert!(!a.clock_valid && a.t2_tick < a.t3_tick);
+
+    // FR-4: TIME_SET applies the manual time.
+    let target = 1_793_700_000_123u64;
+    let req = SetRequest::Absolute(target).encode();
+    let (s, ans) = r.ask_full(Port::Cable, msg::TIME_SET, &req);
+    assert_eq!(s, 0);
+    assert_eq!(time::SetAnswer::decode(&ans).unwrap(), SetAnswer { utc_ms: target, source: 2, gps_age_ms: None });
+    assert_eq!((r.app.clock_owner(), r.app.clock_source()), (ferrite_core::utc::ClockOwner::ManualOverride, 2));
+
+    // LINK-65: the old 4-byte CLOCK setting reads back the real state and still sets the time.
+    let old = 1_793_800_000u32;
+    let (s, ans) = r.ask_full(Port::Cable, msg::CLOCK, &old.to_le_bytes());
+    assert_eq!(s, 0);
+    assert_eq!(ans.len(), 5);
+    assert_eq!(u32::from_le_bytes([ans[0], ans[1], ans[2], ans[3]]), old);
+    assert_eq!(ans[4], 2, "manual source");
+
+    // Ordinary reads and writes stay plain and answer.
+    let (s, rec) = r.ask_full(Port::Cable, msg::READ, &[what::SETTINGS, 0, 0, 0, 0, 200]);
+    assert_eq!(s, 0);
+    assert!(rec.len() >= 2 && rec.len() <= crate::link::RECORD_MAX);
+    let base = r.st.free_num(700).unwrap();
+    let rec = crate::link::tests::chan_rec(base, 43_500_000, b"PLAIN");
+    let mut body = std::vec![what::CHANNEL];
+    body.extend_from_slice(&base.to_le_bytes());
+    body.push(rec.len() as u8);
+    body.extend_from_slice(&rec);
+    let (s, rest) = r.ask_full(Port::Cable, msg::WRITE_MANY, &body);
+    assert_eq!((s, rest.as_slice()), (0, &[1u8][..]));
+    assert!(r.st.get(base).is_some());
+    let (s, _) = r.ask_full(Port::Cable, msg::READ_MANY, &[what::CHANNEL, (base & 0xff) as u8, (base >> 8) as u8, 1, 0]);
+    assert_eq!(s, 0);
+
+    // Once the cable's link is quiet, Bluetooth takes over and its HELLO asking compression is not granted either.
+    r.now += link::ACTIVE_MS + 10;
+    r.poll();
     let (_, b) = r.ask_full(Port::Bt, msg::HELLO, &hello);
-    assert!(b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ != 0), "Bluetooth gets it now");
+    assert!(b.iter().rev().nth(6).is_some_and(|c| c & caps::LZ == 0), "not granted on Bluetooth");
+    assert!(!r.p.link.lz);
 }
 
 /// LINK-13.4, LINK-13.5: receive audio to the PC: the cable only, never on by itself; while the cable's session
 /// listens, a block goes out with the slot heard while a squelch is open, else a keep-alive each second; a new
-/// `HELLO`, or the session going quiet, stops it.
+/// `HELLO`, the session going quiet, or a handover to Bluetooth stops it.
 #[test]
 fn receive_audio_cable_only_and_opt_in() {
     use ferrite_core::rxaudio::{self, Block, NO_SLOT, SQ_OPEN};
     let mut r = Rig::new();
+    // Bluetooth cannot carry receive audio (its session refuses it).
+    assert_eq!(r.ask(Port::Bt, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
+    assert_eq!(r.p.audio_wanted(r.now), 0, "Bluetooth's session does not listen");
+    assert_eq!(r.ask(Port::Bt, msg::AUDIO, &[1]), Status::Refused as u8, "Bluetooth can't carry it");
+    // The cable takes the link; audio is the cable's, off until asked.
     assert_eq!(r.ask(Port::Cable, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
     assert_eq!(r.p.audio_wanted(r.now), 0, "off until asked");
-    assert_eq!(r.ask(Port::Bt, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
-    assert_eq!(r.ask(Port::Bt, msg::AUDIO, &[1]), Status::Refused as u8, "Bluetooth can't carry it");
     let (s, rest) = r.ask_full(Port::Cable, msg::AUDIO, &[1]);
     assert_eq!((s, rest), (0, std::vec![0xE0, 0x2E, 192, 0]), "12000 Hz, 192 samples a block (decision 330)");
     assert_eq!(r.p.audio_wanted(r.now), 1);
@@ -560,6 +715,14 @@ fn receive_audio_cable_only_and_opt_in() {
     assert_eq!(r.p.audio_wanted(r.now), 0, "a HELLO ends it");
     assert_eq!(r.ask(Port::Cable, msg::AUDIO, &[1]), 0);
     assert_eq!(r.p.audio_wanted(r.now + link::ACTIVE_MS + 10), 0, "a quiet session ends it");
+    // Audio ends when Bluetooth takes the session over: it belongs to the cable's session only.
+    assert_eq!(r.ask(Port::Cable, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
+    assert_eq!(r.ask(Port::Cable, msg::AUDIO, &[1]), 0);
+    assert!(r.p.listening());
+    r.now += link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.ask(Port::Bt, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
+    assert!(!r.p.listening() && r.p.audio_wanted(r.now) == 0, "audio is the cable's only");
 }
 
 /// LINK-13.9: the raw stream (`AUDIO` 2, 12 kHz; 3, 16 kHz) is a bench build's only: a user build refuses it and
@@ -671,8 +834,8 @@ fn debug_requests_one_at_a_time() {
     assert_eq!(r.p.debug_req(), Some(DebugReq::Gga), "the cable's session's");
 }
 
-/// LINK-24, BACKUP-7, LINK-9, LINK-15.1: what the ports hand the caller: a reboot asked on either port (once), the
-/// cable's HELLOs, a write session's progress from either.
+/// LINK-24, BACKUP-7, LINK-9, LINK-15.1: what the ports hand the caller: a reboot asked on the session (once), the
+/// cable's HELLOs, a write session's progress.
 #[test]
 fn reboot_hellos_and_progress() {
     let mut r = Rig::new();
@@ -682,22 +845,63 @@ fn reboot_hellos_and_progress() {
     assert!(!r.p.take_reboot(), "once");
     assert_eq!(r.p.take_restore(), None);
     let h = r.p.hellos();
+    let hb = r.p.bt_hellos();
     assert_eq!(r.ask(Port::Cable, msg::HELLO, &[wire::PROTOCOL, 0]), 0);
     assert_eq!(r.p.hellos(), h + 1);
+    assert_eq!(r.p.bt_hellos(), hb, "the cable's HELLO is not Bluetooth's");
     assert_eq!(r.p.progress(), None);
-    assert_eq!(r.ask(Port::Bt, msg::BEGIN, &4u16.to_le_bytes()), 0);
+    assert_eq!(r.ask(Port::Cable, msg::BEGIN, &4u16.to_le_bytes()), 0);
     assert_eq!(r.p.progress(), Some(0));
 }
 
-/// LINK-11: the cable's `BAUD` stays within the rate its UART reaches.
+/// LINK-11, LINK-25.1: the cable's `BAUD` stays within the rate its UART reaches; Bluetooth's fast flag and its
+/// module rates apply when Bluetooth owns the session; the cable's own `max_baud` comes back with the cable.
 #[test]
 fn cable_baud_within_the_uart() {
     let mut r = Rig::new();
     r.p.set_cable_max_baud(230_400);
     r.p.set_bt_fast(true);
+    assert!(!r.p.link.fast, "the cable's session is not Bluetooth's fast rate");
     assert_eq!(r.ask(Port::Cable, msg::BAUD, &460_800u32.to_le_bytes()), Status::Refused as u8);
     assert_eq!(r.ask(Port::Cable, msg::BAUD, &230_400u32.to_le_bytes()), 0);
+    assert_eq!((r.p.take_bt_baud(), r.p.take_baud()), (None, Some(230_400)), "the cable's rate only");
+    // Bluetooth takes over after the cable's link is quiet: its fast flag and module-rate rules apply.
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.ask(Port::Bt, msg::BAUD, &230_400u32.to_le_bytes()), Status::Refused as u8, "module rates only");
+    assert!(r.p.link.fast, "Bluetooth's unlocked rate applied on takeover");
+    assert_eq!(r.ask(Port::Bt, msg::BAUD, &115_200u32.to_le_bytes()), 0);
+    assert_eq!((r.p.take_baud(), r.p.take_bt_baud()), (None, Some(115_200)), "Bluetooth's rate only");
+    // The cable preempts with its own max_baud back and plain.
+    assert_eq!(r.ask(Port::Cable, msg::BAUD, &230_400u32.to_le_bytes()), 0);
+    assert!(!r.p.link.fast, "the cable session is plain again");
     assert_eq!(r.p.take_baud(), Some(230_400));
+}
+
+/// LINK-11, LINK-15.1: `HELLO` counts and agreed rates are per port; a handover never carries one port's count to
+/// the other, and Bluetooth going quiet hands the session back to the cable with its rates cleared.
+#[test]
+fn hellos_and_baud_are_per_port() {
+    let hello = [wire::PROTOCOL];
+    let mut r = Rig::new();
+    let (h, hb) = (r.p.hellos(), r.p.bt_hellos());
+    assert_eq!(r.ask(Port::Bt, msg::HELLO, &hello), 0);
+    assert_eq!(r.ask(Port::Bt, msg::BAUD, &9_600u32.to_le_bytes()), 0);
+    assert_eq!((r.p.hellos(), r.p.bt_hellos()), (h, hb + 1), "Bluetooth's HELLO is Bluetooth's");
+    assert_eq!((r.p.take_baud(), r.p.take_bt_baud()), (None, Some(9_600)), "Bluetooth's BAUD is Bluetooth's");
+    assert_eq!(r.ask(Port::Cable, msg::HELLO, &hello), 0);
+    assert_eq!((r.p.hellos(), r.p.bt_hellos()), (h + 1, hb + 1), "the cable's HELLO is the cable's");
+    assert_eq!(r.ask(Port::Cable, msg::BAUD, &115_200u32.to_le_bytes()), 0);
+    assert_eq!((r.p.take_bt_baud(), r.p.take_baud()), (None, Some(115_200)));
+    // Hand back to Bluetooth; a rate agreed but not taken ends with the session.
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.ask(Port::Bt, msg::HELLO, &hello), 0);
+    assert_eq!((r.p.hellos(), r.p.bt_hellos()), (h + 1, hb + 2));
+    assert_eq!(r.ask(Port::Bt, msg::BAUD, &9_600u32.to_le_bytes()), 0);
+    r.now += BT_IDLE_MS;
+    r.poll();
+    assert_eq!((r.p.take_baud(), r.p.take_bt_baud()), (None, None), "the old Bluetooth rate is gone");
 }
 
 /// TERM-4, TERM-13: a whole frame waiting for its answer holds its port (and only its port) until a poll answers.
@@ -709,7 +913,8 @@ fn a_waiting_frame_holds_its_port() {
     let n = wire::build(msg::INFO, 1, &[], &mut w).unwrap();
     for &b in [&[0u8][..], &w[..n]].concat().iter() {
         let t = r.p.route(&r.app, Port::Bt, b, r.now);
-        r.p.feed(&mut r.app, &r.st, &Default::default(), &Default::default(), t, b, r.now);
+        let frame_t2 = if b == 0 { Some(r.tick) } else { None };
+        r.p.feed(&mut r.app, &r.st, &Default::default(), &Default::default(), t, b, r.now, frame_t2);
     }
     assert!(!r.p.ready_for(Port::Bt));
     assert!(r.p.ready_for(Port::Cable));
@@ -728,27 +933,32 @@ fn cable_port_kiss_drops_to_kiss() {
     assert!(!r.p.term.on());
 }
 
-/// LINK-47: one Live View at a time: the newest subscription's port has it and the other's ends.
+/// LINK-47, LINK-48 retired: a SUBSCRIBE asking for the UI event stream is refused with UnknownType (2) on either
+/// port, while plain subscriptions (no bit 4) are accepted and answered `[mask, 1]` as ever; a refused renew leaves
+/// the subscription alone.
 #[test]
-fn live_view_moves_to_the_newest_subscriber() {
+fn ui_event_subscriptions_are_refused() {
     use ferrite_core::link::event as ev;
     let mut r = Rig::new();
-    assert_eq!(r.ask_any(Port::Cable, msg::SUBSCRIBE, &[ev::SUB_UI, 5]).0, 0);
+    assert_eq!(r.ask_any(Port::Cable, msg::SUBSCRIBE, &[ev::SUB_UI, 5]).0, Status::UnknownType as u8);
+    assert_eq!(r.ask_any(Port::Cable, msg::SUBSCRIBE, &[ev::SUB_UI | ev::SUB_LOG, 5]).0, Status::UnknownType as u8);
+    // Bluetooth's turn once the cable's link is quiet.
+    r.now += link::ACTIVE_MS + 10;
+    r.poll();
+    assert_eq!(r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_UI, 5]).0, Status::UnknownType as u8);
+    assert_eq!(r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_UI | ev::SUB_LOG, 5]).0, Status::UnknownType as u8);
     for _ in 0..5 {
         r.poll();
     }
-    assert!(r.p.links[0].ui_wanted());
-    assert_eq!(r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_UI, 5]).0, 0);
-    for _ in 0..5 {
-        r.poll();
-    }
-    assert!(r.p.links[1].ui_wanted());
-    assert!(!r.p.links[0].ui_wanted(), "the cable's ended");
-    assert_eq!(r.ask_any(Port::Bt, msg::SUBSCRIBE, &[0]).0, 0);
-    for _ in 0..3 {
-        r.poll();
-    }
-    assert!(!r.p.links[1].ui_wanted());
+    let (s, a) = r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_LOG, 5]);
+    assert_eq!((s, a), (0, std::vec![ev::SUB_LOG, ev::DICT_VERSION]));
+    let (s, a) = r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_UI | ev::SUB_LOG, 5, ev::RENEW]);
+    assert_eq!((s, a), (Status::UnknownType as u8, std::vec![]));
+    let (s, a) = r.ask_any(Port::Bt, msg::SUBSCRIBE, &[ev::SUB_LOG, 5, ev::RENEW]);
+    assert_eq!((s, a), (0, std::vec![ev::SUB_LOG, ev::DICT_VERSION]), "the refused renew left the subscription alone");
+    // The cable preempts and its plain subscriptions still answer.
+    let (s, a) = r.ask_any(Port::Cable, msg::SUBSCRIBE, &[ev::SUB_STATE | ev::SUB_LISTS, 5]);
+    assert_eq!((s, a), (0, std::vec![ev::SUB_STATE | ev::SUB_LISTS, ev::DICT_VERSION]));
 }
 
 /// LINK-28, LINK-29, TERM-2, KISS-6 (ferrite#73: nothing on a port may leave it stuck): any bytes on both ports
@@ -777,7 +987,8 @@ fn fuzz_ports_recover() {
             assert!(turns < 50, "{port:?} takes no byte after 50 turns: stuck");
         }
         let t = r.p.route(&r.app, port, b, r.now);
-        r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now);
+        let frame_t2 = if b == 0 { Some(r.tick) } else { None };
+        r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now, frame_t2);
         while let Some(w) = r.app.pop_write() {
             r.st.apply(w);
         }
@@ -861,6 +1072,11 @@ fn fuzz_ports_recover() {
             r.app.set.cable_port = 0;
             r.app.set.bt = true;
             for (port, seq) in [(Port::Cable, 0xA5u8), (Port::Bt, 0x5A)] {
+                if port == Port::Bt {
+                    // One shared session: the cable's link has to go quiet before Bluetooth may take it.
+                    r.now = r.now.wrapping_add(crate::link::ACTIVE_MS + 1000);
+                    r.poll();
+                }
                 r.cable.0.clear();
                 r.bt.0.clear();
                 for &b in &hello(seq) {
@@ -888,4 +1104,63 @@ fn kiss_port_is_binary() {
     assert!(r.p.binary(&r.app, Port::Cable, r.now) && !r.p.binary(&r.app, Port::Bt, r.now), "KISS on the cable");
     r.app.set.kiss_port = 2;
     assert!(!r.p.binary(&r.app, Port::Cable, r.now) && r.p.binary(&r.app, Port::Bt, r.now), "KISS on Bluetooth");
+}
+
+/// FR-2: each port's `TIME_SYNC` frame keeps its own receive tick T2 and the same commit tick T3 from the poll
+/// seam. With one shared session the cable's frame goes first; Bluetooth's frame while the cable is active is
+/// dropped, and its own frame after the cable's link is quiet gets its own T2.
+#[test]
+fn dual_ports_keep_independent_frame_t2() {
+    use ferrite_core::link::time::SyncAnswer;
+    let mut r = Rig::new();
+    r.app.set_tick(10_000);
+    assert_eq!(r.app.manual_clock_at(1_793_700_000_000, 10_000), ferrite_core::utc::ManualOutcome::Applied);
+    let build = |seq: u8| {
+        let mut w = [0u8; MAX_WIRE];
+        let n = wire::build(msg::TIME_SYNC, seq, &[], &mut w).unwrap();
+        let mut v = std::vec![0u8]; // the leading sync 0 claims the auto port
+        v.extend_from_slice(&w[..n]);
+        v
+    };
+    let cable = build(1);
+    let bt = build(2);
+    // Cable: sync marker 19_000, frame delimiter T2 20_000. Bluetooth: 29_000 / 30_000.
+    let feed = |r: &mut Rig, port: Port, bytes: &[u8], t2: u64| -> Vec<To> {
+        let mut to = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            let t = r.p.route(&r.app, port, b, r.now);
+            to.push(t);
+            let marker = if b == 0 { Some(if i == 0 { t2 - 1_000 } else { t2 }) } else { None };
+            r.p.feed(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), t, b, r.now, marker);
+        }
+        to
+    };
+    let to = feed(&mut r, Port::Cable, &cable, 20_000);
+    assert!(to.iter().all(|&t| t == To::Link), "the cable's frame goes to the session");
+    let tick = 50_000u64;
+    r.p.poll(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), r.now, &|| tick, &mut r.cable, &mut r.bt);
+    let decode = |out: &mut Out, seq: u8| {
+        let k = out.0.iter().position(|&b| b == 0).expect("answer delimiter");
+        let f = wire::parse(&mut out.0[..k]).unwrap();
+        assert_eq!((f.ty, f.seq), (msg::TIME_SYNC | wire::ANSWER, seq));
+        SyncAnswer::decode(&f.payload[1..]).unwrap()
+    };
+    let c = decode(&mut r.cable, 1);
+    assert_eq!((c.t2_tick, c.t3_tick), (20_000, tick));
+    assert_eq!(c.utc_t2_ms, 1_793_700_000_000 + (20_000 - 10_000) / 2);
+    r.cable.0.clear();
+    // Bluetooth's frame while the cable's link is active is dropped: no answer, no T2 leak.
+    let to = feed(&mut r, Port::Bt, &bt, 30_000);
+    assert!(to.iter().all(|&t| t == To::Drop), "dropped while the cable's link is active: {to:?}");
+    r.bt.0.clear();
+    // Once the cable's link is quiet past ACTIVE_MS, Bluetooth's frame takes the session with its own T2/T3.
+    r.now += crate::link::ACTIVE_MS + 10;
+    r.poll();
+    let to = feed(&mut r, Port::Bt, &bt, 30_000);
+    assert!(to.iter().all(|&t| t == To::Link), "Bluetooth takes over at the frame boundary: {to:?}");
+    let tick = 60_000u64;
+    r.p.poll(&mut r.app, &r.st, &Device::default(), &LiveAll::default(), r.now, &|| tick, &mut r.cable, &mut r.bt);
+    let b = decode(&mut r.bt, 2);
+    assert_eq!((b.t2_tick, b.t3_tick), (30_000, tick));
+    assert_eq!(b.utc_t2_ms, 1_793_700_000_000 + (30_000 - 10_000) / 2);
 }

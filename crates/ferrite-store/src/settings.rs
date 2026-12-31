@@ -1,6 +1,6 @@
 //! The settings and slots: two copies, A and B, one sector each. Each save is added after the last record in the
 //! sector in use; when it has no room, the other sector is erased and the record starts it (decision 377: six
-//! saves to an erase at today's 586-byte payload, against one before). Mount uses the newest valid record of either. A power cut at any
+//! saves to an erase at today's 606-byte payload, against one before). Mount uses the newest valid record of either. A power cut at any
 //! byte leaves the record before it whole: a cut append is a record whose CRC fails, read past; a cut erase leaves
 //! the other sector, which holds the newest.
 //!
@@ -15,7 +15,7 @@ use ferrite_core::layout::SETTINGS;
 
 const MAGIC: u16 = 0x4153; // "SA"
 const HEAD: u32 = 8;
-/// The largest payload: the settings' length (2), the settings and the slots (586 bytes now). 1 KB of each 4 KB
+/// The largest payload: the settings' length (2), the settings and the slots (606 bytes now). 1 KB of each 4 KB
 /// copy's sector, so settings can grow for a long while; the RAM it costs is the store's one save buffer (the
 /// Storage task writes straight from it). A record over 532 bytes is refused by firmware from before Oct 7, 2026,
 /// which then starts from defaults: a downgrade only.

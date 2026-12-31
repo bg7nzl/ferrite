@@ -1,25 +1,27 @@
-//! APRS over the link and pushed events (manual chapter 29, LINK-43 – LINK-48; Appendix G): what Ferrite Console's
-//! APRS section and its Bluetooth Live View use.
+//! APRS over the link and pushed events (manual chapter 29, LINK-43 – LINK-46; Appendix G): what Ferrite Console's
+//! APRS section and its events use.
 //!
 //! - The APRS settings (MENU 0 5, [`AprsCfg`]) as a `READ`/`WRITE` record ([`what::APRS`]), checked as the radio's
 //!   editors check them (LINK-43).
 //! - `HEARD` and `MSGS` read the heard list and the messages (LINK-44); `MSG_SEND` queues a message exactly as the
 //!   radio's compose does (LINK-45).
 //! - `SUBSCRIBE` (LINK-46): the session is sent `EVENT`s unasked: a station heard, a message in or out, a message's
-//!   state, and the Live View's UI updates ([`ferrite_core::liveview`], LINK-47, LINK-48), within a byte rate that
-//!   leaves Bluetooth room for the answers (LINK-36). One subscription per session; it ends with the session (a new
-//!   `HELLO`, a new connection) or when the session has sent nothing for [`ev::QUIET_MS`].
+//!   state, the event log, the radio state and the lists, within a byte rate that leaves Bluetooth room for the
+//!   answers (LINK-36). One subscription per session; it ends with the session (a new `HELLO`, a new connection) or
+//!   when the session has sent nothing for [`ev::QUIET_MS`]. The old Live View UI event stream (LINK-47, LINK-48) is
+//!   retired: a mask asking for [`ev::SUB_UI`] is refused with [`Status::UnknownType`], and Console reads the screen
+//!   as text (`msg::UI`).
 
 use super::{Out, Session, Window};
 use crate::aprs::{path_ok, region_freq, AprsCfg, BEACON_MODES, COMMENT_LEN, CUSTOM_LEN, F_MAX, F_MIN};
 use crate::chan::ChannelStore;
 use crate::data::{Draft, Message, MsgState, Op, Station};
 use crate::persist::Sink as PSink;
-use crate::term::cmd::Line;
 use crate::term::Sink;
 use crate::App;
+use ferrite_core::fnv::{fnv, FNV0};
 use ferrite_core::link::{self as wire, event as ev, msg, Status, MAX_PAYLOAD, MAX_WIRE};
-use ferrite_core::liveview::{fnv, Track, DICT_VERSION, FNV0, MORE};
+use ferrite_core::link::event::DICT_VERSION;
 use ferrite_core::msg::{Device, LiveAll};
 use ferrite_ui::text::Buf;
 
@@ -28,11 +30,25 @@ use ferrite_ui::text::Buf;
 /// comment (APRS-50), ambiguity (APRS-51), Mic-E (APRS-52) and telemetry (APRS-54): every MENU 0 5 value, so
 /// Console needs no terminal for them; then (0.8.2) auto reply (APRS-57): on and the delay, the pattern, the
 /// reply, at [`APRS_REPLY_AT`]; then (0.8.5) the beacon text rate (APRS-50.1, 0 5 6 5: 0 all, 1 every 2nd, 2 every 4th,
-/// 3 every 8th) at [`APRS_TEXT_AT`]; then (0.9.6) message retries (APRS-13.6) at [`APRS_RETRIES_AT`]. A shorter
-/// record (Console before them) keeps the radio's values past its end.
-pub const APRS_REC: usize = APRS_RETRIES_AT + 1;
+/// 3 every 8th) at [`APRS_TEXT_AT`]; then (0.9.6) message retries (APRS-13.6) at [`APRS_RETRIES_AT`]; then the
+/// satellite binding at [`APRS_SAT_ID`]: NORAD id (u32 LE, 0 = Off), nominal down/up (u32 LE, 10 Hz), sat path
+/// and the 16-byte sat custom path. A shorter record (Console before the later fields) keeps the radio's older
+/// values past its end, and reads the absent satellite binding as Off with the default sat path and no custom.
+pub const APRS_REC: usize = APRS_SAT_CUSTOM + CUSTOM_LEN;
+/// Satellite binding (0 5 4 4): NORAD id (u32 LE), 0 = Off.
+pub const APRS_SAT_ID: usize = APRS_RETRIES_REC;
+/// Satellite binding: nominal downlink frequency snapshot (u32 LE, 10 Hz).
+pub const APRS_SAT_DOWN: usize = APRS_SAT_ID + 4;
+/// Satellite binding: nominal uplink frequency snapshot (u32 LE, 10 Hz).
+pub const APRS_SAT_UP: usize = APRS_SAT_DOWN + 4;
+/// Satellite binding (0 5 4 5): sat path, an index into `PATHS`.
+pub const APRS_SAT_PATH: usize = APRS_SAT_UP + 4;
+/// Satellite binding (0 5 4 6): the sat custom path (zero-padded).
+pub const APRS_SAT_CUSTOM: usize = APRS_SAT_PATH + 1;
 /// APRS-13.6: message retries (0 off - 4), after the text rate. A record without it keeps the radio's.
 pub const APRS_RETRIES_AT: usize = APRS_TEXT_AT + 1;
+/// The record before the satellite binding (0.9.6): through message retries.
+const APRS_RETRIES_REC: usize = APRS_RETRIES_AT + 1;
 /// APRS-50.1: where the beacon text rate is in the record (the record before it ends here).
 pub const APRS_TEXT_AT: usize = APRS_REPLY_AT + 1 + crate::aprs::REPLY_TO_LEN + crate::aprs::REPLY_TEXT_LEN;
 /// APRS-57: where auto reply starts in the record: its byte (bit 0 on, bits 4-5 the delay), the pattern (9, zero-
@@ -63,15 +79,6 @@ pub struct Sub {
     msgs_n: u16,
     /// LINK-57: the event log's next sequence number to send.
     log: u32,
-    /// Live View: when the last UI update was looked for, the redraws and input then; more of one to send; start
-    /// over with the whole state.
-    ui_at: u32,
-    ui_frames: u32,
-    ui_input: u32,
-    ui_more: bool,
-    ui_start: bool,
-    /// The Live View carries the screen as drawn (LINK-19.5).
-    texts: bool,
     /// LINK-67: each state part's FNV-1a as last sent (the radio, slots A-C), when it was last looked at, and
     /// whether the next event sends them all.
     state: [u32; 4],
@@ -81,11 +88,38 @@ pub struct Sub {
     lists: [u32; 3],
     lists_seen: [u32; 3],
     lists_at: u32,
+    /// APRS soft restart finished: an [`ev::APRS_RESET`] event is owed to an APRS subscription.
+    aprs_reset: bool,
 }
 
 impl Sub {
+    /// APRS soft restart: forget the heard signature so the next poll re-reads the restored list instead of
+    /// comparing against a closed arm's old state. No event is invented while APRS is unavailable.
+    pub(super) fn reset_aprs_events(&mut self) {
+        self.heard = u32::MAX;
+        self.dirty = true;
+        self.aprs_reset = false;
+    }
+
+    /// The APRS arm finished its soft restart (restored at the current epoch): tell an APRS subscription with an
+    /// explicit reset event so it reads heard/messages/settings again. No new mask bit or protocol version.
+    pub(super) fn aprs_restored(&mut self) {
+        if self.mask & (ev::SUB_HEARD | ev::SUB_MSGS) != 0 {
+            self.aprs_reset = true;
+        }
+    }
+
     pub const fn new() -> Self {
-        Sub { mask: 0, gap_ms: 0, budget: 0, at: 0, seq: 0, ver: 0, dirty: false, heard: 0, msgs: [(0, 0); WATCHED], msgs_n: 0, log: 0, ui_at: 0, ui_frames: 0, ui_input: 0, ui_more: false, ui_start: false, texts: false, state: [0; 4], state_at: 0, state_all: false, lists: [0; 3], lists_seen: [0; 3], lists_at: 0 }
+        Sub { mask: 0, gap_ms: 0, budget: 0, at: 0, seq: 0, ver: 0, dirty: false, heard: 0, msgs: [(0, 0); WATCHED], msgs_n: 0, log: 0, state: [0; 4], state_at: 0, state_all: false, lists: [0; 3], lists_seen: [0; 3], lists_at: 0, aprs_reset: false }
+    }
+}
+
+/// The single link gate for the APRS commands that depend on the APRS runtime RAM (`MSG_SEND`, `BEACON`, `HEARD`):
+/// `Err(reason text)` while the arm is another owner's, switching, aborting, restoring or abort failed.
+pub(super) fn aprs_guard(app: &App) -> Result<(), crate::text::Txt> {
+    match app.aprs_unavailable_text() {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
 }
 
@@ -138,11 +172,23 @@ fn watched(d: &dyn crate::data::Data) -> ([(u16, u8); WATCHED], u16) {
 }
 
 impl Session {
-    /// `SUBSCRIBE` (LINK-46): the mask, then optionally the UI's least gap (100 ms units) and flags.
-    pub(super) fn subscribe<S: ChannelStore>(&mut self, st: &S, now: u32, p: &[u8], o: &mut Out) -> Status {
-        let Some(&mask) = p.first().filter(|&&m| m & !(ev::SUB_HEARD | ev::SUB_MSGS | ev::SUB_UI | ev::SUB_LOG | ev::SUB_STATE | ev::SUB_LISTS) == 0) else { return Status::BadArg };
-        let texts = p.get(2).is_some_and(|f| f & ev::TEXTS != 0);
-        let renew = p.get(2).is_some_and(|f| f & ev::RENEW != 0) && mask == self.sub.mask && texts == self.sub.texts;
+    /// APRS soft restart finished: an APRS subscription gets an [`ev::APRS_RESET`] event on the next poll.
+    pub fn aprs_restored(&mut self) {
+        self.sub.aprs_restored();
+    }
+
+    /// `SUBSCRIBE` (LINK-46): the mask, then optionally the state's least gap (100 ms units) and flags.
+    pub(super) fn subscribe<S: ChannelStore>(&mut self, app: &App, st: &S, now: u32, p: &[u8], o: &mut Out) -> Status {
+        let Some(&mask) = p.first() else { return Status::BadArg };
+        // LINK-47, LINK-48 retired: the UI event stream is gone. Any request for it is UnknownType (2), before the
+        // subscription changes, so an older Console falls back to `UI` text polling; other unknown bits stay BadArg.
+        if mask & ev::SUB_UI != 0 {
+            return Status::UnknownType;
+        }
+        if mask & !(ev::SUB_HEARD | ev::SUB_MSGS | ev::SUB_LOG | ev::SUB_STATE | ev::SUB_LISTS) != 0 {
+            return Status::BadArg;
+        }
+        let renew = p.get(2).is_some_and(|f| f & ev::RENEW != 0) && mask == self.sub.mask;
         let gap = match p.get(1) {
             Some(&g) if g > 0 => g as u32 * 100,
             _ if self.trusted => ev::UI_GAP_CABLE_MS,
@@ -150,34 +196,21 @@ impl Session {
         };
         if !renew {
             let d = st.data();
-            let (msgs, msgs_n) = watched(d);
-            let ui_start = mask & ev::SUB_UI != 0;
-            self.sub = Sub { mask, gap_ms: gap, at: now, seq: self.sub.seq, ver: d.version(), heard: heard_sig(d), msgs, msgs_n, log: log_top(d), ui_at: now, ui_start, texts, state_all: mask & ev::SUB_STATE != 0, lists: st.lists_versions(), lists_seen: st.lists_versions(), ..Sub::new() };
+            // While the APRS arm is unavailable its runtime list must not be read: the initial APRS snapshot is
+            // safely empty until the restore's reset event makes the Console read again.
+            let aprs_ok = app.aprs_available();
+            let (msgs, msgs_n) = if aprs_ok { watched(d) } else { ([(0, 0); WATCHED], 0) };
+            let heard = if aprs_ok { heard_sig(d) } else { u32::MAX };
+            self.sub = Sub { mask, gap_ms: gap, at: now, seq: self.sub.seq, ver: d.version(), heard, msgs, msgs_n, log: log_top(d), state_all: mask & ev::SUB_STATE != 0, lists: st.lists_versions(), lists_seen: st.lists_versions(), ..Sub::new() };
         }
         self.sub.gap_ms = gap;
         o.put(&[mask, DICT_VERSION]);
         Status::Ok
     }
 
-    /// The session wants the Live View and is starting it over: [`crate::ports::Ports`] gives it the one tracker
-    /// (one Live View at a time: the newest subscription's).
-    pub fn ui_starting(&self) -> bool {
-        self.sub.ui_start
-    }
-
-    /// Whether this session still wants the Live View.
-    pub fn ui_wanted(&self) -> bool {
-        self.sub.mask & ev::SUB_UI != 0
-    }
-
-    /// The other port's session took the Live View: this one's ends.
-    pub fn ui_drop(&mut self) {
-        self.sub.mask &= !ev::SUB_UI;
-    }
-
-    /// Events wait to go (the rest of a cut UI update, a message event, the whole state): poll again soon.
+    /// Events wait to go (a message event, the whole state): poll again soon.
     pub fn events_waiting(&self) -> bool {
-        self.sub.mask != 0 && (self.sub.ui_more || self.sub.dirty || self.sub.ui_start || self.sub.state_all)
+        self.sub.mask != 0 && (self.sub.dirty || self.sub.state_all || self.sub.aprs_reset)
     }
 
     /// The subscription ends (a new `HELLO`, a new connection).
@@ -186,11 +219,10 @@ impl Session {
     }
 
     /// Events due, pushed into `out` (LINK-46): at most one of each kind a call, within the rate cap, only while
-    /// no request waits for its answer and `out` keeps room for one. `ui` is the Live View's tracker while this
-    /// session has it.
+    /// no request waits for its answer and `out` keeps room for one.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)] // its buffers in its own frame, not stacked on the session's answer (SBAR-23)
-    pub fn events<S: ChannelStore>(&mut self, app: &mut App, st: &S, dev: &Device, live: &LiveAll, now: u32, ui: Option<&mut Track>, out: &mut dyn Sink) {
+    pub fn events<S: ChannelStore>(&mut self, app: &mut App, st: &S, dev: &Device, live: &LiveAll, now: u32, out: &mut dyn Sink) {
         if self.sub.mask == 0 {
             return;
         }
@@ -205,13 +237,24 @@ impl Session {
         if self.have || self.sub.budget < 0 {
             return;
         }
+        let aprs_ok = app.aprs_available();
+        if !aprs_ok || self.sub.mask & (ev::SUB_HEARD | ev::SUB_MSGS) == 0 {
+            self.sub.aprs_reset = false; // not an APRS subscription, or not available to notify
+        }
+        if self.sub.aprs_reset {
+            if self.emit(&[ev::APRS_RESET], out) {
+                self.sub.aprs_reset = false;
+            } else {
+                return;
+            }
+        }
         let d = st.data();
         let ver = d.version();
         if ver != self.sub.ver || self.sub.dirty {
             self.sub.ver = ver;
             self.sub.dirty = false;
             let mut p = [0u8; MAX_PAYLOAD];
-            if self.sub.mask & ev::SUB_HEARD != 0 {
+            if aprs_ok && self.sub.mask & ev::SUB_HEARD != 0 {
                 let sig = heard_sig(d);
                 if sig != self.sub.heard {
                     if let Some(s) = d.station(0) {
@@ -229,7 +272,7 @@ impl Session {
                     }
                 }
             }
-            if self.sub.mask & ev::SUB_MSGS != 0 {
+            if aprs_ok && self.sub.mask & ev::SUB_MSGS != 0 {
                 self.message_event(d, out);
             }
             if self.sub.mask & ev::SUB_LOG != 0 {
@@ -241,40 +284,6 @@ impl Session {
         }
         if self.sub.mask & ev::SUB_LISTS != 0 {
             self.lists_event(st, now, out);
-        }
-        if let Some(t) = ui.filter(|_| self.sub.mask & ev::SUB_UI != 0) {
-            let since = now.wrapping_sub(self.sub.ui_at);
-            let s = self.sub;
-            // urgent (100 ms) for a key or the knob, and for what changes within a second of one (a short press acts
-            // when let go); else the gap, when something was redrawn (or every 5 s)
-            let drawn = app.frames != s.ui_frames;
-            let urgent = app.last_input != s.ui_input || drawn && now.wrapping_sub(app.last_input) < 1000;
-            let due = s.ui_start || s.ui_more || urgent && since >= 100 || since >= s.gap_ms && (drawn || since >= 5000);
-            if !due || s.budget < 0 || out.room() < 2 * MAX_WIRE {
-                return; // a start waits too: the whole state goes at the next chance
-            }
-            if s.ui_start {
-                t.restart();
-            }
-            (self.sub.ui_start, self.sub.ui_more) = (false, false);
-            (self.sub.ui_at, self.sub.ui_frames, self.sub.ui_input) = (now, app.frames, app.last_input);
-            let mut p = [0u8; MAX_PAYLOAD];
-            p[0] = ev::UI;
-            let texts = self.sub.texts;
-            let mut l = Line::new();
-            let n = t.update(
-                |i, b| {
-                    crate::uistate::line_all(app, st, dev, live, texts, i, &mut l).then(|| {
-                        b[..l.len()].copy_from_slice(l.as_bytes());
-                        l.len()
-                    })
-                },
-                &mut p[1..],
-            );
-            if let Some(n) = n {
-                self.sub.ui_more = p[2] & MORE != 0;
-                self.emit(&p[..1 + n], out); // room was checked: it goes
-            }
         }
     }
 
@@ -462,13 +471,17 @@ fn message_len(m: &Message) -> usize {
 
 /// `HEARD` (LINK-44): from index p[0]; the count, then as many stations as fit. LINK-70: p[1..3], when there, a
 /// maximum age (u16, minutes; 0 none): only the stations heard within it, the count and the index among them.
-pub(super) fn heard<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> Status {
-    heard_at(st, p, o).0
+pub(super) fn heard<S: ChannelStore>(app: &App, st: &S, p: &[u8], o: &mut Out) -> Status {
+    heard_at(app, st, p, o).0
 }
 
 /// [`heard`], and for a stream (LINK-50) the index (among the stations within the age) to go on from when stations
 /// are left.
-pub(super) fn heard_at<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> (Status, Option<u16>) {
+pub(super) fn heard_at<S: ChannelStore>(app: &App, st: &S, p: &[u8], o: &mut Out) -> (Status, Option<u16>) {
+    if let Err(why) = aprs_guard(app) {
+        o.put(crate::text::load(why).as_bytes());
+        return (Status::Invalid, None);
+    }
     let d = st.data();
     let all = d.stations();
     let max_s = match p {
@@ -532,6 +545,11 @@ pub(super) fn msgs_at<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> (Status
 /// rules (APRS-7, chapter 15; Dry TX as set). The answer: 1 if APRS mode is on (it goes at the APRS task's next
 /// turn), 0 if it waits for APRS mode (APRS-22).
 pub(super) fn msg_send<S: ChannelStore>(app: &mut App, st: &S, dev: &Device, p: &[u8], o: &mut Out) -> Status {
+    // Before every check and any draft/store write: a refused MSG_SEND has no side effects at all.
+    if let Err(why) = aprs_guard(app) {
+        o.put(crate::text::load(why).as_bytes());
+        return Status::Invalid;
+    }
     let mut r = p;
     let mut field = || -> Option<&[u8]> {
         let (&n, rest) = r.split_first()?;
@@ -640,7 +658,7 @@ pub(super) fn msg_read<S: ChannelStore>(app: &mut App, st: &S, p: &[u8], o: &mut
         if !d.request(Op::MessagesReadAll) {
             return Status::Busy;
         }
-        (app.log_unread, app.inbox, app.pages_unread) = (app.log_unread.saturating_sub(app.badge()), 0, 0); // INBOX-3.2, DEC-22
+        (app.log_unread, app.inbox) = (app.log_unread.saturating_sub(app.badge()), 0); // INBOX-3.2
     } else if unread > 0 {
         if !d.request(Op::MessagesReadFrom(Buf::from(from))) {
             return Status::Busy;
@@ -668,13 +686,18 @@ pub(super) fn aprs_record(app: &App, w: &mut Window) {
     w.put(&c.reply_text);
     w.put(&[c.text_every]); // APRS-50.1
     w.put(&[c.retries]); // APRS-13.6
+    w.put(&c.sat_id.to_le_bytes());
+    w.put(&c.sat_down.to_le_bytes());
+    w.put(&c.sat_up.to_le_bytes());
+    w.put(&[c.sat_path]);
+    w.put(&c.sat_custom);
 }
 
 /// A whole APRS record written (LINK-43): checked as MENU 0 5's editors check each value, then kept as they keep
 /// it (written back at the next tick, slot C retuned when it is the APRS slot). Nothing changes if any value is
 /// refused.
 pub(super) fn aprs_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
-    if rec.len() != APRS_REC && rec.len() != APRS_RETRIES_AT && rec.len() != APRS_TEXT_AT && rec.len() != APRS_REPLY_AT && rec.len() != APRS_V1 && rec.len() != APRS_V1 - 1 {
+    if rec.len() != APRS_REC && rec.len() != APRS_RETRIES_REC && rec.len() != APRS_RETRIES_AT && rec.len() != APRS_TEXT_AT && rec.len() != APRS_REPLY_AT && rec.len() != APRS_V1 && rec.len() != APRS_V1 - 1 {
         return Status::BadArg;
     }
     let invalid = |o: &mut Out, why: &str| {
@@ -687,7 +710,7 @@ pub(super) fn aprs_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
     if custom[n..].iter().any(|&b| b != 0) || n > 0 && !path_ok(&custom[..n]) {
         return invalid(o, "custom path: one or two entries like WIDE2-2");
     }
-    let mut c = AprsCfg { f5k: u16::from_le_bytes([rec[0], rec[1]]), beacon: rec[2], power: rec[3], path: rec[4], digi: rec[5], after_voice: rec[6] == 1, custom, ssid: rec[7], fx25: rec.get(8 + CUSTOM_LEN).copied().unwrap_or(app.aprs_cfg().fx25), ..*app.aprs_cfg() };
+    let mut c = AprsCfg { f5k: u16::from_le_bytes([rec[0], rec[1]]), beacon: rec[2], power: rec[3], path: rec[4], digi: rec[5], after_voice: rec[6] == 1, custom, ssid: rec[7], fx25: rec.get(8 + CUSTOM_LEN).copied().unwrap_or(app.aprs_cfg().fx25), sat_id: 0, sat_down: 0, sat_up: 0, sat_path: crate::aprs::PATH_SAT_DEFAULT, sat_custom: [0; CUSTOM_LEN], ..*app.aprs_cfg() };
     if rec.len() >= APRS_REPLY_AT {
         let t = &rec[APRS_V1..APRS_REPLY_AT];
         let (head, tail) = t.split_at(4);
@@ -710,8 +733,8 @@ pub(super) fn aprs_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
             return invalid(o, "ambiguity, Mic-E or telemetry out of range");
         }
     }
-    // APRS-50.1: the beacon text rate, as 0 5 6 5 steps it
-    if rec.len() == APRS_REC {
+    // APRS-13.6: message retries, as 0 5 2 steps them
+    if rec.len() >= APRS_RETRIES_REC {
         if rec[APRS_RETRIES_AT] > crate::aprs::RETRIES_DEFAULT {
             return invalid(o, "message retries: 0-4");
         }
@@ -747,13 +770,42 @@ pub(super) fn aprs_apply(app: &mut App, rec: &[u8], o: &mut Out) -> Status {
         }
         c.reply_text.copy_from_slice(text);
     }
+    // Satellite binding (0 5 4 4 - 0 5 4 6), checked as the menu and the terminal check it.
+    if rec.len() >= APRS_REC {
+        c.sat_id = u32::from_le_bytes([rec[APRS_SAT_ID], rec[APRS_SAT_ID + 1], rec[APRS_SAT_ID + 2], rec[APRS_SAT_ID + 3]]);
+        c.sat_down = u32::from_le_bytes([rec[APRS_SAT_DOWN], rec[APRS_SAT_DOWN + 1], rec[APRS_SAT_DOWN + 2], rec[APRS_SAT_DOWN + 3]]);
+        c.sat_up = u32::from_le_bytes([rec[APRS_SAT_UP], rec[APRS_SAT_UP + 1], rec[APRS_SAT_UP + 2], rec[APRS_SAT_UP + 3]]);
+        c.sat_path = rec[APRS_SAT_PATH];
+        c.sat_custom.copy_from_slice(&rec[APRS_SAT_CUSTOM..APRS_REC]);
+    }
+    if c.sat_path as usize >= crate::aprs::PATHS.len() {
+        return invalid(o, "sat path out of range");
+    }
+    let sat_n = c.sat_custom.iter().position(|&b| b == 0).unwrap_or(CUSTOM_LEN);
+    if c.sat_custom[sat_n..].iter().any(|&b| b != 0) {
+        return invalid(o, "sat custom path: zero-padded text");
+    }
+    if (c.sat_path == crate::aprs::PATH_CUSTOM || sat_n > 0) && !path_ok(&c.sat_custom[..sat_n]) {
+        return invalid(o, "sat custom path: one or two entries like WIDE2-2");
+    }
+    if c.sat_id == 0 {
+        c.sat_down = 0;
+        c.sat_up = 0;
+    } else {
+        if !ferrite_core::sat::sat_band(c.sat_down) || !ferrite_core::sat::sat_band(c.sat_up) {
+            return invalid(o, "satellite frequency: not in a satellite band");
+        }
+        if c.sat_down != c.sat_up {
+            return invalid(o, "satellite down and up must match");
+        }
+    }
     if c.f5k != 0 {
         let f = c.f5k as u32 * 500;
         if !(F_MIN..=F_MAX).contains(&f) {
             return invalid(o, "frequency: APRS takes 64-300 MHz");
         }
         if f == region_freq(app.set.region()) {
-            c.f5k = 0; // the region's, kept as such (0 5 4)
+            c.f5k = 0; // the region's, kept as such (0 5 4 1)
         }
     }
     if c.beacon as usize & 0x7F >= BEACON_MODES {

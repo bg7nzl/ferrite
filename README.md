@@ -28,7 +28,7 @@ Help: the [Ferrite Discord](https://discord.gg/fYygBVD2Kx). Bugs: [GitHub issues
 - Transmit on the tested bands: repeater offsets, tones, a crossband repeater, a timeout warning.
 - Channels and zones, scanning and a band scope.
 - APRS on the radio: beacons, messages with acks, stations heard, digipeating, FX.25, KISS over Bluetooth or the cable.
-- FM broadcast on any slot, HF receive (AM, SSB and CW), weather alerts (US and Canada), GPS.
+- FM broadcast on any slot, HF receive (AM, SSB and CW), GPS.
 - Battery: the processor slows down when nothing needs it (idle current about 19 mA, down from 64).
 
 ## Releases

@@ -3,6 +3,7 @@
 //! shared this screen until decision 258: saved stations are channels now, BCR-31.)
 
 use super::lists::*;
+use super::shared::NEWEST_FIRST;
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::keys::{KeyEvent, Press};
@@ -65,7 +66,7 @@ impl View for Recall {
         let count = n(app);
         let mut l = Buf::<24>::new();
         let _ = uwrite!(l, "{} of 10", count);
-        app.list_head(lcd, l.as_bytes(), b"newest first");
+        app.list_head(lcd, l.as_bytes(), NEWEST_FIRST);
         let rows = self.cur.rows(count, ROWS1_FULL, &ALL, |row, i| {
             let (mut name, mut v) = (Buf::<20>::new(), Buf::<16>::new());
             if let Some((freq, mode)) = super::hf::recent(&app.set.hf).nth(i as usize) {

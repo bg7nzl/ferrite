@@ -17,7 +17,7 @@ bench = ["ferrite-core/bench"]
 sim = ["tx"]
 
 [dependencies]
-ferrite-core.workspace = true
+ferrite-core = { workspace = true, default-features = false }
 bk4829.workspace = true
 
 [dev-dependencies]

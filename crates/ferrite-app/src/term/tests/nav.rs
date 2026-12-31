@@ -37,7 +37,7 @@ fn escape_sequences() {
     assert_eq!(r.term.page(), Page::Main);
     // Ctrl-L redraws everything
     r.send(b"\x0c");
-    assert!(r.vt.has("Ferrite terminal"));
+    assert!(r.vt.has("Cementite terminal"));
     // bytes that are no key are ignored
     r.send(&[0x01, 0x80]);
     assert_eq!(r.term.page(), Page::Main);
@@ -233,14 +233,13 @@ fn settings_rows_answer() {
     r.term.set_settings(7, 0, gr.row);
     r.settings_change(1);
     assert_eq!(r.term.note.as_bytes(), b"Open on the radio's menu: change it there");
-    // a greyed row says why (WX-3: SAME outside the US and Canada)
+    // a greyed row says why (KISS-10: KISS on holds APRS)
     r.app.go_home();
-    r.app.set.region = 5;
-    if groups::greyed(&r.app, &[4, 5, 1]).is_some() {
-        r.term.set_settings(4, 5, 0);
-        r.settings_change(1);
-        assert_eq!(r.term.note.as_bytes(), b"US/CA only");
-    }
+    r.app.set.kiss_port = 1;
+    assert_eq!(groups::greyed(&r.app, &[5, 6, 1]), Some("KISS on: the app sends"));
+    r.term.set_settings(5, 6, 0);
+    r.settings_change(1);
+    assert_eq!(r.term.note.as_bytes(), b"KISS on: the app sends");
 }
 
 /// TERM-6: Enter on a settings row changes it as ▶ does; Esc from a third-level list goes back to its row.

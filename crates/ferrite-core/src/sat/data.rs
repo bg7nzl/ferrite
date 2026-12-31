@@ -49,6 +49,11 @@ pub const SATS: usize = 32;
 pub trait SatData {
     /// Changes whenever the passes or the satellites change (the screens redraw).
     fn version(&self) -> u32;
+    /// The satellite table's own version: changes when the active source's satellites change even while the
+    /// satellite screen is closed (the APRS binding rescans and its redraw gates follow this).
+    fn sat_version(&self) -> u32 {
+        self.version()
+    }
     fn state(&self) -> State;
     fn sats(&self) -> u8;
     fn sat(&self, i: u8) -> Option<Sat>;
@@ -59,6 +64,11 @@ pub trait SatData {
     /// Time, the observer (SAT-5), whether the satellite screen is open, and a budget of work: predicting runs
     /// here, in slices, while the screen is open (SAT-6); closed, only an alarm's pass is kept up to date.
     fn tick(&mut self, now: Option<u32>, obs: Option<Observer>, open: bool, budget: u32);
+    /// The prediction time last given to [`SatData::tick`] (the simulator's prediction-only fallback when
+    /// the real UTC clock is unset; None when no prediction time was provided or no clock exists).
+    fn tick_now(&self) -> Option<u32> {
+        None
+    }
     /// More of the prediction under way, after the tick (the radio predicts in time slices between keys and
     /// redraws, SAT-6): up to `budget` propagations.
     fn work(&mut self, _budget: u32) {}
@@ -178,6 +188,9 @@ impl<S: SatSource> SatData for Live<S> {
     fn version(&self) -> u32 {
         self.version
     }
+    fn sat_version(&self) -> u32 {
+        self.src.version()
+    }
     fn state(&self) -> State {
         if self.src.count() == 0 {
             State::NoSats
@@ -206,6 +219,9 @@ impl<S: SatSource> SatData for Live<S> {
     }
     fn look(&self, sat: u8, t: u32) -> Option<Look> {
         self.tracker(sat)?.look(t).ok()
+    }
+    fn tick_now(&self) -> Option<u32> {
+        if self.no_clock { None } else { self.expect }
     }
     #[inline(never)]
     fn tick(&mut self, now: Option<u32>, obs: Option<Observer>, open: bool, budget: u32) {
@@ -320,6 +336,21 @@ mod tests {
         }
     }
 
+    /// A source whose version the test moves on its own, as the store's does when Console writes the table.
+    struct VerSrc<'a>(List<'a>, &'a Cell<u32>);
+
+    impl SatSource for VerSrc<'_> {
+        fn count(&self) -> u8 {
+            self.0.count()
+        }
+        fn get(&self, i: u8) -> Option<Sat> {
+            self.0.get(i)
+        }
+        fn version(&self) -> u32 {
+            self.1.get()
+        }
+    }
+
     const L1: &[u8] = b"1 25544U 98067A   26304.75703384  .00006360  00000+0  12291-3 0  9994";
     const L2: &[u8] = b"2 25544  51.6332 344.2755 0007028 332.5119  27.5497 15.49131714592920";
 
@@ -378,5 +409,23 @@ mod tests {
         assert!(!d.prefs(0).hd);
         d.set_prefs(0, Prefs { trim: 20, hd: true, ..Default::default() });
         assert_eq!(d.prefs(0).trim, 20);
+    }
+
+    /// Defect 2: the satellite table's version follows the source even while the satellite screen is closed,
+    /// while the prediction version (`version()`) stays put.
+    #[test]
+    fn sat_version_follows_the_source_while_closed() {
+        let sats = [Sat { id: 25_544, el: tle::parse(L1, L2).unwrap(), ..Default::default() }];
+        let src_ver = Cell::new(1);
+        let mut d = Live::new(VerSrc(List(&sats), &src_ver));
+        assert_eq!(d.sat_version(), 1);
+        let before = d.version();
+        let here = Observer::new(453_000_000, -757_000_000, 70);
+        d.tick(Some(1_793_480_000), Some(here), false, 100);
+        assert_eq!(d.version(), before, "closed: no prediction version change");
+        src_ver.set(2);
+        d.tick(Some(1_793_480_001), Some(here), false, 100);
+        assert_eq!(d.sat_version(), 2, "the satellite table version follows the source");
+        assert_eq!(d.version(), before, "without touching the prediction version");
     }
 }

@@ -5,7 +5,8 @@
 
 use ferrite_app::aprs::{AprsCfg, DIGI_ON};
 use ferrite_app::aprs_live::{AprsLive, Sending, FRAME_MAX};
-use ferrite_core::decoders::Found;
+use ferrite_core::decoders::{Claim, DecoderPool, Found};
+use ferrite_core::msg::DecoderKind;
 use std::fmt::Write;
 use uafsk::hdlc::{ax25_addresses_ok, Deframer, MAX_FRAME};
 use uaprs::ax25::{Address, Frame, Tnc2};
@@ -177,26 +178,31 @@ pub fn hdlc_bits(data: &[u8]) {
     }
 }
 
-/// The radio's AFSK decoder as the DSP task runs it (ferrite_core::decoders::Decoder::afsk at 24 kHz: three
+/// The radio's AFSK decoder as the DSP task runs it (the decoder slot's AFSK arm at 24 kHz: three
 /// slicers, repair, FX.25), on any audio: input bytes are little-endian 16-bit samples, fed in blocks. FX.25 blocks
 /// it hands over are corrected as the APRS task does.
 pub fn afsk_audio(data: &[u8]) {
     let samples: Vec<i16> = data.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
-    let mut d = ferrite_core::decoders::Decoder::afsk();
+    let d = DecoderPool::new();
+    d.set(Claim::None, DecoderKind::Afsk);
     for block in samples.chunks(96) {
-        d.push(block, |f| match f {
-            Found::Frame(f) => {
-                assert!(f.len() <= uafsk::hdlc::MAX_FRAME);
-                let _ = uaprs::ax25::Frame::parse(f);
-            }
-            Found::Fx25(b) => {
-                let mut b = *b;
-                if let Some(fr) = b.decode() {
-                    let _ = uaprs::ax25::Frame::parse(fr.frame);
+        d.push(
+            block,
+            |f| match f {
+                Found::Frame(f) => {
+                    assert!(f.len() <= uafsk::hdlc::MAX_FRAME);
+                    let _ = uaprs::ax25::Frame::parse(f);
                 }
-            }
-            _ => {}
-        });
+                Found::Fx25(b) => {
+                    let mut b = *b;
+                    if let Some(fr) = b.decode() {
+                        let _ = uaprs::ax25::Frame::parse(fr.frame);
+                    }
+                }
+                _ => {}
+            },
+            |_| {},
+        );
     }
 }
 
@@ -260,16 +266,14 @@ pub struct AcarsUi {
     live: ferrite_core::msg::LiveAll,
     dev: ferrite_core::msg::Device,
     set: *mut ferrite_app::settings::Settings,
-    alert: *mut ferrite_app::screens::alert::AlertInfo,
 }
 
 impl AcarsUi {
     /// The screen open on an empty list (or the sample traffic), * on or off.
     pub fn new(samples: bool, only_text: bool) -> Self {
         let set = Box::into_raw(Box::new(ferrite_app::settings::Settings::DEFAULT));
-        let alert = Box::into_raw(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-        // SAFETY: both live until Drop, after the App that borrows them is gone
-        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }, unsafe { &mut *alert }));
+        // SAFETY: it lives until Drop, after the App that borrows it is gone
+        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }));
         let mut u = AcarsUi {
             app: Some(app),
             s: ferrite_app::sample::Sample::new(),
@@ -278,7 +282,6 @@ impl AcarsUi {
             live: Default::default(),
             dev: Default::default(),
             set,
-            alert,
         };
         u.app.as_deref_mut().unwrap().settings_mut().backlight = 0;
         u.app.as_deref_mut().unwrap().settings_mut().acars_text = only_text;
@@ -367,7 +370,6 @@ impl Drop for AcarsUi {
         // SAFETY: from Box::into_raw in new; the App that borrowed them is dropped
         unsafe {
             drop(Box::from_raw(self.set));
-            drop(Box::from_raw(self.alert));
         }
     }
 }

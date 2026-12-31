@@ -83,9 +83,9 @@ fn reboot_restarts_the_simulator() {
 }
 
 /// UPD-16, LINK-59 – LINK-62 (decision 333): a chip with layout 2's data (its header at 0x02C000) is left alone and
-/// says so (D25, and `HELLO` ending with the layouts 3 and 2); Console reads it raw, never calibration or the update
+/// says so (D25, and `HELLO` ending with the layouts 4 and 2); Console reads it raw, never calibration or the update
 /// area; erases and programs the new layout over the cable (not over Bluetooth); stamps the header last, and the
-/// radio restarts on layout 3 with what was written. UPD-16.1: the page says "Updating..." while the writes come.
+/// radio restarts on layout 4 with what was written. UPD-16.1: the page says "Updating..." while the writes come.
 #[test]
 fn a_layout_2_chip_waits_for_console() {
     use ferrite_core::link::data::{CRC, ERASE, PROGRAM, READ, STAMP};
@@ -109,7 +109,7 @@ fn a_layout_2_chip_waits_for_console() {
     }
     assert_eq!(sim.screen_name(), "Update", "D25");
     let a = ask(&mut sim, &mut t, msg::HELLO, 1, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 2], "this firmware's layout, the chip's");
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 2], "this firmware's layout, the chip's");
     let rd = |addr: u32, n: u8| {
         let mut p = vec![READ];
         p.extend_from_slice(&addr.to_le_bytes());
@@ -148,7 +148,7 @@ fn a_layout_2_chip_waits_for_console() {
         assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 9, &e)[0], 4, "{at:#x}: refused");
     }
     let a = ask(&mut sim, &mut t, msg::HELLO, 9, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 255], "LINK-61: half moved until the stamp");
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 255], "LINK-61: half moved until the stamp");
     let mut crc = vec![CRC];
     crc.extend_from_slice(&0x1_0000u32.to_le_bytes());
     crc.extend_from_slice(&64u32.to_le_bytes());
@@ -160,7 +160,7 @@ fn a_layout_2_chip_waits_for_console() {
     e.extend_from_slice(&0x2_C000u32.to_le_bytes());
     assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 11, &e)[0], 0);
     assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 12, &[STAMP, 2, 0])[0], 9, "only this firmware's layout");
-    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 13, &[STAMP, 3, 0])[0], 0);
+    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 13, &[STAMP, 4, 0])[0], 0);
     assert!(sim.booting(), "the radio restarts on the stamped layout");
     while t < 12_000 {
         t += 20;
@@ -168,14 +168,14 @@ fn a_layout_2_chip_waits_for_console() {
     }
     assert_eq!(sim.store().layout_found(), None);
     let a = ask(&mut sim, &mut t, msg::HELLO, 14, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 3]);
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 4]);
     let r = ask(&mut sim, &mut t, msg::DATA_READ, 15, &rd(0x1_0000, 64));
     assert_eq!(&r[1..], &rec[..], "what Console wrote is there");
 }
 
 /// Decision 339, LINK-62: a power cut right after the stamp's answer (`--cut-restart`: the store's writes queued as
 /// on the radio, the stamp not yet written when the power goes) loses nothing: the radio comes back waiting for
-/// Console (D25, the layouts 3 and 255), never formatted, what was written still there; the stamp sent again
+/// Console (D25, the layouts 4 and 255), never formatted, what was written still there; the stamp sent again
 /// finishes the move.
 #[test]
 fn a_power_cut_right_after_the_stamp_loses_nothing() {
@@ -198,7 +198,7 @@ fn a_power_cut_right_after_the_stamp_loses_nothing() {
         sim.step(t);
     }
     let a = ask(&mut sim, &mut t, msg::HELLO, 1, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 2]);
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 2]);
     let w = |op: u8, at: u32, rest: &[u8]| {
         let mut p = vec![op];
         p.extend_from_slice(&at.to_le_bytes());
@@ -209,7 +209,7 @@ fn a_power_cut_right_after_the_stamp_loses_nothing() {
     assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 2, &w(ERASE, 0x1_0000, &[]))[0], 0);
     assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 3, &w(PROGRAM, 0x1_0000, &rec))[0], 0);
     assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 4, &w(ERASE, 0x2_C000, &[]))[0], 0);
-    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 5, &[STAMP, 3, 0])[0], 0);
+    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 5, &[STAMP, 4, 0])[0], 0);
     assert!(sim.booting(), "the restart: a power cut before the Storage task wrote the stamp");
     while t < 14_000 {
         t += 20;
@@ -217,16 +217,16 @@ fn a_power_cut_right_after_the_stamp_loses_nothing() {
     }
     assert_eq!(sim.screen_name(), "Update", "D25: waiting for Console, not a first boot");
     let a = ask(&mut sim, &mut t, msg::HELLO, 6, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 255], "half moved: only Console's copy finishes it");
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 255], "half moved: only Console's copy finishes it");
     let r = ask(&mut sim, &mut t, msg::DATA_READ, 7, &w(READ, 0x1_0000, &[64]));
     assert_eq!(&r[1..], &rec[..], "nothing formatted");
-    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 8, &[STAMP, 3, 0])[0], 0);
+    assert_eq!(ask(&mut sim, &mut t, msg::DATA_WRITE, 8, &[STAMP, 4, 0])[0], 0);
     while t < 22_000 {
         t += 20;
         sim.step(t);
     }
     let a = ask(&mut sim, &mut t, msg::HELLO, 9, &[PROTOCOL, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(&a[a.len() - 6..a.len() - 4], &[3, 3], "stamped");
+    assert_eq!(&a[a.len() - 6..a.len() - 4], &[4, 4], "stamped");
     let r = ask(&mut sim, &mut t, msg::DATA_READ, 10, &w(READ, 0x1_0000, &[64]));
     assert_eq!(&r[1..], &rec[..]);
 }

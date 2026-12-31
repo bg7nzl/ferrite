@@ -12,7 +12,8 @@ use crate::keys::{KeyEvent, Press};
 use crate::{App, Screen};
 use ferrite_core::keys::Key;
 use ferrite_core::msg::{Device, LiveAll};
-use ferrite_ui::gfx::{Gfx, BG};
+use ferrite_ui::assets::UI_12;
+use ferrite_ui::gfx::{text4_width, Gfx, BG, BLUE, BLUE_FG};
 use ferrite_ui::panel::Panel;
 use ferrite_ui::text::Buf;
 use ferrite_ui::widgets::{self as w, KvStyle};
@@ -65,6 +66,18 @@ impl App {
         let h = w::kv_h(st, value, h);
         if self.dirty(R_ROW + i, Mix::new().h(&label).h(&value).h(&c).h(&sel).h(&y).get()) {
             w::kv(lcd, y, h, st, label, value, c, sel, self.cue());
+        }
+        y + h
+    }
+
+    /// [`Self::kv`] with a v3 channel name as the right-aligned value (glyphs, clipped there).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_value_chan(&mut self, lcd: &mut impl Panel, i: usize, y: i32, h: i32, st: &KvStyle, label: &[u8], name: &[u8; 16], store: &dyn crate::chan::ChannelStore, c: u16, sel: bool) -> i32 {
+        let h = w::kv_h(st, b"", h);
+        if self.dirty(R_ROW + i, Mix::new().h(&label).name(Some(name)).h(&c).h(&sel).h(&y).n(1).get()) {
+            w::kv(lcd, y, h, st, label, b"", c, sel, self.cue());
+            let vx = 8 + 8 + text4_width(w::fit(label, &UI_12, 224), &UI_12);
+            crate::name_draw::print_right(lcd, vx, y, y + h - st.line as i32, y + h / 2 + 5, 232 - vx, name, store, if sel { BLUE_FG } else { c }, if sel { BLUE } else { BG });
         }
         y + h
     }

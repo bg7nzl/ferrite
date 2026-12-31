@@ -84,7 +84,7 @@ struct T {
 impl T {
     /// B active, on "Club repeater" (channel 11, with a position), in `layout`.
     fn new(layout: u8) -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         app.set.layout = layout;
         let mut t = T { app, t: 1000, st: Count { s: Sample::new(), looks: Cell::new(0) }, lcd: Rec { fb: FrameBuffer::new(), texts: Vec::new() } };

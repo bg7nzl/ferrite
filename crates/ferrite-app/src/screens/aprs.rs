@@ -59,6 +59,15 @@ impl Cursor {
     pub(crate) fn follow_to(self, sel: u16) -> Cursor {
         Cursor { sel, top: sel.saturating_sub(self.sel.saturating_sub(self.top)) }
     }
+
+    /// APRS-3.2: the heard list's selection moved to `sel` by stations heard (`n` now, `vis` a page). A page at the
+    /// list's top stays there while the station picked is still on it, so the stations heard show above it (the
+    /// row picked moves down); further down the row is kept where it was ([`Cursor::follow_to`]). Either way the
+    /// page never scrolls past a full one (Discord report, Dec 9, 2026: new stations went above a half-empty page).
+    pub(crate) fn heard_to(self, sel: u16, n: u16, vis: u16) -> Cursor {
+        let top = if self.top == 0 && sel < vis { 0 } else { self.follow_to(sel).top };
+        Cursor { sel, top: top.min(n.saturating_sub(vis)) }
+    }
 }
 
 impl Aprs {
@@ -79,8 +88,9 @@ impl Aprs {
         if key(self.cur.sel) == Some(self.call) {
             return self;
         }
-        match (0..d.stations()).find(|&i| key(i) == Some(self.call)) {
-            Some(i) => Aprs { cur: self.cur.follow_to(i), ..self },
+        let n = d.stations();
+        match (0..n).find(|&i| key(i) == Some(self.call)) {
+            Some(i) => Aprs { cur: self.cur.heard_to(i, n, ROWS2), ..self },
             None => self,
         }
     }
@@ -116,6 +126,26 @@ impl View for Aprs {
         let st = d.station(this.cur.sel);
         match (e.key, e.press) {
             (Key::Up | Key::Down, Short | Repeat) => this.knob(app, if e.key == Key::Up { -1 } else { 1 }, store),
+            // A/B/C on the heard list opens the map; on a station it opens the map centred on that station.
+            (Key::Slot, Short) => {
+                if d.map_writing() {
+                    app.show_toast(b"Map is being written", b"", false);
+                } else if this.station {
+                    if let Some(s) = st {
+                        if s.pos.is_none() {
+                            app.show_toast(s.call.as_bytes(), b"has no position", false);
+                        } else if let Some(map) = d.aprs_map() {
+                            map.enter_on(d, Some(&s));
+                            app.push_back();
+                            app.screen = Screen::AprsMap(super::aprs_map::AprsMap::opening());
+                        }
+                    }
+                } else if let Some(map) = d.aprs_map() {
+                    map.enter(d);
+                    app.push_back();
+                    app.screen = Screen::AprsMap(super::aprs_map::AprsMap::opening());
+                }
+            }
             (Key::Menu, Short) if !this.station && st.is_some() => app.screen = Screen::Aprs(Aprs { station: true, ..this }),
             // OK on the station: a message to it (A16).
             (Key::Menu, Short) => {
@@ -162,8 +192,12 @@ impl View for Aprs {
 impl Aprs {
     fn draw(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let data = cx.store.data();
-        app.page(lcd, self.station);
-        if !app.gate((self, data.version(), cx.dev.clock_min)) {
+        // Each station its own page: one with fewer rows (no Mic-E status, a shorter message) left the last one's
+        // bottom rows behind (Discord report, Dec 4, 2026). The list keeps one page as it moves.
+        app.page(lcd, (self.station, if self.station { self.call } else { 0 }));
+        let (state, idx, ver) = (app.aprs_sat_state() as u8, app.aprs_sat_idx(), app.sat_data().sat_version());
+        let (sat_id, freq) = (app.aprs_cfg().sat_id, app.aprs_freq());
+        if !app.gate((self, data.version(), cx.dev.clock_min, state, idx, ver, sat_id, freq)) {
             return;
         }
         if self.station {
@@ -181,9 +215,7 @@ impl Aprs {
         let mut l = Buf::<16>::new();
         let _ = uwrite!(l, "{} heard", n);
         let mut r = Buf::<32>::new();
-        let mut f = Buf::<16>::new();
-        mhz_text(app.aprs_freq(), &mut f);
-        let _ = uwrite!(r, "newest first \u{b7} {}", Txt(f.as_bytes()));
+        list_header_right(app, &mut r);
         app.list_head(lcd, l.as_bytes(), r.as_bytes());
         let rows = self.cur.rows(n, ROWS2, &ALL, |row, i| {
             if let Some(s) = data.station(i) {
@@ -233,6 +265,29 @@ impl Aprs {
         }
     }
 
+}
+
+/// R7: the heard list's right header: the nominal APRS frequency, and when a satellite is bound, its live name
+/// and the degradation reason (never the Doppler frequency). Trimmed to fit the line.
+pub(crate) fn list_header_right<const N: usize>(app: &App, r: &mut Buf<N>) {
+    r.clear();
+    let f = crate::slot::mhz3(app.aprs_freq());
+    if !app.aprs_cfg().sat_bound() {
+        let _ = uwrite!(r, "newest first \u{b7} {}", Txt(f.as_bytes()));
+        return;
+    }
+    let reason = app.aprs_sat_state().reason_text();
+    if let Some(s) = app.aprs_sat_by_id(app.aprs_cfg().sat_id) {
+        let room = 28usize.saturating_sub(f.len() + reason.len());
+        let name = s.name();
+        r.push(&name[..name.len().min(room)]);
+        r.push(b" ");
+    }
+    r.push(f.as_bytes());
+    if !reason.is_empty() {
+        r.push(b" ");
+        r.push(reason.as_bytes());
+    }
 }
 
 /// C3a: our beacons (APRS-53).
@@ -290,7 +345,7 @@ impl View for Sent {
         let n = data.beacons_sent();
         let mut l = Buf::<16>::new();
         let _ = uwrite!(l, "{} sent", n);
-        app.list_head(lcd, l.as_bytes(), b"newest first");
+        app.list_head(lcd, l.as_bytes(), NEWEST_FIRST);
         let rows = self.cur.rows(n, ROWS2, &ALL, |row, i| {
             if let Some(e) = data.beacon_sent(i) {
                 let (ago, by, heard) = sent_row(&e);
@@ -466,7 +521,7 @@ impl Traffic {
         let n = t.map_or(0, |t| t.len());
         let mut l = Buf::<16>::new();
         let _ = uwrite!(l, "{} heard", n);
-        app.list_head(lcd, l.as_bytes(), b"newest first");
+        app.list_head(lcd, l.as_bytes(), NEWEST_FIRST);
         let rows = self.cur.rows(n, ROWS2C, &ALL, |row, i| {
             if let Some(r) = t.and_then(|t| t.get(i)) {
                 let (title, sub, age, alarm) = traffic_row(&r, data, app.set.units);

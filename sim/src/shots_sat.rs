@@ -1,6 +1,7 @@
 //! Satellite mode's screens (manual chapter 28a; the mock-ups' five artboards): the pass list, a pass before it
 //! rises, one overhead, keyed up in full duplex, the pointing page, and the alarm picker. The sample satellites
-//! (data.ferritefw.dev's fixture) predicted from the sample's fix, the clock set so a high pass is under way.
+//! (data.ferritefw.dev's fixture) predicted from the sample's fix, with the prediction-only fallback day set so a
+//! high pass is under way (the clock/source stays genuinely unset).
 
 use crate::fake;
 use ferrite_app::App;
@@ -35,9 +36,13 @@ pub fn run(scale: u32) {
                 radio.cmd(c);
             }
             radio.step(*t as f32 / 1000.0, app.active());
-            app.sat_clock(Some(base + *t / 1000), true, here);
+            // F-01/PM-4: the whole second and its start on this same clock (not the previous frame's `app.now`).
+            // This shot is satellite mode with the simulator's prediction-only day: no fake GPS clock
+            // (source stays Unset); the predictor gets the shot's fallback time alone.
+            app.set_now(*t);
+            app.sat_here(here);
             dev.clock_min = Some(((base + *t / 1000) / 60 % 1440) as u16);
-            app.tick(*t, &radio.live, &store);
+            app.tick_with_sat_fallback(*t, &radio.live, &store, Some(base + *t / 1000));
             app.render(fb, &radio.live, &dev, &store);
             *t += 20;
         }

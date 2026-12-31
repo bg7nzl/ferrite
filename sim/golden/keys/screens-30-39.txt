@@ -1,102 +1,4 @@
-## 30 B17 Alert
-MENU       -> =
-BACK       -> Home | VoxScreen(true)
-UP         -> =
-DOWN       -> =
-LEFT       -> =
-RIGHT      -> =
-ABC        -> =
-V/M        -> =
-STAR       -> =
-HASH       -> =
-0          -> =
-1          -> =
-2          -> =
-3          -> =
-4          -> =
-5          -> =
-6          -> =
-7          -> =
-8          -> =
-9          -> =
-SIDE1      -> = | Monitor { slot: 0, on: true } | toast "Monitor" "on: tap SIDE1 again"
-SIDE2      -> =
-hold MENU  -> Event log
-hold BACK  -> Home | VoxScreen(true)
-hold UP    -> =
-hold DOWN  -> =
-hold LEFT  -> =
-hold RIGHT -> =
-hold ABC   -> =
-hold V/M   -> =
-hold STAR  -> =
-hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
-hold 0     -> =
-hold 1     -> =
-hold 2     -> =
-hold 3     -> =
-hold 4     -> =
-hold 5     -> =
-hold 6     -> =
-hold 7     -> =
-hold 8     -> =
-hold 9     -> =
-hold SIDE1 -> = | Monitor { slot: 0, on: true }; Monitor { slot: 0, on: false }
-hold SIDE2 -> =
-PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed: false }; Transmit { slot: 0, on: true }; Transmit { slot: 0, on: false }; PauseWatch(30); VoxScreen(true)
-knob +1    -> =
-knob -1    -> =
-
-## 31 B18 Crossband repeater
-MENU       -> =
-BACK       -> Home | VoxScreen(true)
-UP         -> =
-DOWN       -> =
-LEFT       -> =
-RIGHT      -> =
-ABC        -> =
-V/M        -> =
-STAR       -> =
-HASH       -> = | TxPlan { tx: 14652000, region: 1, extend: false, confirmed: false }; Crossband(Some(XbCfg { side1: 0, side2: 1, power: 0, timeout_10s: 18, hang_ds: 10, flags: 1 }))
-0          -> =
-1          -> =
-2          -> =
-3          -> =
-4          -> =
-5          -> =
-6          -> =
-7          -> =
-8          -> =
-9          -> =
-SIDE1      -> =
-SIDE2      -> =
-hold MENU  -> = | toast "No options here" ""
-hold BACK  -> Home | VoxScreen(true)
-hold UP    -> =
-hold DOWN  -> =
-hold LEFT  -> =
-hold RIGHT -> =
-hold ABC   -> =
-hold V/M   -> =
-hold STAR  -> =
-hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
-hold 0     -> =
-hold 1     -> =
-hold 2     -> =
-hold 3     -> =
-hold 4     -> =
-hold 5     -> =
-hold 6     -> =
-hold 7     -> =
-hold 8     -> =
-hold 9     -> =
-hold SIDE1 -> =
-hold SIDE2 -> =
-PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed: false }; Transmit { slot: 0, on: true }; Transmit { slot: 0, on: false }; PauseWatch(30); VoxScreen(true)
-knob +1    -> =
-knob -1    -> =
-
-## 32 B21 Squelch
+## 30 B21 Squelch
 MENU       -> Quick | VoxScreen(false)
 BACK       -> =
 UP         -> = | TuneSlot { slot: 0, freq: 14652500 }
@@ -145,7 +47,7 @@ PTT        -> = | TxPlan { tx: 14592000, region: 1, extend: false, confirmed: fa
 knob +1    -> = | TuneSlot { slot: 0, freq: 14652500 }
 knob -1    -> = | TuneSlot { slot: 0, freq: 14651500 }
 
-## 33 C1 Event log
+## 31 C1 Event log
 MENU       -> Event detail
 BACK       -> Home | VoxScreen(true)
 UP         -> =
@@ -194,7 +96,7 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 34 C2 Event detail
+## 32 C2 Event detail
 MENU       -> =
 BACK       -> Event log
 UP         -> =
@@ -243,14 +145,14 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 35 C3 APRS heard
+## 33 C3 APRS heard
 MENU       -> APRS station
 BACK       -> Home | VoxScreen(true)
 UP         -> =
 DOWN       -> =
 LEFT       -> =
 RIGHT      -> =
-ABC        -> =
+ABC        -> Map
 V/M        -> =
 STAR       -> =
 HASH       -> =
@@ -292,14 +194,14 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 36 C4 APRS station
+## 34 C4 APRS station
 MENU       -> Compose message
 BACK       -> APRS heard
 UP         -> =
 DOWN       -> =
 LEFT       -> =
 RIGHT      -> =
-ABC        -> =
+ABC        -> Map
 V/M        -> =
 STAR       -> =
 HASH       -> = | toast "VE3KPW-9" "saved as a waypoint"
@@ -341,7 +243,7 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 37 C3a APRS sent
+## 35 C3a APRS sent
 MENU       -> =
 BACK       -> Home | VoxScreen(true)
 UP         -> =
@@ -390,7 +292,7 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 38 C5 APRS messages
+## 36 C5 APRS messages
 MENU       -> APRS message
 BACK       -> Home | VoxScreen(true)
 UP         -> =
@@ -439,7 +341,7 @@ PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed:
 knob +1    -> =
 knob -1    -> =
 
-## 39 C6 APRS message
+## 37 C6 APRS message
 MENU       -> Compose message
 BACK       -> APRS messages
 UP         -> =
@@ -463,6 +365,104 @@ HASH       -> =
 SIDE1      -> = | Monitor { slot: 0, on: true } | toast "Monitor" "on: tap SIDE1 again"
 SIDE2      -> =
 hold MENU  -> Options
+hold BACK  -> Home | VoxScreen(true)
+hold UP    -> =
+hold DOWN  -> =
+hold LEFT  -> =
+hold RIGHT -> =
+hold ABC   -> =
+hold V/M   -> =
+hold STAR  -> =
+hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
+hold 0     -> =
+hold 1     -> =
+hold 2     -> =
+hold 3     -> =
+hold 4     -> =
+hold 5     -> =
+hold 6     -> =
+hold 7     -> =
+hold 8     -> =
+hold 9     -> =
+hold SIDE1 -> = | Monitor { slot: 0, on: true }; Monitor { slot: 0, on: false }
+hold SIDE2 -> =
+PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed: false }; Transmit { slot: 0, on: true }; Transmit { slot: 0, on: false }; PauseWatch(30); VoxScreen(true)
+knob +1    -> =
+knob -1    -> =
+
+## 38 C8 Channel browser
+MENU       -> =
+BACK       -> Home | VoxScreen(true)
+UP         -> =
+DOWN       -> =
+LEFT       -> =
+RIGHT      -> =
+ABC        -> =
+V/M        -> =
+STAR       -> =
+HASH       -> =
+0          -> =
+1          -> =
+2          -> =
+3          -> =
+4          -> =
+5          -> =
+6          -> =
+7          -> =
+8          -> =
+9          -> =
+SIDE1      -> = | Monitor { slot: 0, on: true } | toast "Monitor" "on: tap SIDE1 again"
+SIDE2      -> =
+hold MENU  -> Options
+hold BACK  -> Home | VoxScreen(true)
+hold UP    -> =
+hold DOWN  -> =
+hold LEFT  -> =
+hold RIGHT -> =
+hold ABC   -> =
+hold V/M   -> =
+hold STAR  -> =
+hold HASH  -> = | popup "Keypad locked" "* all · 0 all but PTT"
+hold 0     -> =
+hold 1     -> =
+hold 2     -> =
+hold 3     -> =
+hold 4     -> =
+hold 5     -> =
+hold 6     -> =
+hold 7     -> =
+hold 8     -> =
+hold 9     -> =
+hold SIDE1 -> = | Monitor { slot: 0, on: true }; Monitor { slot: 0, on: false }
+hold SIDE2 -> =
+PTT        -> Home | TxPlan { tx: 14592000, region: 1, extend: false, confirmed: false }; Transmit { slot: 0, on: true }; Transmit { slot: 0, on: false }; PauseWatch(30); VoxScreen(true)
+knob +1    -> =
+knob -1    -> =
+
+## 39 C11 Zones
+MENU       -> Home | TuneSlot { slot: 0, freq: 14652000 }; SlotParam { slot: 0, param: Mode, value: 1 }; SlotParam { slot: 0, param: Bandwidth, value: 1 }; SlotParam { slot: 0, param: Squelch, value: 4 }; SlotParam { slot: 0, param: RxTone, value: 0 }; SlotParam { slot: 0, param: TxTone, value: 0 }; SlotParam { slot: 0, param: Offset, value: 0 }; SlotParam { slot: 0, param: Power, value: 0 }; SlotParam { slot: 0, param: BusyLock, value: 0 }; SlotParam { slot: 0, param: Reverse, value: 0 }; SlotParam { slot: 0, param: Split, value: 0 }; SlotParam { slot: 0, param: EndTone, value: 0 }; SlotParam { slot: 0, param: Tail, value: 0 }; SlotParam { slot: 0, param: RxOnly, value: 0 }; VoxScreen(true) | toast "Slot A" "Simplex"
+BACK       -> Home | VoxScreen(true)
+UP         -> =
+DOWN       -> =
+LEFT       -> =
+RIGHT      -> =
+ABC        -> Zone editor
+V/M        -> =
+STAR       -> Confirm
+HASH       -> = | toast "New zone" "Zone 7"
+0          -> =
+1          -> =
+2          -> =
+3          -> =
+4          -> =
+5          -> =
+6          -> =
+7          -> =
+8          -> =
+9          -> =
+SIDE1      -> = | Monitor { slot: 0, on: true } | toast "Monitor" "on: tap SIDE1 again"
+SIDE2      -> =
+hold MENU  -> = | toast "No options here" ""
 hold BACK  -> Home | VoxScreen(true)
 hold UP    -> =
 hold DOWN  -> =

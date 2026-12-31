@@ -122,7 +122,8 @@ def installed_image_matches_its_btf(t):
 BUILT = {fl.HELLO, fl.INFO, fl.AUTH, fl.READ, fl.WRITE, fl.DELETE, fl.BEGIN, fl.END, fl.SLOT, fl.BAUD, fl.REBOOT,
          fl.KEY, fl.CMD, fl.MORE, fl.UI, fl.USED, fl.READ_MANY, fl.WRITE_MANY, fl.LOG_READ,
          fl.SUBSCRIBE, fl.HEARD, fl.MSGS, fl.MSG_SEND, fl.MSG_STOP, fl.MSG_DELETE, fl.MSG_READ, fl.AUDIO, fl.STREAM, fl.Z,
-         0x60, fl.DATA_READ, fl.DATA_WRITE, fl.CLOCK, fl.STATE, fl.TUNE, fl.BEACON, fl.PHONE_POS, fl.SSB_WRITE}
+         0x60, fl.DATA_READ, fl.DATA_WRITE, fl.CLOCK, fl.STATE, fl.TUNE, fl.BEACON, fl.PHONE_POS, fl.SSB_WRITE,
+         fl.TIME_SYNC, fl.TIME_SET}
 # EVENT (0x51): radio to PC only. 0x60 STOCK_RESTORE (decision 261): calibration and the update area are refused by
 # ferrite_core::restore::allowed (host-tested), and it is cable only (refused here). DATA_READ and DATA_WRITE (LINK-59,
 # LINK-60, decision 333): calibration and the update area refused by ferrite_core::link::data::allowed, checked below.
@@ -325,9 +326,9 @@ def channel_squelch_override(t):
 
 
 @test("TSRCH-8", "DEC-1", "SAFE-16", pages=("Counter", "Home"))
-def counter_and_decoders_never_key(t):
-    """The frequency counter (hold SIDE2) and a decoder running (the pager, 0 4 2 2 Decode) only receive: the radio's own
-    keyed state stays idle throughout (`status`)."""
+def counter_never_keys(t):
+    """The frequency counter (hold SIDE2) only receives: the radio's own keyed state stays idle throughout
+    (`status`)."""
     t.home()
     u = t.press("SIDE2", long=True)
     t.eq(u.id, "Counter", "hold SIDE2: the counter")
@@ -336,14 +337,6 @@ def counter_and_decoders_never_key(t):
     while time.time() < end:
         keyed.add(fl.parse_status(t.r.status_text())["keyed"])
     t.eq(keyed, {None}, "the counter: never keyed")
-    t.home()
-    t.set("0 4 2 2", "On")
-    end = time.time() + 3
-    keyed = set()
-    while time.time() < end:
-        keyed.add(fl.parse_status(t.r.status_text())["keyed"])
-    t.set("0 4 2 2", "Off")
-    t.eq(keyed, {None}, "the pager decoding: never keyed")
 
 
 @test("TERM-36.6", needs=("bench",), where="radio", pages=("Home",))

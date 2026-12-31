@@ -720,7 +720,7 @@ pub const NL: &[u8] = b"\r\n";
 
 /// `sys`: the image, the clock and the MCU, then ` uid ` and the 96-bit unique ID (three words, lowest first).
 pub fn sys_line(o: &mut impl Out, version: &str, mhz: u32, idcode: u32, flash_kb: u32, uid: [u32; 3]) {
-    o.put(b"Ferrite reader ");
+    o.put(b"Cementite reader ");
     o.put(version.as_bytes());
     o.put(b"  clock ");
     dec(o, mhz);
@@ -1023,8 +1023,8 @@ mod tests {
     #[test]
     fn answers_are_hwtests_lines() {
         let s = text(|o| sys_line(o, "v0.1.0", 120, 0x7005_0344, 1024, [0x3F2A_91C0, 0x7D44_0123, 0x89AB_CDEF]));
-        assert_eq!(s, "Ferrite reader v0.1.0  clock 120 MHz  mcu idcode 70050344  flash 1024 KB  uid 3F2A91C07D44012389ABCDEF\r\n");
-        assert!(!s.contains("Ferrite terminal"));
+        assert_eq!(s, "Cementite reader v0.1.0  clock 120 MHz  mcu idcode 70050344  flash 1024 KB  uid 3F2A91C07D44012389ABCDEF\r\n");
+        assert!(!s.contains("Cementite terminal"));
         let s = text(|o| sys_line(o, "v0.1.0", 120, 0, 0, [1, 0, 0xA]));
         assert!(s.ends_with(" uid 00000001000000000000000A\r\n"));
         let f = FlashInfo { jedec: 0xEF4016, status: 0, uid: [0xA0, 1, 2, 3, 4, 5, 6, 0xFF], cal_sum: 0x1234, cal_blank: false };

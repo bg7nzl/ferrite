@@ -22,6 +22,8 @@
 //! [`Track`] remembers what the session has (the lines' text, 1 KB; a line it has no room for by its hash, then
 //! sent whole when it changes), so the delta is exact. Pure logic: the radio and the host tests run the same code.
 
+use crate::fnv::{fnv, FNV0};
+
 /// The most lines the compact form carries (the readback's first ones).
 pub const LINES: usize = 48;
 /// The text kept of what the session has; lines past it are kept by hash and sent whole when they change.
@@ -79,16 +81,6 @@ pub const DICT: [&[u8]; 31] = [
     b" keyed=",
     b"qmenu \"",
 ];
-
-pub const FNV0: u32 = 0x811C_9DC5;
-
-/// FNV-1a 32 of `b`, from `h`.
-pub fn fnv(mut h: u32, b: &[u8]) -> u32 {
-    for &c in b {
-        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
-    }
-    h
-}
 
 /// `t` coded with [`DICT`] (the longest entry that matches, else the byte) into `out`: the length, or None if it
 /// doesn't fit.

@@ -2,6 +2,7 @@
 //! and large, the beacon waiting for the relay, and the messages list with sent messages in their states. The
 //! simulated APRS task ([`ferrite_app::sample::Sample::aprs_tick`]) runs once a second as in the simulator.
 
+use ferrite_app::chan::ChannelStore;
 use ferrite_app::data::{Data, Draft, Op};
 use ferrite_app::sample::Sample;
 use ferrite_app::screens::nav::Dest;
@@ -38,9 +39,9 @@ impl Shot {
                 let ok = ferrite_core::txplan::relay_ok(a.tuned_freq(a.active()), a.aprs_freq());
                 // APRS-29: beacons alone run the beacon's timer too (the card's countdown).
                 let on = a.aprs_on() || a.aprs_holder() == Some(ferrite_app::aprs::Holder::Beacon);
-                let n = self.store.aprs_tick(self.t / 1000, on, ok);
+                let n = self.store.aprs_tick(self.t / 1000, on, ok, a.beacon_fix(self.store.data().fix()));
                 if let Some((from, text)) = n.inbound {
-                    a.notify(from.as_bytes(), text.as_bytes(), false);
+                    a.notify(from.as_bytes(), text.as_bytes());
                 }
                 if let Some(what) = n.tx {
                     if ferrite_app::screens::transmit::auto_tx(a, 2, what.as_bytes()) {

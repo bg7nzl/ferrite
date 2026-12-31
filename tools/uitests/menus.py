@@ -5,7 +5,7 @@ from .core import test
 
 QUICK_ROWS = ["Squelch", "TX power", "Mode", "Tones", "Offset", "Step", "Watch", "Channel", "Battery Save",
               "More"]
-GROUPS = ["Watch and scan", "Channels", "Tools", "Decoders and alerts", "APRS", "GPS and time",
+GROUPS = ["Watch and scan", "Channels", "Tools", "Digital Modes", "APRS", "GPS and time",
           "Display, sound, power", "Transmit", "System"]
 CHIP_WORDS = re.compile(r"BK4829|SI4732|BT513|W25Q|AT32|ST7789", re.I)
 

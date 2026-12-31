@@ -2,7 +2,8 @@
 //! and what the decoder slot hands the APRS task for an FX.25 transmission with errors.
 
 use ferrite_core::audio::{afsk_tx, tx_bits, uafsk, TxBits};
-use ferrite_core::decoders::{Decoder, Found, RATE_HZ};
+use ferrite_core::decoders::{Claim, DecoderPool, Found, RATE_HZ};
+use ferrite_core::msg::DecoderKind;
 use uafsk::ufx25::{Encoder, Receiver, MODES};
 
 /// An APRS position frame (AX.25 without its FCS).
@@ -57,19 +58,24 @@ fn receive_corrects_a_damaged_block() {
     let mut audio = vec![0i16; 1200];
     audio.extend(uafsk::Modulator::from_bits(enc.bits(cfg.preamble, cfg.postamble), cfg));
     audio.extend([0i16; 2400]);
-    let mut slot = Decoder::afsk();
+    let slot = DecoderPool::new();
+    slot.set(Claim::None, DecoderKind::Afsk);
     let (mut plain, mut fixed) = (0, Vec::new());
     for half in audio.chunks(24) {
-        slot.push(half, |x| match x {
-            Found::Frame(_) => plain += 1,
-            Found::Fx25(b) => {
-                let mut b = *b;
-                if let Some(d) = b.decode() {
-                    fixed.push((d.frame.to_vec(), d.corrected, d.check, d.duplicate));
+        slot.push(
+            half,
+            |x| match x {
+                Found::Frame(_) => plain += 1,
+                Found::Fx25(b) => {
+                    let mut b = *b;
+                    if let Some(d) = b.decode() {
+                        fixed.push((d.frame.to_vec(), d.corrected, d.check, d.duplicate));
+                    }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            },
+            |_| {},
+        );
     }
     assert_eq!(plain, 0);
     assert_eq!(fixed, [(f, 8, 16, false)]);

@@ -171,17 +171,23 @@ impl Persist for SlotCfg {
 }
 persist!(Settings {
     callsign, owner, boot_card, region, extend_tx, extend_warned, tz, clock, clock_gps, units, layout, theme,
-    pin_mode, pin, pin_len, pin_misses, pin_wait, bt, same, fm_freq, fm_step, fm_agc, fm_monitor, setup_done,
-    home_ch, xb, hf, cable_port, coord_fmt, fixed_on, fixed, fixed_alt, same_codes, scope_bars, scope_step,
+    pin_mode, pin, pin_len, pin_misses, pin_wait, bt, spare_same, fm_freq, fm_step, fm_agc, fm_monitor, setup_done,
+    home_ch, xb, hf, cable_port, coord_fmt, fixed_on, fixed, fixed_alt, spare_same_codes, scope_bars, scope_step,
     scope_dwell, scope_trig, scope_line, scope_wf, scope_mode, term_colour,
     aprs_mode, predictive,
     lpm, lpm_below, spare_tokens, backlight, keypad_light, leds, auto_off, auto_lock, dtmf_sidetone, arrival_tone,
-} bits { show_hidden, chan_only, cable_log, aprs_fixed, scan_tx, acars_text, pocsag_named } then { pon, pon_text, tone_level, scan_resume, scan_prio, tail_mode, tail_phase, end_tone, dtmf_ms, dtmf_delay, cw_id, gps, gps_rxtx, arrival, kiss_port, pocsag_on, pocsag_freq, pocsag_cap, popups, key_beep, beep_vol, alert_tones, vox, vox_level, vox_tail, fm_sleep, brightness, brightness_night, tx_light, wake_on, spare_temp, mic_gain, tx_timeout, menu_timeout, pause_time, spare_lock, busy_default, smeter_dbm, ch_display, scan_down, scan_return_hit, msg_vol, mcu_fixed, sq_chip_old, aprs_mute, dtmf_rx, aprs_share, local, sat_min_el, decode_log, sq_soft, tracker, kiss_via, mic_v2, pocsag_fast, acars_freq, resume_tool, theme_color, air_freq });
+} bits { show_hidden, chan_only, cable_log, aprs_fixed, scan_tx, acars_text, spare_pager_named } then { pon, pon_text, tone_level, scan_resume, scan_prio, tail_mode, tail_phase, end_tone, dtmf_ms, dtmf_delay, cw_id, gps, gps_rxtx, arrival, kiss_port, spare_pager_on, spare_pager_freq, spare_pager_cap, spare_popups, key_beep, beep_vol, alert_tones, vox, vox_level, vox_tail, fm_sleep, brightness, brightness_night, tx_light, wake_on, spare_temp, mic_gain, tx_timeout, menu_timeout, pause_time, spare_lock, busy_default, smeter_dbm, ch_display, scan_down, scan_return_hit, msg_vol, mcu_fixed, sq_chip_old, aprs_mute, spare_dtmf_rx, aprs_share, local, sat_min_el, decode_log, sq_soft, tracker, kiss_via, mic_v2, spare_pager_fast, acars_freq, resume_tool, theme_color, air_freq, ftx_grid, ftx_tx_hz, ftx_hold_tx, ftx_power, ftx_proto, ftx_qso_mode, ftx_rs44_xit, ftx_shape, ftx_band, ftx_prop, ftx_sat_name });
 
 /// The format of [`App::save_state`]; a reader of a different one keeps the defaults. 2 (decision 333): a slot's
 /// zone is 2 bytes; version 1's one byte (255 no zone, 254 Local) still reads, so a settings record copied over
 /// from layout 2 by Console's update keeps its slots.
 pub const STATE_VERSION: u8 = 2;
+
+/// Settings bytes after `air_freq`: `ftx_grid` (6), `ftx_tx_hz` (2), `ftx_hold_tx` (1), `ftx_power` (1),
+/// `ftx_proto` (1), `ftx_qso_mode` (1), `ftx_rs44_xit` (2), `ftx_shape` (1), `ftx_band` (1), `ftx_prop` (1) and
+/// `ftx_sat_name` (4). An older record ends before them and keeps the defaults.
+#[cfg(test)]
+pub(crate) const FTX_SETTINGS_TAIL: usize = 6 + 2 + 1 + 1 + 1 + 1 + 2 + 1 + 1 + 1 + 4;
 
 impl App {
     /// The App's part of what survives a power cycle: the active slot, watch, Battery Save and each slot (VFO or
@@ -362,9 +368,9 @@ mod tests {
     /// 5's Local zone (CHAN-34), the satellite list's minimum elevation (SAT-22) and 0 5 9 8's decode log
     /// (APRS-56), a byte each; then 0 9 5's squelch again at the end (SQL-18.3, SQL-18.7: the old byte is ignored);
     /// then 0 5 3's Tracker and 0 5 8's KISS port (APRS-29.2, KISS-6.1), 0.9.6's mark (VOX-15.1), 0 4 2 5's speed
-    /// (DEC-23), the ACARS frequency (ACARS-3) and the tool to reopen (BOOT-19); then 0 7 1 2's colour (DISP-18.2); then 0 7 3 4's airband
-    /// display (VFO-18.3), last.
-    const AFTER_SPARE: usize = 28;
+    /// (DEC-23), the ACARS frequency (ACARS-3) and the tool to reopen (BOOT-19); then 0 7 1 2's colour (DISP-18.2);
+    /// then 0 7 3 4's airband display (VFO-18.3); then the FTX settings ([`FTX_SETTINGS_TAIL`]).
+    const AFTER_SPARE: usize = 28 + super::FTX_SETTINGS_TAIL;
 
     /// APRS-29.2, KISS-6.1: 0 5 3's Tracker and 0 5 8's KISS port are saved; a record from before them (0.9.5) loads
     /// with Tracker off and the port Bluetooth, so no radio starts beaconing on its own after the update.
@@ -377,7 +383,7 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert_eq!((b.tracker, b.kiss_via, b.aprs_select()), (true, 1, 1));
         let mut old = Settings::DEFAULT;
-        old.load(&mut SliceSource(&v.0[..v.0.len() - 8])); // 0.9.5's: no Tracker, KISS port, 0.9.6 mark, 0 4 2 5, ACARS frequency, tool, colour or airband display
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 8 - super::FTX_SETTINGS_TAIL])); // 0.9.5's: no Tracker, KISS port, 0.9.6 mark, 0 4 2 5, ACARS frequency, tool, colour, airband display or FT8 tail
         assert_eq!((old.tracker, old.kiss_via, old.aprs_select()), (false, 2, 0));
     }
 
@@ -442,9 +448,215 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert!(b.air_freq, "saved and loaded");
         let mut old = Settings::DEFAULT;
-        old.load(&mut SliceSource(&v.0[..v.0.len() - 1])); // before 0 7 3 4's byte
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 1 - super::FTX_SETTINGS_TAIL])); // before 0 7 3 4's byte and the FT8 tail
         assert!(!old.air_freq, "an older record shows the channel names");
         assert_eq!(old.theme_color, 2, "the settings before it load as saved");
+        let mut kept = Settings::DEFAULT;
+        kept.load(&mut SliceSource(&v.0[..v.0.len() - super::FTX_SETTINGS_TAIL])); // ends on 0 7 3 4, before the FT8 tail
+        assert!(kept.air_freq, "a record ending on 0 7 3 4 keeps the airband choice");
+        assert_eq!(kept.theme_color, 2, "the colour before it loads as saved");
+        assert_eq!(
+            (kept.ftx_grid, kept.ftx_tx_hz, kept.ftx_hold_tx, kept.ftx_power, kept.ftx_proto, kept.ftx_qso_mode, kept.ftx_rs44_xit, kept.ftx_prop, kept.ftx_sat_name),
+            (
+                Settings::DEFAULT.ftx_grid,
+                Settings::DEFAULT.ftx_tx_hz,
+                Settings::DEFAULT.ftx_hold_tx,
+                Settings::DEFAULT.ftx_power,
+                Settings::DEFAULT.ftx_proto,
+                Settings::DEFAULT.ftx_qso_mode,
+                Settings::DEFAULT.ftx_rs44_xit,
+                Settings::DEFAULT.ftx_prop,
+                Settings::DEFAULT.ftx_sat_name,
+            ),
+            "the FTX tail stays at the defaults"
+        );
+    }
+
+    /// The store's `Limit` (ferrite-store `store.rs:2351`): at most the record's stated length. The settings
+    /// loader (`store.rs:1018`) reads the settings through it and then calls `sanitize`, so a cut record can
+    /// never read past its length.
+    struct Limit<'a> {
+        inner: &'a [u8],
+        left: usize,
+    }
+
+    impl Limit<'_> {
+        fn skip(&mut self) {
+            self.inner = &self.inner[self.inner.len().min(self.left)..];
+            self.left = 0;
+        }
+    }
+
+    impl Source for Limit<'_> {
+        fn take(&mut self, out: &mut [u8]) -> bool {
+            if out.len() > self.left || self.inner.len() < out.len() {
+                return false;
+            }
+            let (a, b) = self.inner.split_at(out.len());
+            out.copy_from_slice(a);
+            self.inner = b;
+            self.left -= out.len();
+            true
+        }
+    }
+
+    /// The protocol is saved: FT4 reads back FT4, a record from before it reads FT8, and a damaged byte is
+    /// sanitized back to FT8 (`store.rs:1018`'s `load_settings` → `sanitize`). The QSO mode byte follows it
+    /// (T3-01), so the whole FTX tail is cut to read the protocol's default.
+    #[test]
+    fn ftx_proto_round_trips_and_a_damaged_one_reads_ft8() {
+        let mut v = Vec2(std::vec::Vec::new());
+        Settings { ftx_proto: 1, ..Settings::DEFAULT }.save(&mut v);
+        let mut b = Settings::DEFAULT;
+        b.load(&mut SliceSource(&v.0));
+        assert_eq!(b.ftx_proto, 1, "saved FT4 loads FT4");
+        let mut old = Settings::DEFAULT;
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 11])); // ftx_proto; QSO mode, RS44 XIT, shaping, band, prop and sat_name follow it
+        assert_eq!(old.ftx_proto, 0, "a record from before the byte reads FT8");
+        let mut w = v.0.clone();
+        w[v.0.len() - 11] = 2;
+        let mut c = Settings::DEFAULT;
+        c.load(&mut SliceSource(&w));
+        c.sanitize();
+        assert_eq!(c.ftx_proto, 0, "a damaged byte is FT8");
+    }
+
+    /// A settings record cut at every point from before the FTX tail through its end: the full record reads the
+    /// saved FT4, Stateless, satellite settings and band, and every shorter one reads the defaults, FT8 and State
+    /// (each byte's own default). `FTX_SETTINGS_TAIL` grows with the tail; the range follows it. Read through the
+    /// loader's `Limit`, upgrades and `sanitize` as `store.rs:1018` does, not a bare slice.
+    #[test]
+    fn every_ftx_tail_cut_reads_the_missing_protocol_as_ft8() {
+        use crate::settings::QsoMode;
+        let mut full = Vec2(std::vec::Vec::new());
+        Settings { ftx_proto: 1, ftx_qso_mode: QsoMode::Stateless as u8, ftx_rs44_xit: -30, ftx_shape: 2, ftx_band: crate::ftx::encode_band(ferrite_core::msg::FtxProto::Ft4, 5), ftx_prop: ferrite_core::ftx_qso::FtxProp::Satellite.byte(), ftx_sat_name: 44_909, ..Settings::DEFAULT }.save(&mut full);
+        let body = full.0.len() - super::FTX_SETTINGS_TAIL;
+        let n = full.0.len();
+        for cut in body..=n {
+            let mut b = Settings::DEFAULT;
+            let mut r = Limit { inner: &full.0, left: cut };
+            b.mic_v2 = false; // as the store's loader sets it before reading VOX-15.1's upgrade
+            b.load(&mut r);
+            r.skip();
+            b.mic_upgrade();
+            b.ftx_upgrade();
+            b.sanitize();
+            // Tail order: protocol, QSO mode, the 2-byte RS44 XIT, shaping, the band byte, prop and the 4-byte
+            // sat_name. An i16 or u32 loads only when all of its bytes are kept.
+            let proto = if cut >= n - 10 { 1 } else { 0 };
+            let qso = if cut >= n - 9 { 0 } else { QsoMode::State as u8 };
+            let xit = if cut >= n - 7 { -30 } else { 0 };
+            let shape = if cut >= n - 6 { 2 } else { 0 };
+            let band = if cut >= n - 5 { crate::ftx::encode_band(ferrite_core::msg::FtxProto::Ft4, 5) } else { 0 };
+            let prop = if cut >= n - 4 { ferrite_core::ftx_qso::FtxProp::Satellite.byte() } else { 0 };
+            let sat = if cut == n { 44_909 } else { 0 };
+            assert_eq!(b.ftx_proto, proto, "cut {cut}: FT4 only when the protocol byte is kept, else the default FT8");
+            assert_eq!(b.ftx_qso_mode, qso, "cut {cut}: Stateless only when the QSO mode byte is kept, else the default State");
+            assert_eq!(b.ftx_rs44_xit, xit, "cut {cut}: the trim only when both of its bytes are kept, else 0");
+            assert_eq!(b.ftx_shape, shape, "cut {cut}: GFSK-2 only when the shaping byte is kept, else the default FSK");
+            assert_eq!(b.ftx_band, band, "cut {cut}: the band only when its byte is kept, else the default");
+            assert_eq!(b.ftx_prop, prop, "cut {cut}: satellite only when the prop byte is kept, else the default terrestrial");
+            assert_eq!(b.ftx_sat_name, sat, "cut {cut}: the satellite only when all four bytes are kept, else none");
+        }
+    }
+
+    /// The FTX propagation fields round-trip; a damaged `ftx_prop` is sanitized to terrestrial and `ftx_sat_name`
+    /// is not range-cleaned; `FtxProp`'s byte conversions treat every illegal byte as terrestrial.
+    #[test]
+    fn ftx_prop_and_sat_name_round_trip_and_a_damaged_one_is_terrestrial() {
+        use ferrite_core::ftx_qso::FtxProp;
+        let mut v = Vec2(std::vec::Vec::new());
+        Settings { ftx_prop: FtxProp::Satellite.byte(), ftx_sat_name: 44_909, ..Settings::DEFAULT }.save(&mut v);
+        let mut b = Settings::DEFAULT;
+        b.load(&mut SliceSource(&v.0));
+        assert_eq!((b.ftx_prop, b.ftx_sat_name), (1, 44_909), "saved satellite and its id load");
+        assert_eq!((FtxProp::from_byte(1), FtxProp::from_byte(1).byte()), (FtxProp::Satellite, 1));
+        for bad in [0u8, 2, 255] {
+            assert_eq!(FtxProp::from_byte(bad), FtxProp::Terrestrial, "{bad}");
+        }
+        assert_eq!(FtxProp::Terrestrial.byte(), 0);
+        for bad in [2u8, 3, 255] {
+            let mut s = Settings { ftx_prop: bad, ..Settings::DEFAULT };
+            s.sanitize();
+            assert_eq!(s.ftx_prop, 0, "{bad}: a damaged prop is terrestrial");
+        }
+        let mut s = Settings { ftx_sat_name: u32::MAX, ..Settings::DEFAULT };
+        s.sanitize();
+        assert_eq!(s.ftx_sat_name, u32::MAX, "the satellite id is not range-cleaned");
+    }
+
+    /// The previous firmware stored the FT4 satellite dial item as `ftx_band == 0x8B` (FT4 tag and item 11) and
+    /// ended its settings record there, before `ftx_prop` and `ftx_sat_name`. Through every cut of that old
+    /// record: when the band byte is kept the migration turns it into RS-44 (prop 1, id 44_909, FT4, band 0);
+    /// when it is cut away nothing migrates. A terrestrial old record stays terrestrial and keeps its band.
+    #[test]
+    fn an_old_ft4_satellite_band_migrates_through_every_cut() {
+        use crate::settings::QsoMode;
+        let mut full = Vec2(std::vec::Vec::new());
+        Settings { ftx_proto: 1, ftx_qso_mode: QsoMode::Stateless as u8, ftx_rs44_xit: -30, ftx_shape: 2, ftx_band: 0x8B, ..Settings::DEFAULT }.save(&mut full);
+        let old = &full.0[..full.0.len() - 5]; // the old record ends after ftx_band: no prop (1) or sat_name (4)
+        let body = old.len() - (super::FTX_SETTINGS_TAIL - 5);
+        for cut in body..=old.len() {
+            let mut b = Settings::DEFAULT;
+            let mut r = Limit { inner: old, left: cut };
+            b.mic_v2 = false;
+            b.load(&mut r);
+            r.skip();
+            b.mic_upgrade();
+            b.ftx_upgrade();
+            b.sanitize();
+            if cut == old.len() {
+                assert_eq!(
+                    (b.ftx_prop, b.ftx_sat_name, b.ftx_proto, b.ftx_band),
+                    (1, 44_909, 1, 0),
+                    "cut {cut}: the old FT4 satellite band migrates to RS-44"
+                );
+            } else {
+                assert_eq!((b.ftx_prop, b.ftx_sat_name, b.ftx_band), (0, 0, 0), "cut {cut}: no band byte, no migration");
+                let proto = if cut >= old.len() - 5 { 1 } else { 0 };
+                assert_eq!(b.ftx_proto, proto, "cut {cut}: the protocol stays as found");
+            }
+        }
+        // A terrestrial old record (FT4 20 m, item 4 = 0x84) is left alone.
+        let mut ground = Vec2(std::vec::Vec::new());
+        Settings { ftx_proto: 1, ftx_band: crate::ftx::encode_band(ferrite_core::msg::FtxProto::Ft4, 3), ..Settings::DEFAULT }.save(&mut ground);
+        let old = &ground.0[..ground.0.len() - 5];
+        let mut b = Settings::DEFAULT;
+        let mut r = Limit { inner: old, left: old.len() };
+        b.mic_v2 = false;
+        b.load(&mut r);
+        r.skip();
+        b.mic_upgrade();
+        b.ftx_upgrade();
+        b.sanitize();
+        assert_eq!(
+            (b.ftx_prop, b.ftx_sat_name, b.ftx_proto, b.ftx_band),
+            (0, 0, 1, crate::ftx::encode_band(ferrite_core::msg::FtxProto::Ft4, 3)),
+            "a terrestrial old record stays as it was"
+        );
+    }
+
+    /// RS44 XIT is saved in 0.1 kHz steps. A record from before the field stays at 0, and a value outside
+    /// ±10.0 kHz is brought back to 0.
+    #[test]
+    fn rs44_xit_round_trips_and_a_damaged_one_is_zero() {
+        let mut v = Vec2(std::vec::Vec::new());
+        Settings { ftx_rs44_xit: -30, ..Settings::DEFAULT }.save(&mut v);
+        let mut b = Settings::DEFAULT;
+        b.load(&mut SliceSource(&v.0));
+        assert_eq!(b.ftx_rs44_xit, -30, "saved −3.0 kHz loads −3.0 kHz");
+        let mut old = Settings { ftx_rs44_xit: 40, ftx_shape: 1, ..Settings::DEFAULT };
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 9])); // xit, shaping, band, prop and sat_name cut off
+        assert_eq!(old.ftx_rs44_xit, 40, "a record from before the field leaves the value it already had");
+        assert_eq!(old.ftx_shape, 1, "and one from before the shaping byte leaves the shaping alone");
+        for bad in [101i16, -101, i16::MAX, i16::MIN] {
+            let mut d = Settings { ftx_rs44_xit: bad, ..Settings::DEFAULT };
+            d.sanitize();
+            assert_eq!(d.ftx_rs44_xit, 0, "{bad}");
+        }
+        let mut edge = Settings { ftx_rs44_xit: -100, ..Settings::DEFAULT };
+        edge.sanitize();
+        assert_eq!(edge.ftx_rs44_xit, -100, "−10.0 kHz is in range");
     }
 
     /// DISP-18.2: 0 7 1 2's colour is saved, a record from before it loads Phosphor, and a damaged one loads as
@@ -457,11 +669,11 @@ mod tests {
         b.load(&mut SliceSource(&v.0));
         assert_eq!((b.theme, b.theme_color), (ferrite_ui::theme::COLOR, 5), "saved and loaded");
         let mut old = Settings { theme_color: 3, ..Settings::DEFAULT };
-        old.load(&mut SliceSource(&v.0[..v.0.len() - 2])); // before 0 7 1 2's byte
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 2 - super::FTX_SETTINGS_TAIL])); // before 0 7 1 2's byte, the airband display and the FT8 tail
         assert_eq!(old.theme_color, 3, "an older record leaves the colour as it was (Phosphor, the default, at power-on)");
         assert_eq!(old.theme, ferrite_ui::theme::COLOR, "the settings before it load as saved");
         let mut fresh = Settings::DEFAULT;
-        fresh.load(&mut SliceSource(&v.0[..v.0.len() - 2]));
+        fresh.load(&mut SliceSource(&v.0[..v.0.len() - 2 - super::FTX_SETTINGS_TAIL]));
         assert_eq!(fresh.theme_color, 0, "from the defaults: Phosphor");
         let mut b = Settings { theme_color: crate::settings::COLORS.len() as u8, ..Settings::DEFAULT };
         b.sanitize();
@@ -479,8 +691,9 @@ mod tests {
             a.save(&mut v);
             let mut b = Settings::DEFAULT;
             b.mic_v2 = false; // as the store's loader sets it
-            b.load(&mut SliceSource(&v.0[..v.0.len() - 6])); // before `mic_v2`, 0 4 2 5's speed, the ACARS frequency, the resumed tool, the colour and the airband display
+            b.load(&mut SliceSource(&v.0[..v.0.len() - 6 - super::FTX_SETTINGS_TAIL])); // before `mic_v2`, 0 4 2 5's speed, the ACARS frequency, the resumed tool, the colour, the airband display and the FT8 tail
             b.mic_upgrade();
+            b.ftx_upgrade();
             assert_eq!((b.mic_gain, b.mic_v2), (want, true), "old record at {stored}");
         }
         let mut a = Settings::DEFAULT;
@@ -491,6 +704,7 @@ mod tests {
         b.mic_v2 = false;
         b.load(&mut SliceSource(&v.0));
         b.mic_upgrade();
+        b.ftx_upgrade();
         assert_eq!(b.mic_gain, 5, "a 0.9.6 record's 5 is a choice");
     }
 
@@ -513,8 +727,7 @@ mod tests {
     #[test]
     fn record_fits_the_store() {
         let leak = || -> &'static mut Settings { std::boxed::Box::leak(std::boxed::Box::new(Settings::DEFAULT)) };
-        let alert = || std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        let a = App::new(leak(), alert());
+        let a = App::new(leak());
         let mut c = Count(2);
         Settings::DEFAULT.save(&mut c);
         a.save_state(&mut c);
@@ -545,14 +758,13 @@ mod tests {
             s.aprs_mode = aprs;
             std::boxed::Box::leak(std::boxed::Box::new(s))
         };
-        let alert = || std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        let mut a = App::new(leak(true), alert());
+        let mut a = App::new(leak(true));
         a.set_watch(0);
         a.active = 2;
         a.mute = 0b100;
         let mut v = Vec2(std::vec::Vec::new());
         a.save_state(&mut v);
-        let mut b = App::new(leak(true), alert());
+        let mut b = App::new(leak(true));
         b.restore_state(&mut SliceSource(&v.0), &store);
         assert_eq!(b.active, 2);
         assert!(b.out.q.len() <= 24, "{} waiting: the queue (32) keeps room past the burst", b.out.q.len());
@@ -565,26 +777,25 @@ mod tests {
     fn app_state_round_trip() {
         let store = Sample::new();
         let leak = || -> &'static mut Settings { std::boxed::Box::leak(std::boxed::Box::new(Settings::DEFAULT)) };
-        let alert = || std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        let mut a = App::new(leak(), alert());
+        let mut a = App::new(leak());
         a.set_channel(1, 1, 1, &store);
         a.set_watch(2);
         a.slots[0].vfo = 14_652_000;
         a.active = 2;
         let mut v = Vec2(std::vec::Vec::new());
         a.save_state(&mut v);
-        let mut b = App::new(leak(), alert());
+        let mut b = App::new(leak());
         b.restore_state(&mut SliceSource(&v.0), &store);
         assert_eq!(b.active, 2);
         assert_eq!(b.watch, 2);
         assert_eq!(boot_cmds(&mut b), [Some(2), Some(0b111), Some(0)], "MODE-6.5: active, watch, APRS slot");
-        assert_eq!(boot_cmds(&mut App::new(leak(), alert()))[0], Some(0), "first boot: App::new alone");
+        assert_eq!(boot_cmds(&mut App::new(leak()))[0], Some(0), "first boot: App::new alone");
 
         assert_eq!(b.slots[0].vfo, 14_652_000);
         assert_eq!(b.slots[1].ch.map(|c| c.num), a.slots[1].ch.map(|c| c.num));
         assert!(!b.slots[1].vfo_mode);
         // A record of another format leaves everything as it was.
-        let mut c = App::new(leak(), alert());
+        let mut c = App::new(leak());
         v.0[0] = 99;
         c.restore_state(&mut SliceSource(&v.0), &store);
         assert_eq!(c.active, 0);

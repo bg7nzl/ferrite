@@ -10,7 +10,7 @@ queued). Lines that can't be AX.25 (a letter SSID from a D-STAR gateway or a hot
 go out as third-party packets from --call, as an iGate sends them (--no-third-party skips them).
 
 For the bench only: the sending radio must be on its tx-bench build with Dry TX on (0 8 8 5) and its APRS
-frequency at 145.495 (0 5 4), its cable port on KISS (0 9 2 3), per the rules in CLAUDE.md. A frame from APRS-IS
+frequency at 145.495 (0 5 4 1), its cable port on KISS (0 9 2 3), per the rules in CLAUDE.md. A frame from APRS-IS
 on the air would be an iGate's job; with Dry TX at 145.495 nothing leaves the bench.
 """
 import argparse

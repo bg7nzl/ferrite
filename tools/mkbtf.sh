@@ -43,7 +43,8 @@ case "$2" in
         name="$name-${2#clock-}"
         case "$build" in *--features*) build="$build,$2" ;; *) build="$build --features $2" ;; esac ;;
     no-vt100)
-        # decision 342: without the terminal's full-screen pages (the command line stays), to compare sizes
+        # Old alias for `just image tx` (decision 342): the default firmware build no longer has vt100 or lz
+        # (Dec 27, 2026: saves static RAM and MCU flash), so `tx` already matches this feature set.
         name="$name-novt100"
         case "$build" in *--features*) build="$build,sat-predict --no-default-features" ;; *) build="$build --features sat-predict --no-default-features" ;; esac ;;
     *) echo "unknown clock or variant: $2" >&2; exit 2 ;;
@@ -57,6 +58,9 @@ if [ "$elf" = ferrite ]; then
     # SAFE-8.3 (ferrite#73): the interrupt tasks' stack budgets, the same way.
     check=$(python3 tools/stackcheck.py 2>&1) || { echo "$check"; exit 1; }
     echo "$check" | tail -1
+    # APRS-56.7 (ferrite#566): registers changed at more than one priority go through modify_shared.
+    check=$(python3 tools/regcheck.py 2>&1) || { echo "$check"; exit 1; }
+    echo "$check" | tail -1
 fi
 bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin
 if [ "$elf" != ferrite ]; then
@@ -69,6 +73,18 @@ if [ "$elf" != ferrite ]; then
 fi
 "$bin/llvm-objcopy" -O binary "target/thumbv7em-none-eabihf/release/$elf" "target/$name.bin"
 python3 tools/btf.py pack "target/$name.bin" "target/$name.btf"
+if [ "$elf" = ferrite ]; then
+    # Console's firmware.rs (CEMENTITE_MARK) and tools/flash.py know a Cementite image by "Cementite terminal"
+    # in the MCU image alone, never the text pack: a text moved into the pack must not take the last one with it.
+    python3 - "target/$name.btf" <<'PY'
+import sys
+sys.path.insert(0, "tools")
+import btf
+img, _ = btf.unpack(open(sys.argv[1], "rb").read())
+if b"Cementite terminal" not in img:
+    sys.exit('the image carries no "Cementite terminal" mark: Console and flash.py would take it for stock')
+PY
+fi
 python3 tools/flash.py --dry-run - "target/$name.btf"
 shasum -a 256 "target/$name.btf"
 # The update file (decision 335, UPD-20): the image and its SPI parts in one .ffw beside the .btf, unsigned (CI
@@ -76,7 +92,14 @@ shasum -a 256 "target/$name.btf"
 if [ "$elf" = ferrite ]; then
     bid=$(python3 tools/ffw.py build-id "target/$name.bin")
     rm -rf "target/parts/$name"
-    cargo run -q -p ferrite-sim --bin ferrite-mkparts -- --build "$bid" "target/parts/$name" > /dev/null
+    # The receive-only user pack matches firmware without `acars`: no ACARS help strings, no airline table.
+    # The tx user pack and the bench packs (`tx`, `bringup`, `tx-bench`) keep both.
+    parts_feat=""
+    case "$1" in
+        "") parts_feat="--no-default-features" ;;
+        *) ;;
+    esac
+    cargo run -q -p ferrite-sim --bin ferrite-mkparts $parts_feat -- --build "$bid" "target/parts/$name" > /dev/null
     ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
     kind=${name#ferrite}; kind=${kind#-}
     python3 tools/ffw.py pack "target/$name.ffw" --btf "target/$name.btf" --parts "target/parts/$name" \

@@ -38,6 +38,15 @@ impl<'a> Ring<'a> {
         true
     }
 
+    /// Consumer side: the next byte without taking it.
+    pub fn peek(&self) -> Option<u8> {
+        let t = self.tail.load(Relaxed);
+        if t == self.head.load(Acquire) {
+            return None;
+        }
+        Some(self.buf[t as usize].load(Relaxed))
+    }
+
     /// Consumer side.
     pub fn get(&self) -> Option<u8> {
         let t = self.tail.load(Relaxed);

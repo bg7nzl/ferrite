@@ -75,7 +75,7 @@ fn hit_rows(app: &mut App, lcd: &mut impl Panel, y: i32, region: usize, what: im
         let hit = app.radio.hits[i];
         let (mut a, mut t, mut sig) = (Buf::<16>::new(), Buf::<32>::new(), Buf::<4>::new());
         if hit.what != 0 {
-            ago(hit.age_ms(app.now), &mut a);
+            ago(hit.age_ms(app.now()), &mut a);
             what(&hit, &mut t);
             sig = w::s_text(hit.rssi());
         } else if i == 0 {
@@ -102,7 +102,7 @@ pub struct ToneSearch {
 /// MENU 0 3 5 (TSRCH-1): search on the active slot.
 pub fn open_tone(app: &mut App) -> Screen {
     let slot = app.active; // MODE-2: the reconciler starts the search on it
-    app.radio.t0 = app.now;
+    app.radio.t0 = app.now();
     app.radio.clear_hits();
     Screen::ToneSearch(ToneSearch { slot, ask_tx: false })
 }
@@ -173,7 +173,7 @@ impl View for ToneSearch {
         let t = found(live);
         if t != 0 && !self.ask_tx {
             let rssi = live.slots[self.slot as usize].rssi;
-            app.radio.push_hit(Hit::new(t as u32, app.now, rssi), false);
+            app.radio.push_hit(Hit::new(t as u32, app.now(), rssi), false);
         }
     }
 
@@ -181,7 +181,7 @@ impl View for ToneSearch {
         slot_card(app, lcd, cx.live, cx.store, self.slot);
         // The result, or "searching" and the time (TSRCH-2).
         let t = self.shown(app, cx.live);
-        let secs = app.now.wrapping_sub(app.radio.t0) / 1000;
+        let secs = app.now().wrapping_sub(app.radio.t0) / 1000;
         let (mut d, mut kind) = (Buf::<16>::new(), Buf::<16>::new());
         if t != 0 {
             tone_parts(t, &mut d, &mut kind);
@@ -345,7 +345,7 @@ impl View for Counter {
         if let ModeLive::Probe { freq, rssi, .. } = live.mode {
             // TSRCH-11: a hold freezes the reading, not the listening; the list keeps filling.
             if countable(freq) {
-                app.radio.push_hit(Hit::new(freq, app.now, rssi), false);
+                app.radio.push_hit(Hit::new(freq, app.now(), rssi), false);
             }
         }
     }

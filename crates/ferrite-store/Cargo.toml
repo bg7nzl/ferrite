@@ -13,13 +13,14 @@ default = ["std"]
 std = []
 
 [dependencies]
-ferrite-core.workspace = true
+ferrite-core = { workspace = true, default-features = false }
 ferrite-app.workspace = true
 ferrite-ui.workspace = true
 
 [dev-dependencies]
 ferrite-fuzzkit.workspace = true
 ferrite-ui = { workspace = true, features = ["std"] }
+ferrite-app = { workspace = true, features = ["line-cmds"] } # the terminal's dump and load tests
 
 [lints]
 workspace = true

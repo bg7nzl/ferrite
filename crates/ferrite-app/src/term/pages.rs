@@ -246,7 +246,7 @@ impl Term {
     /// The pages' part of a poll: the screen cleared, a change to several channels stepped; false when the sink is
     /// full.
     pub(super) fn page_poll<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, live: &LiveAll, out: &mut impl Sink) -> bool {
-        if self.clear && self.con == Con::Off {
+        if self.clear && self.con_off() {
             if out.room() < 16 {
                 return false;
             }

@@ -9,15 +9,17 @@ use crate::{crc16, u16_at, u32_at, SECTOR};
 use ferrite_app::chan::{Channel, Name, ZoneId, NO_ZONE};
 use ferrite_app::data::{Dtmf, Pos, RangePreset, ZoneCfg, DTMF_MEMS};
 use ferrite_app::slot::{band_near, SlotCfg, BANDS, DEFAULT_CFG, SQ_GLOBAL};
-use ferrite_core::layout::{CHANNELS, PAGER_NAMES, PRESETS, ZONES};
+use ferrite_core::layout::{CHANNELS, PRESETS, ZONES};
 use ferrite_ui::text::Buf;
 
 // ---- channels ----
 
 pub const CH_LEN: usize = 64;
 /// The record's format, at offset 60. 2 (decision 333): the zone is 2 bytes, its low byte at 18 and its high byte
-/// at 61 (0xFFFF no zone); version 1 had one byte at 18 (255 no zone) and 61 spare (0xFF).
+/// at 61 (0xFFFF no zone); version 1 had one byte at 18 (255 no zone) and 61 spare (0xFF). 3 (CHANUTF): the 16-byte
+/// name field is a name-pool pointer.
 pub const CH_VERSION: u8 = 2;
+pub const CH_VERSION_REF: u8 = 3;
 /// Where a channel record keeps its zone: the low byte, and the high byte.
 pub const CH_ZONE_LO: usize = 18;
 pub const CH_ZONE_HI: usize = 61;
@@ -84,10 +86,17 @@ pub fn ch_held(b: &[u8; CH_LEN]) -> bool {
 /// Whether a record holds a channel: a good CRC, this format, an RX frequency, and a zone that can be (one of the
 /// zones, or none).
 pub fn ch_valid(b: &[u8; CH_LEN]) -> bool {
-    u32_at(b, 0) != 0xFFFF_FFFF && crc16(&b[..62]) == u16_at(b, 62) && b[60] == CH_VERSION && {
-        let z = ch_zone(b);
-        z < MAX_ZONES || z == NO_ZONE
-    }
+    u32_at(b, 0) != 0xFFFF_FFFF
+        && crc16(&b[..62]) == u16_at(b, 62)
+        && match b[60] {
+            CH_VERSION => true,
+            CH_VERSION_REF => b[32] == ferrite_core::name::NAME_REF_TAG,
+            _ => false,
+        }
+        && {
+            let z = ch_zone(b);
+            z < MAX_ZONES || z == NO_ZONE
+        }
 }
 
 /// The channel in record `b` at number `num`, if it holds one.
@@ -129,9 +138,14 @@ pub fn ch_decode(num: u16, b: &[u8; CH_LEN]) -> Option<Channel> {
     // Byte 31 (decision 86): end tone bits 0-2, tail bits 3-4; 0 (every record before it) is Global for both,
     // and so is a value out of range.
     let mut c = Channel { num, zone: ch_zone(b), rx, name: [0; 16], cfg, flags: ui, tones: b[31] & 0x1F };
-    // A name stored before CHAN-31 reads in the name set, as it would be written now.
-    let name = &b[32..48];
-    c.set_name(&name[..name.iter().position(|&x| x == 0).unwrap_or(16)]);
+    if b[60] == CH_VERSION_REF {
+        // A v3 pointer: keep its 16 bytes; the UI resolves it through the name pool.
+        c.name.copy_from_slice(&b[32..48]);
+    } else {
+        // A name stored before CHAN-31 reads in the name set, as it would be written now.
+        let name = &b[32..48];
+        c.set_name(&name[..name.iter().position(|&x| x == 0).unwrap_or(16)]);
+    }
     c.tones = c.end_tone() | c.tail() << 3;
     Some(c)
 }
@@ -178,7 +192,7 @@ pub fn ch_encode(ch: &Channel, old: &[u8; CH_LEN]) -> [u8; CH_LEN] {
     b[19] = if c.squelch >= SQ_GLOBAL { 0 } else { c.squelch + 1 };
     b[31] = ch.end_tone() | ch.tail() << 3;
     b[32..48].copy_from_slice(&ch.name);
-    b[60] = CH_VERSION;
+    b[60] = if ch.name[0] == ferrite_core::name::NAME_REF_TAG { CH_VERSION_REF } else { CH_VERSION };
     b[CH_ZONE_HI] = (ch.zone >> 8) as u8;
     let crc = crc16(&b[..62]);
     b[62..64].copy_from_slice(&crc.to_le_bytes());
@@ -416,36 +430,6 @@ pub fn acars_own_encode(own: &[u32; ferrite_app::acars::OWN]) -> [u8; ACARS_OWN_
     b
 }
 
-// ---- pager names ----
-
-/// DEC-24 (decision 514): a pager name's record, 32 B: capcode (u32), name (12 bytes, 0-padded), a flags byte held
-/// for later (a capcode's own alert, a maildrop: 0xFF unused), 13 bytes held (0xFF), CRC-16 over the first 30.
-/// Sixteen of them from [`PAGER_NAMES`]' start, the sector to themselves.
-pub const PAGER_NAME_LEN: usize = 32;
-
-pub fn pager_name_addr(i: u8) -> u32 {
-    PAGER_NAMES.start + i as u32 * PAGER_NAME_LEN as u32
-}
-
-/// A name as stored, None when erased, torn (the CRC) or outside the rules (as the radio keeps one).
-pub fn pager_name_decode(b: &[u8]) -> Option<ferrite_app::pager::PagerName> {
-    if b[..4] == [0xFF; 4] || crc16(&b[..30]) != u16_at(b, 30) {
-        return None;
-    }
-    let n = b[4..16].iter().position(|&c| c == 0).unwrap_or(12);
-    ferrite_app::pager::PagerName::check(u32_at(b, 0), &b[4..4 + n]).ok()
-}
-
-pub fn pager_name_encode(n: &ferrite_app::pager::PagerName) -> [u8; PAGER_NAME_LEN] {
-    let mut b = [0xFFu8; PAGER_NAME_LEN];
-    b[..4].copy_from_slice(&n.capcode.to_le_bytes());
-    b[4..16].fill(0);
-    b[4..4 + n.name.len()].copy_from_slice(n.name.as_bytes());
-    let c = crc16(&b[..30]);
-    b[30..].copy_from_slice(&c.to_le_bytes());
-    b
-}
-
 pub fn dtmf_encode(m: &Dtmf) -> [u8; DTMF_LEN] {
     let mut b = [0xFFu8; DTMF_LEN];
     b[0] = m.len;
@@ -499,6 +483,38 @@ mod tests {
         let mut far = b;
         (far[CH_ZONE_LO], far[CH_ZONE_HI]) = (0x00, 0x02); // zone 512
         assert!(!ch_valid(&fix(far)));
+    }
+
+    /// CHANUTF: a v3 record keeps its 16-byte name-pool pointer; editing another field leaves the pointer alone.
+    #[test]
+    fn a_v3_record_keeps_its_name_pointer() {
+        let mut c = channel(7, 0, 14_600_000, "", ferrite_app::slot::DEFAULT_CFG);
+        let r = ferrite_core::name::NameRef {
+            off: 32,
+            raw_len: 6,
+            glyphs: 2,
+            flags: 0,
+            crc: 0x1234,
+        };
+        c.name = r.to_bytes();
+        let b = ch_encode(&c, &[0xFF; CH_LEN]);
+        assert_eq!(b[60], CH_VERSION_REF);
+        assert_eq!(b[32], ferrite_core::name::NAME_REF_TAG);
+        let d = ch_decode(7, &b).expect("v3 decodes");
+        assert_eq!(d.name, c.name);
+        assert_eq!(ferrite_core::name::NameRef::from_bytes(&d.name), Some(r));
+        // Changing a field other than the name keeps the pointer and version.
+        let mut c2 = d;
+        c2.rx += 1000;
+        let b2 = ch_encode(&c2, &b);
+        assert_eq!((b2[60], &b2[32..48]), (CH_VERSION_REF, &c.name[..]));
+        assert!(ch_decode(7, &b2).is_some());
+        // Version 3 without the tag is not a channel.
+        let mut bad = b;
+        bad[32] = b'X';
+        let k = crc16(&bad[..62]);
+        bad[62..64].copy_from_slice(&k.to_le_bytes());
+        assert!(!ch_valid(&bad));
     }
 
     /// CHAN-3: the tone word is CTCSS in 0.1 Hz, bit 15 DCS, bit 14 inverted, 0 none; each survives a round
@@ -617,24 +633,6 @@ mod tests {
         let mut b = acars_own_encode(&own);
         b[0..4].copy_from_slice(&14_652_000u32.to_le_bytes());
         assert_eq!(acars_own_decode(&b)[0], 0, "outside the airband: none");
-    }
-
-    /// DEC-24: sixteen pager names of 32 B in their own sector, clear of its last 32 bytes; round trip; erased, torn
-    /// or out of the rules reads as none.
-    #[test]
-    fn pager_names_round_trip() {
-        use ferrite_app::pager::{PagerName, NAMES};
-        assert_eq!(pager_name_addr(0), PAGER_NAMES.start);
-        assert!(pager_name_addr(NAMES - 1) + PAGER_NAME_LEN as u32 <= PAGER_NAMES.start + SECTOR - 32);
-        let n = PagerName::check(1_234_567, b"Fire hall 3").unwrap();
-        assert!(pager_name_decode(&pager_name_encode(&n)) == Some(n));
-        let full = PagerName::check(2_097_151, b"ABCDEFGHIJKL").unwrap();
-        assert!(pager_name_decode(&pager_name_encode(&full)) == Some(full));
-        assert!(pager_name_decode(&[0xFF; PAGER_NAME_LEN]).is_none());
-        assert!(pager_name_decode(&[0; PAGER_NAME_LEN]).is_none(), "zeros: the CRC doesn't hold");
-        let mut b = pager_name_encode(&n);
-        b[5] ^= 1;
-        assert!(pager_name_decode(&b).is_none(), "torn");
     }
 
     /// Decision 86, TONE-17: end tone and tail in byte 31 round trip; an older record (0 there) and a value out

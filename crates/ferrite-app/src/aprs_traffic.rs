@@ -12,7 +12,7 @@
 //! capitals and digits in base 37, u32 little-endian; ssid 0 none, n + 1 for "-n"), else its bytes as they came:
 //! the length (under 0x80) and up to [`CALL_MAX`] bytes. A text field is its length and its bytes.
 
-use core::cell::RefCell;
+use core::cell::UnsafeCell;
 use ferrite_ui::text::Buf;
 
 /// The ring's bytes: 128 beacons (8 bytes each), 68 short messages (15 bytes for "6" to TEST), about 32 of 30
@@ -152,7 +152,7 @@ fn unpack_call(f: [u8; 5]) -> Buf<10> {
     b
 }
 
-/// The ring (inside a RefCell in [`Traffic`]).
+/// The ring (inside an `UnsafeCell` in [`Traffic`]).
 struct Ring {
     b: [u8; TRAFFIC_BYTES],
     /// The oldest record's offset, the bytes in use, the records, the newest record's offset.
@@ -306,8 +306,12 @@ fn put_text(r: &mut [u8; REC_MAX], k: usize, t: &[u8], max: usize) -> usize {
 }
 
 /// The packets heard lately (APRS-59): the APRS task's, kept in RAM.
+///
+/// The ring has interior mutability through an `UnsafeCell` (not `RefCell`) so an APRS soft restart can rebuild
+/// it field by field over bytes another arm wrote, without reading a possibly corrupted borrow flag. Every method
+/// borrows the ring for its own short call and never re-enters [`Traffic`].
 pub struct Traffic {
-    ring: RefCell<Ring>,
+    ring: UnsafeCell<Ring>,
 }
 
 impl Default for Traffic {
@@ -318,19 +322,31 @@ impl Default for Traffic {
 
 impl Traffic {
     pub const fn new() -> Self {
-        Traffic { ring: RefCell::new(Ring { b: [0; TRAFFIC_BYTES], start: 0, used: 0, n: 0, last: 0, now: 0, added: 0 }) }
+        Traffic { ring: UnsafeCell::new(Ring { b: [0; TRAFFIC_BYTES], start: 0, used: 0, n: 0, last: 0, now: 0, added: 0 }) }
+    }
+
+    #[inline]
+    fn ring(&self) -> &Ring {
+        // SAFETY: `Traffic` is touched by one thread at a time, and no method holds a borrow across another.
+        unsafe { &*self.ring.get() }
+    }
+
+    #[inline]
+    fn ring_mut(&self) -> &mut Ring {
+        // SAFETY: as `ring`; no two methods overlap their borrows.
+        unsafe { &mut *self.ring.get() }
     }
 
     /// The clock moved on (seconds since power-on): records past [`MAX_AGE_U`] go.
     pub fn set_now(&self, now_s: u32) {
-        self.ring.borrow_mut().set_now((now_s / UNIT_S) as u16);
+        self.ring_mut().set_now((now_s / UNIT_S) as u16);
     }
 
     /// A packet heard now (APRS-59.2): `to` and `text` are kept for the kinds that have them, cut to their
     /// fields.
     #[inline(never)]
     pub fn push(&self, kind: Kind, via: bool, src: &[u8], to: &[u8], text: &[u8]) {
-        let mut ring = self.ring.borrow_mut();
+        let ring = self.ring_mut();
         let mut r = [0u8; REC_MAX];
         let [t0, t1] = ring.now.to_le_bytes();
         r[0] = kind as u8 | if via { 0x10 } else { 0 };
@@ -349,7 +365,7 @@ impl Traffic {
 
     /// The records kept.
     pub fn len(&self) -> u16 {
-        self.ring.borrow().n
+        self.ring().n
     }
 
     pub fn is_empty(&self) -> bool {
@@ -358,14 +374,14 @@ impl Traffic {
 
     /// Record `i`, newest first.
     pub fn get(&self, i: u16) -> Option<Rec> {
-        let ring = self.ring.borrow();
+        let ring = self.ring();
         let off = ring.offset(i)?;
         Some(ring.decode(off))
     }
 
     /// APRS-28: the newest message `call` was heard sending (to anyone) that is still kept.
     pub fn last_message(&self, call: &[u8]) -> Option<Rec> {
-        let ring = self.ring.borrow();
+        let ring = self.ring();
         let mut off = ring.start as usize;
         let mut found = None;
         for _ in 0..ring.n {
@@ -379,19 +395,45 @@ impl Traffic {
 
     /// Clear the heard list, the reset: everything goes.
     pub fn clear(&self) {
-        let mut ring = self.ring.borrow_mut();
+        let ring = self.ring_mut();
         (ring.start, ring.used, ring.n, ring.last) = (0, 0, 0, 0);
+    }
+
+    /// Clear the traffic ring and its clock/counters, for an APRS soft restart (all RAM state fresh).
+    pub fn reset(&self) {
+        let ring = self.ring_mut();
+        (ring.start, ring.used, ring.n, ring.last, ring.now, ring.added) = (0, 0, 0, 0, 0, 0);
+    }
+
+    /// Write a fresh traffic ring into uninitialised storage without a large stack temporary.
+    ///
+    /// # Safety
+    /// `dst` must point to uninitialised, aligned storage for a [`Traffic`] that is not aliased.
+    pub unsafe fn init_in_place(dst: *mut core::mem::MaybeUninit<Self>) {
+        let p = dst.cast::<Self>();
+        // SAFETY: the caller gives storage that may hold old/overwritten bytes; write every field directly
+        // without reading it or building a Ring temporary. `UnsafeCell` is repr(transparent) over `Ring`.
+        unsafe {
+            let ring = core::ptr::addr_of_mut!((*p).ring).cast::<Ring>();
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ring).b).cast::<u8>(), 0, TRAFFIC_BYTES);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).start), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).used), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).n), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).last), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).now), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*ring).added), 0);
+        }
     }
 
     /// APRS-59.9: the records added since power-on (wrapping), for a screen to keep its selection on its packet
     /// as new ones come in above it.
     pub fn added(&self) -> u16 {
-        self.ring.borrow().added
+        self.ring().added
     }
 
     /// The bytes in use (tests, the size report).
     pub fn used(&self) -> u16 {
-        self.ring.borrow().used
+        self.ring().used
     }
 }
 
@@ -399,6 +441,27 @@ impl Traffic {
 mod tests {
     use super::*;
     use std::vec::Vec;
+
+    /// T2 review: rebuilding a traffic ring over bytes another arm wrote (0xFF) must not read a stale borrow flag
+    /// or fields; every field comes out fresh.
+    #[test]
+    fn init_in_place_over_overwritten_bytes_resets_everything() {
+        let mut slot = core::mem::MaybeUninit::<Traffic>::uninit();
+        // SAFETY: arbitrary bytes in MaybeUninit storage, then written in place by init_in_place.
+        unsafe {
+            core::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0xFF, core::mem::size_of::<Traffic>());
+            Traffic::init_in_place(&mut slot);
+        }
+        // SAFETY: initialised above.
+        let t = unsafe { slot.assume_init() };
+        assert_eq!((t.len(), t.added(), t.used()), (0, 0, 0));
+        assert!(t.get(0).is_none() && t.last_message(b"VE3XYZ").is_none());
+        t.set_now(100);
+        t.push(Kind::Position, false, b"VE3XYZ", b"", b"");
+        assert_eq!((t.len(), t.added()), (1, 1));
+        t.reset();
+        assert_eq!((t.len(), t.added(), t.used()), (0, 0, 0));
+    }
 
     fn all(t: &Traffic) -> Vec<Rec> {
         (0..t.len()).map(|i| t.get(i).unwrap()).collect()

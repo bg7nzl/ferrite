@@ -231,7 +231,7 @@ const SYSTEM: [InfoRow; 7] = [
         TEXT
     }),
     ("Uptime", |Ctx { app: a, .. }, b| {
-        let m = a.now / 60_000;
+        let m = a.now() / 60_000;
         let _ = uwrite!(b, "{} h {} min", m / 60, m % 60);
         TEXT
     }),
@@ -353,7 +353,7 @@ pub(crate) fn def(p: Page) -> PageDef {
             title: "About",
             rows: &ABOUT,
             // SELF-10: the licence and the copyright holder, with the update hint.
-            note: Note::Fixed("Copyright 2026 Alex Harvey. Free for any noncommercial use: PolyForm Noncommercial 1.0.0. To update, hold PF1 + PF2 while switching on."),
+            note: Note::Fixed("Copyright 2026 Alex Harvey. PolyForm Noncommercial 1.0.0. bg7nzl copyright in the mods. Cementite: unofficial, from Ferrite. To update, PF1+PF2"),
             hints: &[(ARROWS_LR, "System"), ("BACK", "Back")], // HELP-1: the page ▶ goes to
         },
         Page::System => PageDef {
@@ -384,7 +384,7 @@ pub(crate) fn def(p: Page) -> PageDef {
         Page::Calibration => PageDef {
             title: "Calibrate",
             rows: &CALIBRATION,
-            note: Note::Txt(txt!("Read only: Ferrite never writes the factory calibration. A failed check locks transmit on every band.")),
+            note: Note::Txt(txt!("Read only: Cementite never writes the factory calibration. A failed check locks transmit on every band.")),
             hints: &BACK_ONLY,
         },
         Page::AdvSquelch => PageDef {
@@ -396,7 +396,7 @@ pub(crate) fn def(p: Page) -> PageDef {
         Page::SsbPatch => PageDef {
             title: "SSB patch",
             rows: &SSB_PATCH,
-            note: Note::Txt(txt!("Import it from your own stock firmware with the flasher (--ssb-from) or Ferrite Console. Without it HF mode has AM only.")),
+            note: Note::Txt(txt!("Import it from your own stock firmware with the flasher (--ssb-from) or Cementite Console. Without it HF mode has AM only.")),
             hints: &BACK_ONLY,
         },
         Page::SsbConfirm => PageDef {
@@ -433,7 +433,7 @@ pub(crate) fn note_text(p: Page, n: Note) -> crate::text::Text {
         Note::None => crate::text::Text::EMPTY,
         Note::Fixed(s) => crate::text::Text::from_bytes(s.as_bytes()),
         Note::Txt(_) if p == Page::Checks && !crate::text::present() => {
-            crate::text::Text::from_bytes(b"Text pack missing: install this version's update file (.ffw) again with Ferrite Console or flash.py.")
+            crate::text::Text::from_bytes(b"Text pack missing: install this version's update file (.ffw) again with Cementite Console or flash.py.")
         }
         Note::Txt(t) => crate::text::load(t),
     }
@@ -441,29 +441,29 @@ pub(crate) fn note_text(p: Page, n: Note) -> crate::text::Text {
 
 /// Pages that are a message, not rows: heading, text lines, colour.
 /// `busy`: raw SPI writes are coming over the link (DISP-30's transfer), the update being written (UPD-16.1).
-pub(crate) fn message(p: Page, dev: &Device, busy: bool, b: &mut Buf<40>) -> Option<(&'static str, &'static str, u16)> {
+pub(crate) fn message(p: Page, dev: &Device, busy: bool, b: &mut Buf<40>) -> Option<(crate::text::Txt, crate::text::Txt, u16)> {
     Some(match p {
         Page::SsbConfirm => (
-            "Unknown SSB patch",
-            "The patch in flash doesn't match a known stock version. Use it for USB, LSB and CW? You can change this in MENU 0 9 6.",
+            txt!("Unknown SSB patch"),
+            txt!("The patch in flash doesn't match a known stock version. Use it for USB, LSB and CW? You can change this in MENU 0 9 6."),
             AMBER,
         ),
-        Page::PowerOff => ("Saving...", "Finishing writes, then off.", TEXT),
+        Page::PowerOff => (txt!("Saving..."), txt!("Finishing writes, then off."), TEXT),
         // UPD-16.1: while Console (or flash.py) writes the radio's flash, say so, with a moving bar
         Page::FinishUpdate if busy => (
-            "Updating...",
-            "Writing the update to the radio's flash. Keep the cable in; the radio restarts when it's done.",
+            txt!("Updating..."),
+            txt!("Writing the update to the radio's flash. Keep the cable in; the radio restarts when it's done."),
             BLUE,
         ),
         // UPD-16: nothing is lost; the radio works, but saves nothing until Console has moved the data
         Page::FinishUpdate => (
-            "Finish the update",
-            "Your channels and settings are waiting in the old layout. Connect the cable and open Ferrite Console to finish the update. Until then nothing is saved.",
+            txt!("Finish the update"),
+            txt!("Your channels and settings are waiting in the old layout. Connect the cable and open Cementite Console to finish the update. Until then nothing is saved."),
             AMBER,
         ),
         Page::EmptyBattery => {
             volts(b, dev.battery_mv);
-            ("Battery empty", "Switching off safely.", RED)
+            (txt!("Battery empty"), txt!("Switching off safely."), RED)
         }
         _ => return None,
     })
@@ -527,10 +527,10 @@ impl View for Info {
             if let (Page::FinishUpdate, true, (i, n @ 1..)) = (self.page, busy, app.update_part) {
                 let _ = uwrite!(b, "Part {} of {}: {}", i, n, if app.update_checking { "checking" } else { "writing" });
             }
-            app.message(lcd, head.as_bytes(), b.as_bytes(), text.as_bytes(), c);
+            app.message_txt(lcd, head, d.title.as_bytes(), b.as_bytes(), text, c);
             if self.page == Page::PowerOff || self.page == Page::FinishUpdate && busy {
                 // A bar that moves while writes finish (PWR-17) or the update is written (UPD-16.1).
-                let pct = ((app.now / 40) % 100) as u8;
+                let pct = ((app.now() / 40) % 100) as u8;
                 if app.dirty(R_NOTE, Mix::new().h(&pct).get()) {
                     w::progress(lcd, 60, 240, 120, 4, pct, BLUE);
                 }

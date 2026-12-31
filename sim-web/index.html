@@ -243,14 +243,14 @@ kbd { font: 12px var(--f-mono); color: var(--sub); border: 1px solid var(--line)
   const canvas = $('radio'), ctx = canvas.getContext('2d');
   let term = null; // the cable terminal, once xterm.js is set up
   const EVENTS = [
-    [0, 'APRS message arrives', 'M'], [1, 'Weather alert (SAME)', 'N'], [2, 'GPS: off, searching, fix', 'F5'],
-    [3, 'Bluetooth on/off', 'F6'], [4, 'Battery: normal, low, cut-off', 'F7'], [5, 'Power switch', 'F8'],
-    [6, 'Empty battery', 'F9'], [7, 'Unknown SSB patch', 'F10'], [8, 'Web app writing', 'F11'],
-    [9, 'Crossband repeater', 'X'], [10, 'Next home layout', 'L'], [11, 'Automatic beacon (TX)', 'B'],
-    [12, 'LED demo: quiet bands + screen off (again: stations back)', 'D'],
-    [13, 'Wrong tone on the active slot: tone hint (again: clears)', 'T'],
-    [14, 'Broadcast FM: active slot to 100.5 (again: 99.1)', 'R'],
-    [15, 'Speaker mic plugged in / taken out', 'K'],
+    [0, 'APRS message arrives', 'M'], [1, 'GPS: off, searching, fix', 'F5'],
+    [2, 'Bluetooth on/off', 'F6'], [3, 'Battery: normal, low, cut-off', 'F7'], [4, 'Power switch', 'F8'],
+    [5, 'Empty battery', 'F9'], [6, 'Unknown SSB patch', 'F10'], [7, 'Web app writing', 'F11'],
+    [8, 'Crossband repeater', 'X'], [9, 'Next home layout', 'L'], [10, 'Automatic beacon (TX)', 'B'],
+    [11, 'LED demo: quiet bands + screen off (again: stations back)', 'D'],
+    [12, 'Wrong tone on the active slot: tone hint (again: clears)', 'T'],
+    [13, 'Broadcast FM: active slot to 100.5 (again: 99.1)', 'R'],
+    [14, 'Speaker mic plugged in / taken out', 'K'],
   ];
   const KEYS = {
     Digit0: 0, Digit1: 1, Digit2: 2, Digit3: 3, Digit4: 4, Digit5: 5, Digit6: 6, Digit7: 7, Digit8: 8, Digit9: 9,
@@ -258,7 +258,7 @@ kbd { font: 12px var(--f-mono); color: var(--sub); border: 1px solid var(--line)
     Comma: 10, Period: 11, Enter: 12, NumpadEnter: 12, KeyS: 13, KeyV: 14, Escape: 15,
     ArrowUp: 16, ArrowDown: 17, ArrowLeft: 18, ArrowRight: 19, KeyQ: 20, KeyW: 21, Space: 22,
   };
-  const EVENT_KEYS = { KeyM: 0, KeyN: 1, F5: 2, F6: 3, F7: 4, F8: 5, F9: 6, F10: 7, F11: 8, KeyX: 9, KeyL: 10, KeyB: 11, KeyD: 12, KeyT: 13, KeyR: 14, KeyK: 15 };
+  const EVENT_KEYS = { KeyM: 0, F5: 1, F6: 2, F7: 3, F8: 4, F9: 5, F10: 6, F11: 7, KeyX: 8, KeyL: 9, KeyB: 10, KeyD: 11, KeyT: 12, KeyR: 13, KeyK: 14 };
 
   let x;
   try {

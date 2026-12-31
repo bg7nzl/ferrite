@@ -1,14 +1,16 @@
 //! APRS-56.4: the DSP task's per-block work on noise, timed on the host (the radio's `work_max_us` measured
 //! 6.9 ms on a 2 ms block). Run by hand: `cargo test -p ferrite-core --release --test decoder_blocks -- --ignored
 //! --nocapture`.
-use ferrite_core::decoders::{Decoder, Found, RATE_HZ};
+use ferrite_core::decoders::{Claim, DecoderPool, Found, RATE_HZ};
+use ferrite_core::msg::DecoderKind;
 use std::time::Instant;
 
 #[test]
 #[ignore]
 fn afsk_block_work_on_noise() {
     let block = (RATE_HZ / 500) as usize; // 2 ms
-    let mut d = Decoder::afsk();
+    let d = DecoderPool::new();
+    d.set(Claim::None, DecoderKind::Afsk);
     let mut seed = 0x1234_5678u32;
     let mut noise = || {
         let mut s = 0i32;
@@ -24,11 +26,15 @@ fn afsk_block_work_on_noise() {
     for _ in 0..blocks {
         let b: Vec<i16> = (0..block).map(|_| noise()).collect();
         let t = Instant::now();
-        d.push(&b, |f| match f {
-            Found::Frame(_) => frames += 1,
-            Found::Miss(_) => misses += 1,
-            _ => {}
-        });
+        d.push(
+            &b,
+            |f| match f {
+                Found::Frame(_) => frames += 1,
+                Found::Miss(_) => misses += 1,
+                _ => {}
+            },
+            |_| {},
+        );
         times.push(t.elapsed().as_nanos() as u64);
     }
     let mut s = times.clone();
@@ -62,7 +68,10 @@ fn afsk_decodes_wav_dir() {
 fn frames(adc: &[u16]) -> usize {
     use ferrite_core::audio::{Decim, BLOCK_IN, BLOCK_OUT};
     {
-        let (mut dec, mut d, mut n) = (Decim::new(), Decoder::afsk(), 0);
+        let mut dec = Decim::new();
+        let d = DecoderPool::new();
+        d.set(Claim::None, DecoderKind::Afsk);
+        let mut n = 0;
         for blk in adc.chunks(BLOCK_IN) {
             let mut out = [0i16; BLOCK_OUT];
             let mut k = 0;
@@ -74,11 +83,15 @@ fn frames(adc: &[u16]) -> usize {
                     }
                 });
             }
-            d.push(&out[..k], |f| {
-                if let Found::Frame(_) = f {
-                    n += 1
-                }
-            });
+            d.push(
+                &out[..k],
+                |f| {
+                    if let Found::Frame(_) = f {
+                        n += 1
+                    }
+                },
+                |_| {},
+            );
         }
         n
     }

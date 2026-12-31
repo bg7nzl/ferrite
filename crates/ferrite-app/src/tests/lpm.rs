@@ -31,7 +31,6 @@ fn on_and_off_restore_everything() {
     t.app.set.bt = true;
     t.app.set.gps = crate::settings::GPS_ON;
     t.app.set_aprs_mode(true);
-    t.app.set.pocsag_on = true;
     t.app.set.keypad_light = 3; // always
     *t.app.set.brightness_mut() = 10;
     t.wait(200);
@@ -45,7 +44,6 @@ fn on_and_off_restore_everything() {
     assert!(c.contains(&RadioCmd::LowPower(true)), "{c:?}");
     assert!(c.contains(&RadioCmd::Watch(0)), "the active slot alone: {c:?}");
     assert!(!t.app.aprs_on() && !t.app.aprs_c() && !t.app.bt_on() && !t.app.gps_cfg().on && !t.app.kiss_on());
-    assert_eq!(t.app.pager_slot(&t.live), None);
     assert_eq!(t.app.backlight_duty(), LPM_BACKLIGHT, "at most 25 %");
     assert_eq!(t.app.keypad_duty(), 0);
     assert!(t.app.status_bar(&t.live, &Device::default()).lpm, "SBAR-24");

@@ -16,6 +16,7 @@ use crate::slot::SlotCfg;
 use crate::App;
 use ferrite_core::freq::{mhz, needs_relay, Freq10};
 use ferrite_core::msg::RadioCmd;
+use ferrite_core::sat::{sat_band, Kind, Sat, Transponder};
 use ferrite_core::txplan::Region;
 use ferrite_ui::text::Buf;
 use ufmt::uwrite;
@@ -27,7 +28,7 @@ pub const APRS_SLOT: u8 = 2;
 /// few minutes on a busy frequency). The oldest heard goes when a new one comes; power off empties it.
 pub const HEARD_MAX: u16 = 50; // 20 until decision 246
 
-/// The APRS settings kept with the APRS store (0 5 6 1 - 0 5 6 4, 0 5 9 1, 0 5 4, 0 5 9 5, 0 5 7).
+/// The APRS settings kept with the APRS store (0 5 6 1 - 0 5 6 4, 0 5 4 2, 0 5 4 1, 0 5 9 3, 0 5 7, 0 5 4 4 - 0 5 4 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AprsCfg {
     /// The frequency in 5 kHz units; 0 = the region's (APRS-15).
@@ -38,27 +39,27 @@ pub struct AprsCfg {
     pub beacon: u8,
     /// Beacon and message power: 0 low (APRS-20's default), 1 mid, 2 high.
     pub power: u8,
-    /// The path beacons and messages ask for (0 5 9 1): an index into [`PATHS`].
+    /// The path beacons and messages ask for (0 5 4 2): an index into [`PATHS`].
     pub path: u8,
     /// The digipeater (0 5 7, APRS-12, APRS-26): bit 0 on, bit 1 our callsign as an alias too, bits 4-6 the wait
     /// before relaying in seconds (0-5).
     pub digi: u8,
     /// A beacon after each voice transmission (0 5 6 2, APRS-27).
     pub after_voice: bool,
-    /// The custom path (0 5 9 2, APRS-26) as typed, like `WIDE1-1,WIDE2-2`, zero-padded; used when
+    /// The custom path (0 5 4 3, APRS-26) as typed, like `WIDE1-1,WIDE2-2`, zero-padded; used when
     /// [`AprsCfg::path`] is [`PATH_CUSTOM`]. Checked by [`path_ok`] before it is kept.
     pub custom: [u8; CUSTOM_LEN],
     /// Our SSID (0 5 5 1, APRS-30): 0-15, sent after the callsign; 0 sends the bare callsign.
     pub ssid: u8,
-    /// FX.25 on transmit (0 5 9 5, APRS-45): check bytes, one of [`FX25_CHECKS`] (0 = off).
+    /// FX.25 on transmit (0 5 9 3, APRS-45): check bytes, one of [`FX25_CHECKS`] (0 = off).
     pub fx25: u8,
     /// The message sound (0 7 5 5, APRS-6.1): an index into `tonegen::CHIMES` (0 off).
     pub sound: u8,
     /// Our map symbol (0 5 5 2, APRS-47): an index into [`SYMBOLS`].
     pub symbol: u8,
-    /// TX delay (0 5 9 3, APRS-48): flags before our own frames, in 10 ms (10-100: 100-1000 ms).
+    /// TX delay (0 5 9 1, APRS-48): flags before our own frames, in 10 ms (10-100: 100-1000 ms).
     pub txdelay: u8,
-    /// TX level (0 5 9 4, APRS-49): 0 Low, 1 Mid, 2 High (`audio::AFSK_AMPS`).
+    /// TX level (0 5 9 2, APRS-49): 0 Low, 1 Mid, 2 High (`audio::AFSK_AMPS`).
     pub tx_level: u8,
     /// The comment (0 5 5 3, APRS-50) sent at the end of every position report, zero-padded (empty: none).
     pub comment: [u8; COMMENT_LEN],
@@ -72,7 +73,7 @@ pub struct AprsCfg {
     /// APRS-50.1: the beacon text on every timed or smart beacon (0), or every 2nd, 4th or 8th (1-3: 1 << n);
     /// Beacon now and a position query's answer always carry it.
     pub text_every: u8,
-    /// APRS-57: auto reply (0 5 9 9): bit 0 on; bits 4-5 the delay, an index into [`REPLY_DELAYS_S`].
+    /// APRS-57: auto reply (0 5 9 7): bit 0 on; bits 4-5 the delay, an index into [`REPLY_DELAYS_S`].
     pub reply: u8,
     /// APRS-57: who gets the reply, as typed: `*` everyone, `VE7*` every callsign starting so, else one
     /// callsign-SSID exactly; zero-padded.
@@ -81,6 +82,16 @@ pub struct AprsCfg {
     pub reply_text: [u8; REPLY_TEXT_LEN],
     /// APRS-13.6: tries after the first while no ack comes, 0 (off: sent once) to 4 ([`RETRIES_DEFAULT`]).
     pub retries: u8,
+    /// Satellite binding (0 5 4 4): NORAD id, 0 = Off.
+    pub sat_id: u32,
+    /// Satellite binding: the transponder's nominal downlink, 10 Hz units (0 when Off).
+    pub sat_down: u32,
+    /// Satellite binding: the transponder's nominal uplink, 10 Hz units (0 when Off).
+    pub sat_up: u32,
+    /// Satellite path (0 5 4 5): an index into [`PATHS`], used while the bound satellite is active.
+    pub sat_path: u8,
+    /// The satellite custom path (0 5 4 6), zero-padded; used when [`AprsCfg::sat_path`] is [`PATH_CUSTOM`].
+    pub sat_custom: [u8; CUSTOM_LEN],
 }
 
 /// APRS-57.1: [`AprsCfg::reply_matches`]'s rule, on the pattern as typed.
@@ -101,7 +112,7 @@ pub fn reply_pattern(pat: &[u8], call: &[u8]) -> bool {
 pub const COMMENT_LEN: usize = 40;
 /// APRS-50.1: how often the beacon text goes (0 5 6 5).
 pub const TEXT_EVERY: [&str; 4] = ["All", "1/2", "1/4", "1/8"];
-/// APRS-57: auto reply's delays (0 5 9 9), as Kenwood's: 10 s by default.
+/// APRS-57: auto reply's delays (0 5 9 7), as Kenwood's: 10 s by default.
 pub const REPLY_DELAYS_S: [u16; 4] = [10, 30, 60, 120];
 pub const REPLY_DELAY_NAMES: [&str; 4] = ["10 s", "30 s", "1 min", "2 min"];
 /// APRS-57: the pattern's room (a callsign-SSID: 9) and the reply's (45, as Kenwood's).
@@ -158,11 +169,11 @@ pub const SYMBOLS: [(&str, u8, u8); 10] = [
     ("House", b'/', b'-'),
     ("Boat", b'/', b's'),
 ];
-/// APRS-48: 0 5 9 3's range and default, in 10 ms.
+/// APRS-48: 0 5 9 1's range and default, in 10 ms.
 pub const TXDELAY_MIN: u8 = 10;
 pub const TXDELAY_MAX: u8 = 100;
 pub const TXDELAY_DEFAULT: u8 = 30;
-/// APRS-49: 0 5 9 4's names.
+/// APRS-49: 0 5 9 2's names.
 pub const TX_LEVELS: [&str; 3] = ["Low", "Mid", "High"];
 
 impl AprsCfg {
@@ -178,7 +189,7 @@ impl AprsCfg {
     }
 }
 
-/// APRS-45: 0 5 9 5's choices (check bytes; 0 = off) and their names. 16 by default: Alex, decision 230 (a default
+/// APRS-45: 0 5 9 3's choices (check bytes; 0 = off) and their names. 16 by default: Alex, decision 230 (a default
 /// to review before the first release).
 pub const FX25_CHECKS: [u8; 4] = [0, 16, 32, 64];
 pub const FX25_NAMES: [&str; 4] = ["Off", "16 bytes", "32 bytes", "64 bytes"];
@@ -210,23 +221,27 @@ impl<'a> core::ops::Deref for PathNames<'a> {
 }
 
 impl AprsCfg {
-    pub const DEFAULT: AprsCfg = AprsCfg { f5k: 0, beacon: 0, power: 0, path: PATH_DEFAULT, digi: 0, after_voice: false, custom: [0; CUSTOM_LEN], ssid: SSID_DEFAULT, fx25: FX25_DEFAULT, sound: ferrite_core::tonegen::CHIME_DEFAULT, symbol: 0, txdelay: TXDELAY_DEFAULT, tx_level: 1, comment: [0; COMMENT_LEN], ambiguity: 0, mic_e: 0, telemetry: false, text_every: 0, reply: 0, reply_to: REPLY_TO_DEFAULT, reply_text: [0; REPLY_TEXT_LEN], retries: RETRIES_DEFAULT };
+    pub const DEFAULT: AprsCfg = AprsCfg { f5k: 0, beacon: 0, power: 0, path: PATH_DEFAULT, digi: 0, after_voice: false, custom: [0; CUSTOM_LEN], ssid: SSID_DEFAULT, fx25: FX25_DEFAULT, sound: ferrite_core::tonegen::CHIME_DEFAULT, symbol: 0, txdelay: TXDELAY_DEFAULT, tx_level: 1, comment: [0; COMMENT_LEN], ambiguity: 0, mic_e: 0, telemetry: false, text_every: 0, reply: 0, reply_to: REPLY_TO_DEFAULT, reply_text: [0; REPLY_TEXT_LEN], retries: RETRIES_DEFAULT, sat_id: 0, sat_down: 0, sat_up: 0, sat_path: PATH_SAT_DEFAULT, sat_custom: [0; CUSTOM_LEN] };
 
     /// APRS-13.6: how often a message is tried in all: the first, then the retries (0 5 2's options).
     pub fn tries(&self) -> u8 {
         self.retries.min(RETRIES_DEFAULT) + 1
     }
 
-    /// The path's entries: one of [`PATHS`], or the custom path split at its comma.
-    pub fn path(&self) -> PathNames<'_> {
+    /// A satellite is bound (0 5 4 4 is not Off).
+    pub fn sat_bound(&self) -> bool {
+        self.sat_id != 0
+    }
+
+    fn path_entries(idx: u8, custom: &[u8]) -> PathNames<'_> {
         let mut p = PathNames { names: [b"", b""], n: 0 };
-        if self.path == PATH_CUSTOM {
-            for e in self.custom_text().split(|&c| c == b',').filter(|e| !e.is_empty()).take(2) {
+        if idx == PATH_CUSTOM {
+            for e in custom.split(|&c| c == b',').filter(|e| !e.is_empty()).take(2) {
                 p.names[p.n] = e;
                 p.n += 1;
             }
         } else {
-            for &e in PATHS[self.path as usize % PATHS.len()].1 {
+            for &e in PATHS[idx as usize % PATHS.len()].1 {
                 p.names[p.n] = e;
                 p.n += 1;
             }
@@ -234,10 +249,55 @@ impl AprsCfg {
         p
     }
 
+    /// The path's entries: one of [`PATHS`], or the custom path split at its comma.
+    pub fn path(&self) -> PathNames<'_> {
+        Self::path_entries(self.path, self.custom_text())
+    }
+
+    /// R6: the path entries for our own frames, the satellite path while the bound satellite is active.
+    pub fn path_for(&self, sat: bool) -> PathNames<'_> {
+        if sat {
+            Self::path_entries(self.sat_path, self.sat_custom_text())
+        } else {
+            self.path()
+        }
+    }
+
     /// The custom path as typed (empty: none set).
     pub fn custom_text(&self) -> &[u8] {
         let n = self.custom.iter().position(|&c| c == 0).unwrap_or(CUSTOM_LEN);
         &self.custom[..n]
+    }
+
+    /// The satellite custom path as typed (empty: none set).
+    pub fn sat_custom_text(&self) -> &[u8] {
+        let n = self.sat_custom.iter().position(|&c| c == 0).unwrap_or(CUSTOM_LEN);
+        &self.sat_custom[..n]
+    }
+
+    /// A stored satellite path value 0 5 4 5 can hold: one of the [`PATHS`], and Custom only once one is set.
+    pub fn sat_path_ok(&self, v: u8) -> bool {
+        (v as usize) < PATHS.len() && (v != PATH_CUSTOM || !self.sat_custom_text().is_empty())
+    }
+
+    /// 0 5 4 5 stepped `d` places through the values it can hold, round the end.
+    pub fn sat_path_step(&self, d: i32) -> u8 {
+        let n = PATHS.len() as i32;
+        let mut v = self.sat_path as i32;
+        for _ in 0..d.unsigned_abs() {
+            for _ in 0..n {
+                v = (v + d.signum()).rem_euclid(n);
+                if self.sat_path_ok(v as u8) {
+                    break;
+                }
+            }
+        }
+        v as u8
+    }
+
+    /// 0 5 4 5's name for the satellite path in use.
+    pub fn sat_path_name(&self) -> &[u8] {
+        if self.sat_path == PATH_CUSTOM { self.sat_custom_text() } else { PATHS[self.sat_path as usize % PATHS.len()].0.as_bytes() }
     }
 
     /// The comment as typed (APRS-50; empty: none).
@@ -274,12 +334,12 @@ impl AprsCfg {
         reply_pattern(self.reply_to_text(), call)
     }
 
-    /// A stored path value 0 5 9 1 can hold: one of the [`PATHS`], and Custom only once one is set.
+    /// A stored path value 0 5 4 2 can hold: one of the [`PATHS`], and Custom only once one is set.
     pub fn path_ok(&self, v: u8) -> bool {
         (v as usize) < PATHS.len() && (v != PATH_CUSTOM || !self.custom_text().is_empty())
     }
 
-    /// 0 5 9 1 stepped `d` places through the values it can hold, round the end.
+    /// 0 5 4 2 stepped `d` places through the values it can hold, round the end.
     pub fn path_step(&self, d: i32) -> u8 {
         let n = PATHS.len() as i32;
         let mut v = self.path as i32;
@@ -294,19 +354,19 @@ impl AprsCfg {
         v as u8
     }
 
-    /// 0 5 9 1's name for the path in use.
+    /// 0 5 4 2's name for the path in use.
     pub fn path_name(&self) -> &[u8] {
         if self.path == PATH_CUSTOM { self.custom_text() } else { PATHS[self.path as usize % PATHS.len()].0.as_bytes() }
     }
 
     /// APRS-45: FX.25 check bytes for a frame the APRS task sends (`what`, as [`crate::aprs_live::Tick`] names
-    /// it): 0 5 9 5's for our own frames (beacons, messages, acks, answers), 0 (plain AX.25) for a digipeat, which
+    /// it): 0 5 9 3's for our own frames (beacons, messages, acks, answers), 0 (plain AX.25) for a digipeat, which
     /// goes out as it came.
     pub fn fx25_for(&self, what: &str) -> u8 {
         if what == "Digipeat" { 0 } else { self.fx25 }
     }
 
-    /// 0 5 9 5's choice: an index into [`FX25_CHECKS`].
+    /// 0 5 9 3's choice: an index into [`FX25_CHECKS`].
     pub fn fx25_index(&self) -> u8 {
         FX25_CHECKS.iter().position(|&c| c == self.fx25).unwrap_or(0) as u8
     }
@@ -348,7 +408,7 @@ impl AprsCfg {
     }
 }
 
-/// The paths offered (0 5 9 1, APRS-26), indexed by the stored value: name and entries. The custom path (0 5 9 2)
+/// The paths offered (0 5 4 2, APRS-26), indexed by the stored value: name and entries. The custom path (0 5 4 3)
 /// keeps the value it has always had, [`PATH_CUSTOM`] (3), so a radio set to it before APRSAT and ARISS were added
 /// still is; its row here is a placeholder (its name and entries are the typed path's).
 pub const PATHS: [(&str, &[&[u8]]); 6] = [
@@ -360,10 +420,10 @@ pub const PATHS: [(&str, &[&[u8]]); 6] = [
     ("APRSAT", &[b"APRSAT"]),
     ("ARISS", &[b"ARISS"]),
 ];
-/// 0 5 9 1 on the custom path (0 5 9 2).
+/// 0 5 4 2 on the custom path (0 5 4 3).
 pub const PATH_CUSTOM: u8 = 3;
 
-/// A custom path (0 5 9 2, APRS-26) is one or two entries split by a comma, each a callsign or alias of 1-6
+/// A custom path (0 5 4 3, APRS-26) is one or two entries split by a comma, each a callsign or alias of 1-6
 /// capitals and digits with an optional -SSID of 1-15 (WIDE1-1, WIDE2-2, a club's call), and fits
 /// [`CUSTOM_LEN`].
 pub fn path_ok(t: &[u8]) -> bool {
@@ -385,6 +445,90 @@ pub fn path_ok(t: &[u8]) -> bool {
 }
 /// WIDE1-1,WIDE2-1, the usual path and the default.
 pub const PATH_DEFAULT: u8 = 2;
+/// ARISS, the satellite path by default (0 5 4 5).
+pub const PATH_SAT_DEFAULT: u8 = 5;
+/// A qualified simplex APRS transponder (0 5 4 4): APRS, same uplink and downlink, in a satellite band (144-148
+/// or 430-440 MHz).
+fn sat_aprs_ok(t: &Transponder) -> bool {
+    t.kind == Kind::Aprs && t.up == t.down && sat_band(t.down)
+}
+/// The transponder a satellite's APRS binding uses: the first qualified simplex APRS one.
+pub fn sat_aprs_tp(s: &Sat) -> Option<Transponder> {
+    for t in s.tps.iter().take(s.ntp.min(ferrite_core::sat::TPS as u8) as usize) {
+        if sat_aprs_ok(t) {
+            return Some(*t);
+        }
+    }
+    None
+}
+
+/// R3: the bound satellite's APRS state (single activation predicate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SatState {
+    /// Not bound, the satellite screen is open, or outside the pass (a normal idle, not a degradation).
+    #[default]
+    Off,
+    /// No UTC clock.
+    NoTime,
+    /// No observer position.
+    NoPosition,
+    /// The bound NORAD id is not in the satellite table.
+    NoSatellite,
+    /// The satellite is there, but no qualified simplex APRS transponder matches the binding snapshot.
+    NoAprsData,
+    /// In a pass at or above the minimum elevation.
+    Active,
+}
+
+impl SatState {
+    pub fn active(self) -> bool {
+        self == SatState::Active
+    }
+
+    /// R7: the degraded-state word for display/toasts; empty when active, off or normally outside a pass.
+    pub fn reason_text(self) -> &'static str {
+        match self {
+            SatState::NoTime => "No time",
+            SatState::NoPosition => "No position",
+            SatState::NoSatellite => "No satellite",
+            SatState::NoAprsData => "No APRS data",
+            _ => "",
+        }
+    }
+}
+
+/// R3/R5: the cached satellite APRS activation and retune state (32 bytes in the App).
+#[derive(Clone, Copy, Debug)]
+pub struct SatBind {
+    /// Satellite-table version of the cached scan.
+    ver: u32,
+    /// Bound NORAD id of the cached scan.
+    id: u32,
+    /// Bound nominal downlink of the cached scan.
+    down: u32,
+    /// Bound nominal uplink of the cached scan.
+    up: u32,
+    /// The cached Doppler shift on the downlink, 10 Hz units.
+    shift: i32,
+    /// UTC second of the last look (0: never looked).
+    last_s: u32,
+    /// Last receive frequency sent to the Radio task for the APRS slot.
+    pub(crate) sent: Freq10,
+    /// Satellite index; equals `sats()` when the bound NORAD id is not in the table.
+    idx: u8,
+    /// The bound satellite has a qualified simplex APRS transponder matching the snapshot.
+    matched: bool,
+    state: SatState,
+    /// Whether the last sent receive frequency was the active satellite's (vs nominal).
+    pub(crate) sent_active: bool,
+}
+
+impl SatBind {
+    pub const fn new() -> SatBind {
+        SatBind { ver: 0, id: 0, down: 0, up: 0, shift: 0, last_s: 0, sent: 0, idx: 0, matched: false, state: SatState::Off, sent_active: false }
+    }
+}
 /// [`AprsCfg::digi`]'s bits.
 pub const DIGI_ON: u8 = 1;
 pub const DIGI_MYCALL: u8 = 2;
@@ -431,17 +575,18 @@ pub fn retry_wait(n: u8) -> u16 {
     RETRY_S.get((n as usize).wrapping_sub(1)).copied().unwrap_or(LAST_WAIT_S)
 }
 
-/// The last automatic beacon, for the next one's decision: when, and the heading and position then.
+/// The last automatic beacon, for the next one's decision: when, and the heading (while moving) and position then.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LastBeacon {
     pub at_s: u32,
-    pub heading: u16,
+    pub heading: Option<u16>,
     pub pos: Option<Pos>,
 }
 
 impl LastBeacon {
     pub fn new(at_s: u32, fix: Option<Fix>) -> LastBeacon {
-        LastBeacon { at_s, heading: fix.map_or(0, |f| f.heading), pos: fix.map(|f| f.pos) }
+        let moving = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS && f.speed_kmh >= ferrite_core::gpspower::MOVING_KMH);
+        LastBeacon { at_s, heading: moving.map(|f| f.heading), pos: fix.map(|f| f.pos) }
     }
 }
 
@@ -449,43 +594,66 @@ impl LastBeacon {
 /// - timed: `every` minutes since the last;
 /// - smart: [`uaprs::beacon`]'s SmartBeaconing on one curve from walking to driving (decision 271): 10 km/h and
 ///   faster every 3 min, under 3 km/h every 30 min, between them every 500 m, a turn of 28 degrees plus
-///   255 / speed after 30 s; without a fix, the slow rate.
+///   255 / speed after 30 s; without a current fix, the slow rate.
 pub fn beacon_due(c: &AprsCfg, last: Option<LastBeacon>, now_s: u32, fix: Option<Fix>) -> bool {
     if let Some(m) = c.every_min() {
         return last.is_none_or(|l| now_s.wrapping_sub(l.at_s) >= m as u32 * 60);
     }
     if c.smart() {
         let mut b = uaprs::beacon::Beaconer::new(uaprs::beacon::SmartBeacon::default());
+        let live = fix.filter(|f| (f.age_s as u32) * 1000 <= crate::gpsdata::STALE_MS);
+        let (speed, heading) = live.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         if let Some(l) = last {
-            b.sent(l.at_s, l.heading);
+            b.sent(l.at_s, l.heading.unwrap_or(heading));
         }
-        let (speed, heading) = fix.map_or((0, 0), |f| (f.speed_kmh, f.heading));
         return b.due(now_s, speed, heading);
     }
     false
 }
 
 /// The region's APRS frequency (APRS-15): US, Canada and Other 144.390, UK and Europe 144.800, Australia
-/// 145.175, New Zealand 144.575, Japan 144.640 MHz. No region chosen yet: 144.390.
+/// 145.175, New Zealand 144.575, Japan and China 144.640 MHz. No region chosen yet: 144.390.
 pub fn region_freq(r: Option<Region>) -> Freq10 {
     let k = match r {
         Some(Region::Uk | Region::Europe) => 800,
         Some(Region::Australia) => 1175,
         Some(Region::NewZealand) => 575,
-        Some(Region::Japan) => 640,
+        Some(Region::Japan | Region::China) => 640,
         _ => 390,
     };
     mhz(144) + k * 100
 }
 
-/// The frequency's range on 0 5 4: chip 0's (APRS-21).
+/// The frequency's range on 0 5 4 1: chip 0's (APRS-21).
 pub(crate) const F_MIN: Freq10 = mhz(64);
 pub(crate) const F_MAX: Freq10 = mhz(300);
+
+/// The text a rejected APRS operation carries (and the device UI shows) while the APRS arm is unavailable: the
+/// single published slot reason names the owner or transition in progress. In the text pack (UPD-22): loaded
+/// only by the refusal path that sends or shows it.
+pub fn unavailable_text(reason: ferrite_core::slot::SlotReason) -> Option<crate::text::Txt> {
+    use ferrite_core::slot::SlotReason;
+    Some(match reason {
+        SlotReason::None => return None,
+        SlotReason::Ftx => txt!("APRS unavailable: FTX running"),
+        SlotReason::Sstv => txt!("APRS unavailable: SSTV running"),
+        SlotReason::Acars => txt!("APRS unavailable: \x41CARS running"), // \x41: the literal stays in every pack (build.rs drops "ACARS" ones without the feature)
+        SlotReason::Dsc => txt!("APRS unavailable: DSC running"),
+        SlotReason::Switching => txt!("APRS unavailable: switching"),
+        SlotReason::Aborting => txt!("APRS unavailable: aborting transmission"),
+        SlotReason::Restoring => txt!("APRS unavailable: restoring"),
+        SlotReason::AbortFailed => txt!("APRS unavailable: abort failed"),
+    })
+}
 
 const LOADED: u8 = 1;
 const DIRTY: u8 = 2;
 /// A voice transmission ended (APRS-27); the next tick asks for the beacon.
 const AFTER_VOICE: u8 = 4;
+/// A slot C retune was suppressed while the APRS arm was unavailable; apply it once APRS is available again.
+const RETUNE: u8 = 8;
+/// Slot C's follow (retune, watch, APRS slot flags) was deferred while the APRS arm was unavailable.
+const DEFER_FOLLOW: u8 = 0x80;
 /// APRS-29.2: the beacon mode Tracker starts with when 0 5 6 1 is off or manual: every 10 min.
 pub const TRACKER_BEACON: u8 = 5;
 
@@ -501,8 +669,6 @@ pub enum Holder {
     Mode,
     Kiss,
     Beacon,
-    /// Pager mode (DEC-20, APRS-29.3): C listens for POCSAG pages on 0 4 2's frequency.
-    Pager,
 }
 
 impl Holder {
@@ -512,7 +678,6 @@ impl Holder {
             Holder::Mode => "APRS mode",
             Holder::Kiss => "KISS",
             Holder::Beacon => "Tracker",
-            Holder::Pager => "Pager",
         }
     }
 
@@ -522,7 +687,6 @@ impl Holder {
             Holder::Mode => "mode",
             Holder::Kiss => "kiss",
             Holder::Beacon => "beacon", // Tracker (APRS-29.2); the word Console's Live View reads, kept
-            Holder::Pager => "pager", // DEC-20.2
         }
     }
 
@@ -532,7 +696,6 @@ impl Holder {
             Some(Holder::Mode) => 1,
             Some(Holder::Kiss) => 2,
             Some(Holder::Beacon) => 3,
-            Some(Holder::Pager) => 4,
         }) << 4
     }
 }
@@ -550,6 +713,39 @@ impl App {
     pub fn aprs_flag_decode(&self) -> bool {
         let s = self.slot(self.active());
         !self.set.aprs_mode && !self.low_power() && !s.vfo_mode && s.ch.is_some_and(|c| c.flags & crate::chan::FLAG_APRS != 0)
+    }
+
+    /// The APRS decoder runs (APRS-22): APRS mode, KISS or a channel flagged APRS; never in HF mode (HF-6.1: what
+    /// it heard there was HF mode's audio, not the APRS slot's; the Discord report, 0.9.11). SAT-14.1: and on a
+    /// satellite's APRS transponder during its pass ([`App::sat_aprs`]), whatever APRS mode is; the ordinary
+    /// sources never run while the satellite screen is open (SAT-14), even with KISS or an APRS-flagged slot.
+    pub fn aprs_decoding(&self) -> bool {
+        (self.aprs_on() || self.kiss_on() || self.aprs_flag_decode()) && !crate::screens::hf::in_hf(self) && !self.sat_open() || self.sat_aprs()
+    }
+
+    /// SAT-14.1, SAT-14.3: the APRS decoder is on a satellite's downlink: what it hears is taken as with no callsign
+    /// set (APRS-8), so nothing heard through a satellite is acked, answered, digipeated or replied to.
+    pub fn sat_aprs(&self) -> bool {
+        self.sat_decoder() == Some(ferrite_core::sat::Decoder::Aprs)
+    }
+
+    /// The callsign a frame heard now is read against ([`crate::aprs_live::AprsLive::receive`]'s `me`): ours with
+    /// its SSID (APRS-30), or none through a satellite (SAT-14.3: as APRS-8 with no callsign, nothing acked,
+    /// answered, digipeated or replied to).
+    pub fn aprs_rx_call(&self) -> Buf<10> {
+        if self.sat_aprs() { Buf::new() } else { self.aprs_call() }
+    }
+
+    /// KISS-4, SAT-14.3: a frame the decoder ends now goes to the KISS client: KISS on, and not heard through a
+    /// satellite (the pass page still shows it; no app acks or digipeats through a satellite).
+    pub fn kiss_hears(&self) -> bool {
+        self.kiss_on() && !self.sat_aprs()
+    }
+
+    /// SAT-14.3: a station heard through a satellite stays in RAM (Heard and Traffic); its Heard row is not written
+    /// to flash. Ordinary APRS keeps its recovery rows as before.
+    pub fn heard_row_stored(&self) -> bool {
+        !self.sat_aprs()
     }
 
     /// Automatic beacons are on (0 5 6 1 timed or smart; APRS-24), and only with 0 5 3 on On or Tracker: 0 5 3 is
@@ -573,8 +769,6 @@ impl App {
             Some(Holder::Kiss) // KISS-10: first, APRS mode and beacons wait while it is on
         } else if self.set.aprs_mode {
             Some(Holder::Mode)
-        } else if self.set.pocsag_on {
-            Some(Holder::Pager) // DEC-20: 0 5 3's Pager
         } else if self.set.tracker && self.beacons_on() {
             Some(Holder::Beacon) // APRS-29.2: Tracker
         } else {
@@ -603,7 +797,9 @@ impl App {
     /// nothing; [`crate::aprs_live::Sending::may_send`] checks a waiting frame against it again (APRS-10.1).
     pub fn aprs_sending(&self) -> crate::aprs_live::Sending {
         use crate::aprs_live::Sending;
-        if self.aprs_on() {
+        if self.pin_locked() {
+            Sending::Nothing // PIN-11 (ferrite#604): no beacon, ack or digipeat before the power-on PIN is right
+        } else if self.aprs_on() {
             Sending::All
         } else if self.beacons_on() {
             Sending::Beacons
@@ -615,12 +811,7 @@ impl App {
     /// C has receive priority on its chip (APRS-21.1, decision 181): APRS mode or KISS hold it. Beacons alone
     /// don't: C is then an ordinary watched slot.
     pub fn aprs_prio(&self) -> bool {
-        self.aprs_on() || self.kiss_on() || self.pager_on()
-    }
-
-    /// Pager mode holds C (DEC-20): 0 5 3 on Pager, not in Low Power Mode (PWR-24).
-    pub fn pager_on(&self) -> bool {
-        self.aprs_holder() == Some(Holder::Pager)
+        self.aprs_on() || self.kiss_on()
     }
 
     /// Slot `s` is the APRS slot now.
@@ -631,13 +822,13 @@ impl App {
     /// APRS-21.2: slot `s` (A or B) receives on the APRS frequency while C is the APRS slot, so it defers to C: no
     /// turns of its own (the Radio task's watch), its card "APRS on C" until C receives.
     pub fn defers_to_c(&self, s: u8) -> bool {
-        self.aprs_c() && s < APRS_SLOT && self.tuned_freq(s) == self.c_freq()
+        self.aprs_c() && s < APRS_SLOT && self.tuned_freq(s) == self.aprs_freq()
     }
 
     /// APRS-21.3: slot `s` (A or B) transmits on the APRS frequency while C is the APRS slot: voice there needs a
     /// person's PTT twice; VOX and remote PTT never key it.
     pub fn aprs_voice_gate(&self, s: u8) -> bool {
-        self.aprs_c() && !self.pager_on() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
+        self.aprs_c() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
     }
 
     /// Why the APRS slot can't change (APRS-19, KISS-9, APRS-29): what holds it, nothing more (decision 181).
@@ -645,7 +836,6 @@ impl App {
         match self.aprs_holder() {
             Some(Holder::Kiss) => "Slot C held by KISS",
             Some(Holder::Beacon) => "Slot C held by Tracker",
-            Some(Holder::Pager) => "Slot C held by Pager",
             _ => "Slot C held by APRS mode",
         }
     }
@@ -658,6 +848,7 @@ impl App {
     /// The APRS-slot commands for the Radio task: C kept awake with receive priority (APRS mode, KISS:
     /// APRS-21.1), and C as the APRS slot (any holder: its squelch's open delay 0, SQL-17).
     pub(crate) fn send_aprs_slot(&mut self) {
+        self.out.push(RadioCmd::AprsFreq(self.aprs_freq()));
         self.out.push(RadioCmd::Awake((self.aprs_prio() as u8) << APRS_SLOT));
         self.out.push(RadioCmd::AprsSlot((self.aprs_c() as u8) << APRS_SLOT));
     }
@@ -667,6 +858,12 @@ impl App {
     /// it.
     pub(crate) fn c_follow(&mut self) {
         self.c_settled();
+        // Do not retune slot C or send its APRS slot flags while another mode owns the shared decoder slot:
+        // the change is kept and applied when APRS is available again (no disturbance to FTX/SSTV).
+        if !self.aprs_available() {
+            self.aprs_st |= DEFER_FOLLOW;
+            return;
+        }
         if self.aprs_c() && self.off & 1 << APRS_SLOT != 0 {
             self.off &= !(1 << APRS_SLOT); // HOME-15.1: the APRS slot is never off
             self.out.push(RadioCmd::SlotOff(self.off));
@@ -684,7 +881,6 @@ impl App {
         &self.aprs
     }
 
-    /// The APRS frequency: 0 5 4, or the region's.
     /// APRS-30: our APRS address: the callsign without any SSID typed into it, then 0 5 5 1's (none for 0).
     /// Empty without a callsign.
     pub fn aprs_call(&self) -> Buf<10> {
@@ -697,16 +893,23 @@ impl App {
         b
     }
 
-    pub fn aprs_freq(&self) -> Freq10 {
+    /// The APRS frequency the user set: 0 5 4 1, or the region's.
+    pub(crate) fn aprs_set_freq(&self) -> Freq10 {
         match self.aprs.f5k {
             0 => region_freq(self.set.region()),
             k => k as Freq10 * 500,
         }
     }
 
-    /// What C is held on: 0 4 2's frequency in Pager mode (DEC-20), else the APRS frequency.
+    /// The current effective APRS frequency: the bound satellite's nominal downlink while it is active, else
+    /// the manual/region APRS frequency.
+    pub fn aprs_freq(&self) -> Freq10 {
+        if self.sat_bind.state.active() { self.aprs.sat_down as Freq10 } else { self.aprs_set_freq() }
+    }
+
+    /// What C is held on: the APRS frequency.
     pub fn c_freq(&self) -> Freq10 {
-        if self.pager_on() { self.set.pocsag_freq } else { self.aprs_freq() }
+        self.aprs_freq()
     }
 
     /// What the slot is tuned to: its own frequency, or C's held one on the APRS slot.
@@ -724,7 +927,7 @@ impl App {
         SlotCfg { mode: 0, narrow: false, power: self.aprs.power % 3, busy: 1, squelch: own.squelch, ..SlotCfg::default() }
     }
 
-    /// APRS-2, APRS-15.2: C's quick mute follows 0 5 9 6 while APRS mode is on, and is off without it.
+    /// APRS-2, APRS-15.2: C's quick mute follows 0 5 9 4 while APRS mode is on, and is off without it.
     pub(crate) fn aprs_mute_sync(&mut self) {
         let on = self.set.aprs_mode && self.set.aprs_mute;
         let m = if on { self.mute | 1 << APRS_SLOT } else { self.mute & !(1 << APRS_SLOT) };
@@ -760,11 +963,6 @@ impl App {
     /// starts every 10 min (a tracker beacons); KISS uses 0 5 8's port. C follows, with a toast saying which.
     pub(crate) fn set_aprs_select(&mut self, v: u8) {
         let v = v % crate::settings::APRS_MODES.len() as u8;
-        let was = self.set.aprs_select();
-        if v != 4 {
-            self.pager_was = None;
-        }
-        self.set.pocsag_on = v == 4; // DEC-20: Pager, the same switch as 0 4 2 2
         // Leaving Tracker: the beacon mode it set itself goes back to what it was (off or manual).
         if v != 1 {
             if let Some(was) = self.tracker_was.take() {
@@ -789,74 +987,314 @@ impl App {
                 self.show_toast(b"Tracker on", b.as_bytes(), false);
             }
             3 => self.show_toast(b"KISS on", crate::settings::KISS_VIA[(port as usize).saturating_sub(1) % 2].as_bytes(), false),
-            0 if was == 4 => self.show_toast(b"Pager off", b"slot C restored", false),
-            4 => {
-                // DEC-20: what Pager took C from
-                let mut b = Buf::<28>::new();
-                let _ = uwrite!(b, "C on {}", Txt(crate::slot::mhz3(self.set.pocsag_freq).as_bytes()));
-                if was != 0 && was != 4 {
-                    let _ = uwrite!(b, ", {} off", crate::settings::APRS_WAS[was as usize]);
-                }
-                self.show_toast(b"Pager on", b.as_bytes(), false);
-            }
             _ => {}
         }
     }
 
-    /// 0 4 2 2, Decode (DEC-20): Pager on, remembering the APRS mode it replaces; off puts that back.
-    pub(crate) fn set_pager(&mut self, on: bool) {
-        if on == self.set.pocsag_on {
+    /// Retune slot C for the current APRS settings when it is the APRS slot and APRS is available; while the
+    /// shared slot is another mode's (or restoring), defer it so the config write still succeeds without
+    /// disturbing FTX/SSTV and apply it once APRS is back.
+    fn aprs_retune(&mut self) {
+        if !self.aprs_c() {
             return;
         }
-        if on {
-            let was = self.set.aprs_select();
-            self.set_aprs_select(4);
-            self.pager_was = Some(was);
+        if self.aprs_available() {
+            self.send_slot(APRS_SLOT);
         } else {
-            let back = self.pager_was.take().unwrap_or(0);
-            self.set_aprs_select(back);
+            self.aprs_st |= RETUNE;
         }
     }
 
-    /// 0 4 2's frequency changed: C retunes when it is the pager slot (DEC-20).
-    pub(crate) fn pager_retune(&mut self) {
-        if self.pager_on() {
-            self.send_slot(APRS_SLOT);
+    /// R5: a binding change (NORAD id or snapshot) forces one immediate re-evaluation and alignment; an APRS
+    /// settings change that moves the current nominal frequency tells the Radio task at once, whether or not
+    /// the APRS slot is usable for a full sync now.
+    #[inline(never)]
+    fn aprs_commit(&mut self, old_bind: (u32, u32, u32), old_nominal: Freq10) {
+        if old_bind != (self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up) {
+            self.sat_bind_changed();
+        }
+        let nominal = self.aprs_freq();
+        if nominal != old_nominal {
+            self.out.push(RadioCmd::AprsFreq(nominal));
         }
     }
 
     /// New APRS settings: kept, written back at the next tick, and C retuned when it is the APRS slot.
     pub(crate) fn set_aprs(&mut self, c: AprsCfg) {
+        let old = (self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up);
+        let old_nominal = self.aprs_freq();
         self.aprs = c;
         self.aprs_st |= DIRTY;
-        if self.aprs_c() {
-            self.send_slot(APRS_SLOT);
-        }
+        self.aprs_commit(old, old_nominal);
+        self.aprs_retune();
     }
 
     /// One APRS setting changed in place, then kept and sent as [`App::set_aprs`] does: the menu's many arms
     /// pass a plain `fn` each, so none of them copies the whole block twice (size review, Nov 23, 2026).
     #[inline(never)]
     pub(crate) fn edit_aprs(&mut self, d: i32, f: fn(&mut AprsCfg, i32)) {
+        let old = (self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up);
+        let old_nominal = self.aprs_freq();
         f(&mut self.aprs, d);
         self.aprs_st |= DIRTY;
-        if self.aprs_c() {
-            self.send_slot(APRS_SLOT);
-        }
+        self.aprs_commit(old, old_nominal);
+        self.aprs_retune();
     }
 
-    /// The custom path as typed (0 5 9 2).
+    /// The custom path as typed (0 5 4 3).
     pub fn aprs_custom_path(&self) -> &[u8] {
         self.aprs.custom_text()
     }
 
-    /// A custom path typed at 0 5 9 2, already checked by [`path_ok`]: kept and chosen (APRS-26).
+    /// A custom path typed at 0 5 4 3, already checked by [`path_ok`]: kept and chosen (APRS-26).
     pub(crate) fn set_aprs_custom_path(&mut self, t: &[u8]) {
         let mut c = self.aprs;
         c.custom = [0; CUSTOM_LEN];
         c.custom[..t.len().min(CUSTOM_LEN)].copy_from_slice(&t[..t.len().min(CUSTOM_LEN)]);
         c.path = PATH_CUSTOM;
         self.set_aprs(c);
+    }
+
+    /// The satellite custom path as typed (0 5 4 6).
+    pub fn aprs_sat_custom_path(&self) -> &[u8] {
+        self.aprs.sat_custom_text()
+    }
+
+    /// A satellite custom path typed at 0 5 4 6, already checked by [`path_ok`]: kept and chosen.
+    pub(crate) fn set_aprs_sat_custom_path(&mut self, t: &[u8]) {
+        let mut c = self.aprs;
+        c.sat_custom = [0; CUSTOM_LEN];
+        c.sat_custom[..t.len().min(CUSTOM_LEN)].copy_from_slice(&t[..t.len().min(CUSTOM_LEN)]);
+        c.sat_path = PATH_CUSTOM;
+        self.set_aprs(c);
+    }
+
+    /// The satellite with NORAD `id` in the present table (live lookup).
+    pub(crate) fn aprs_sat_by_id(&self, id: u32) -> Option<Sat> {
+        let d = self.sat_data();
+        (0..d.sats()).filter_map(|i| d.sat(i)).find(|s| s.id == id)
+    }
+
+    /// 0 5 4 4's value: "Off", the bound satellite's name, or "No satellite" when its id is not in the table.
+    pub(crate) fn aprs_sat_text<const N: usize>(&self, b: &mut Buf<N>) {
+        if !self.aprs.sat_bound() {
+            b.set(b"Off");
+        } else if let Some(s) = self.aprs_sat_by_id(self.aprs.sat_id) {
+            b.set(s.name());
+        } else {
+            b.set(b"No satellite");
+        }
+    }
+
+    /// R3: the bound satellite's APRS activation state (cached; updated by the sat tick).
+    pub fn aprs_sat_state(&self) -> SatState {
+        self.sat_bind.state
+    }
+
+    /// R3: the bound satellite's APRS path/frequency are active now.
+    pub fn aprs_sat_active(&self) -> bool {
+        self.sat_bind.state.active()
+    }
+
+    /// F4: the satellite activation and uplink the next `data_key` uses (set by the APRS task from the frame's
+    /// snapshot; `None` means the frame was framed out of the pass: nominal frequency). `data_key` clears it on
+    /// every return path.
+    pub fn set_key_sat(&mut self, up: Option<Freq10>) {
+        match up {
+            Some(f) => (self.key_sat, self.key_sat_up) = (Some(true), f),
+            None => (self.key_sat, self.key_sat_up) = (Some(false), 0),
+        }
+    }
+
+    /// R5/R7: the cached scan index and table version for redraw gates.
+    pub(crate) fn aprs_sat_idx(&self) -> u8 {
+        self.sat_bind.idx
+    }
+
+    /// R4: the receive frequency the APRS slot is tuned to: Doppler-corrected downlink while active, else nominal.
+    pub(crate) fn aprs_rx_freq(&self) -> Freq10 {
+        if self.sat_bind.state.active() {
+            (self.aprs.sat_down as i32 + self.sat_bind.shift) as Freq10
+        } else {
+            self.aprs_freq()
+        }
+    }
+
+    /// R4/R5: the cached uplink while the bound satellite is active: `sat_up - shift`, exact mirror of the
+    /// simplex downlink shift (`up + up_shift`). Uses the cached shift, never predicts.
+    pub fn aprs_sat_tx_freq(&self) -> Freq10 {
+        (self.aprs.sat_up as i32 - self.sat_bind.shift) as Freq10
+    }
+
+    /// The frequency APRS is on right now, for the display only: the receive frequency ([`App::aprs_rx_freq`]: the
+    /// bound satellite's Doppler-corrected downlink while it is active, else the setting), or the uplink while a
+    /// data key-up is in progress. The tuning, the watch's identity, the settings and the transmit choice keep
+    /// [`App::aprs_freq`], [`App::aprs_rx_freq`] and [`App::aprs_sat_tx_freq`].
+    pub(crate) fn aprs_live_freq(&self) -> Freq10 {
+        if self.radio.data_keyed && self.sat_bind.state.active() {
+            self.aprs_sat_tx_freq()
+        } else {
+            self.aprs_rx_freq()
+        }
+    }
+
+    /// R3: scan the table for the bound NORAD id and a qualified simplex APRS transponder matching the
+    /// binding snapshot. Returns the satellite index (`sats()` when absent) and whether a transponder matched.
+    #[inline(never)]
+    fn sat_bind_scan(&self) -> (u8, bool) {
+        let d = self.sat_data();
+        let n = d.sats();
+        let id = self.aprs.sat_id;
+        let (down, up) = (self.aprs.sat_down, self.aprs.sat_up);
+        for i in 0..n {
+            let Some(s) = d.sat(i) else { continue };
+            if s.id != id {
+                continue;
+            }
+            for t in s.tps.iter().take(s.ntp.min(ferrite_core::sat::TPS as u8) as usize) {
+                if sat_aprs_ok(t) && t.down == down && t.up == up {
+                    return (i, true);
+                }
+            }
+            return (i, false);
+        }
+        (n, false)
+    }
+
+    /// R3/R5: one tick of the bound-satellite APRS state: scan on a key change, evaluate degradation, `look`
+    /// at most once per UTC second (or forced), then align the APRS slot's receive frequency by level comparison.
+    /// Suppressed while keyed/data-keyed, not the APRS slot, or APRS is unavailable; the comparison runs again on
+    /// the next tick. `force` (binding change) looks now and forces one alignment by invalidating `sent`.
+    #[inline(never)]
+    pub(crate) fn sat_update(&mut self, real: Option<u32>, open: bool, force: bool) {
+        if force {
+            self.sat_bind.sent = 0;
+        }
+        let bound = self.aprs.sat_bound();
+        if bound {
+            let ver = self.sat_data().sat_version();
+            if (self.sat_bind.ver, self.sat_bind.id, self.sat_bind.down, self.sat_bind.up)
+                != (ver, self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up)
+            {
+                let (idx, matched) = self.sat_bind_scan();
+                (self.sat_bind.ver, self.sat_bind.id, self.sat_bind.down, self.sat_bind.up) = (ver, self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up);
+                (self.sat_bind.idx, self.sat_bind.matched) = (idx, matched);
+            }
+        }
+        if open || !bound {
+            let was_active = self.sat_bind.state.active() || self.sat_bind.sent_active;
+            self.sat_bind.state = SatState::Off;
+            self.sat_bind.last_s = 0;
+            if open {
+                if was_active {
+                    self.out.push(RadioCmd::AprsFreq(self.aprs_freq()));
+                }
+                self.sat_bind.sent = 0;
+                self.sat_bind.sent_active = false;
+                return; // the satellite screen owns the radio while it is open
+            }
+        } else if let Some(now) = real {
+            if self.sat.here.is_none() {
+                self.sat_bind.state = SatState::NoPosition;
+                self.sat_bind.last_s = 0;
+            } else if self.sat_bind.idx >= self.sat_data().sats() {
+                self.sat_bind.state = SatState::NoSatellite;
+                self.sat_bind.last_s = 0;
+            } else if !self.sat_bind.matched {
+                self.sat_bind.state = SatState::NoAprsData;
+                self.sat_bind.last_s = 0;
+            } else if force || self.sat_bind.last_s != now {
+                self.sat_bind.last_s = now;
+                let min = self.min_el() as f32;
+                self.sat_bind.state = match self.sat_data().look(self.sat_bind.idx, now) {
+                    None => SatState::NoAprsData,
+                    Some(l) if l.el < min => SatState::Off,
+                    Some(l) => {
+                        self.sat_bind.shift = l.down_shift(self.aprs.sat_down);
+                        SatState::Active
+                    }
+                };
+            }
+        } else {
+            self.sat_bind.state = SatState::NoTime;
+            self.sat_bind.last_s = 0;
+        }
+        let active = self.sat_bind.state.active();
+        let rx = if active { self.aprs_rx_freq() } else { self.aprs_freq() };
+        if self.aprs_slot(APRS_SLOT)
+            && self.aprs_available()
+            && !self.tx_busy()
+            && (active != self.sat_bind.sent_active || rx.abs_diff(self.sat_bind.sent) >= crate::sat::DOWN_STEP)
+        {
+            if !force && active != self.sat_bind.sent_active {
+                self.out.push(RadioCmd::AprsFreq(self.aprs_freq()));
+            }
+            self.out.push(RadioCmd::TuneSlot { slot: APRS_SLOT, freq: rx });
+            self.sat_bind.sent = rx;
+            self.sat_bind.sent_active = active;
+        }
+    }
+
+    /// R5: a binding change forces one immediate evaluation and alignment.
+    #[inline(never)]
+    fn sat_bind_changed(&mut self) {
+        let real = self.utc_ms_now().map(|ms| (ms / 1000) as u32);
+        let open = self.sat_open();
+        self.sat_update(real, open, true);
+    }
+
+    /// The NORAD id of the `n`th satellite (in table order) with a qualified simplex APRS transponder.
+    fn aprs_sat_eligible_id(&self, n: usize) -> Option<u32> {
+        let d = self.sat_data();
+        (0..d.sats()).filter_map(|i| d.sat(i)).filter(|s| sat_aprs_tp(s).is_some()).nth(n).map(|s| s.id)
+    }
+
+    /// 0 5 4 4 typed or picked: binds satellite `id`, or clears the binding for 0. The nominal snapshot comes from
+    /// the satellite table's first qualified simplex APRS transponder; the path settings are kept.
+    pub(crate) fn set_aprs_sat_id(&mut self, id: u32) -> Result<(), &'static str> {
+        if id == 0 {
+            self.edit_aprs(0, |c, _| {
+                c.sat_id = 0;
+                c.sat_down = 0;
+                c.sat_up = 0;
+            });
+            return Ok(());
+        }
+        let Some(s) = self.aprs_sat_by_id(id) else { return Err("no satellite with that NORAD id") };
+        let Some(t) = sat_aprs_tp(&s) else { return Err("not an APRS satellite") };
+        self.set_aprs(AprsCfg { sat_id: s.id, sat_down: t.down, sat_up: t.up, ..self.aprs });
+        Ok(())
+    }
+
+    /// 0 5 4 4 stepped `d` places through Off and the qualified satellites, round the end; true when it moved.
+    pub(crate) fn step_aprs_sat(&mut self, d: i32) -> bool {
+        let (n, cur) = {
+            let d = self.sat_data();
+            let (mut n, mut cur) = (0usize, 0usize);
+            for i in 0..d.sats() {
+                if let Some(s) = d.sat(i).filter(|s| sat_aprs_tp(s).is_some()) {
+                    if s.id == self.aprs.sat_id {
+                        cur = n + 1;
+                    }
+                    n += 1;
+                }
+            }
+            (n, cur)
+        };
+        if n == 0 {
+            return false;
+        }
+        let pos = (cur as i32 + d).rem_euclid(n as i32 + 1) as usize;
+        let target = if pos == 0 {
+            0
+        } else {
+            let Some(id) = self.aprs_sat_eligible_id(pos - 1) else { return false };
+            id
+        };
+        if target == self.aprs.sat_id {
+            return false;
+        }
+        self.set_aprs_sat_id(target).is_ok()
     }
 
     /// The comment being typed (APRS-50): kept as it changes, written back at the next tick (the store waits
@@ -883,13 +1321,13 @@ impl App {
         self.aprs_st |= DIRTY;
     }
 
-    /// 0 5 4 by the knob: 5 kHz steps from where it is, within chip 0's range.
+    /// 0 5 4 1 by the knob: 5 kHz steps from where it is, within chip 0's range.
     pub(crate) fn step_aprs_freq(&mut self, d: i32) {
-        let f = (self.aprs_freq() as i64 + d as i64 * 500).clamp(F_MIN as i64, F_MAX as i64) as Freq10;
+        let f = (self.aprs_set_freq() as i64 + d as i64 * 500).clamp(F_MIN as i64, F_MAX as i64) as Freq10;
         let _ = self.set_aprs_freq(f); // clamped and on the grid already
     }
 
-    /// 0 5 4 typed (MENU-31, TERM-12): 64-300 MHz on the 5 kHz grid it is stored in; the region's own frequency
+    /// 0 5 4 1 typed (MENU-31, TERM-12): 64-300 MHz on the 5 kHz grid it is stored in; the region's own frequency
     /// is kept as "the region's" (f5k 0), as the knob does.
     pub(crate) fn set_aprs_freq(&mut self, f: Freq10) -> Result<(), &'static str> {
         if !(F_MIN..=F_MAX).contains(&f) {
@@ -930,14 +1368,22 @@ impl App {
         }
     }
 
-    /// APRS-21: the slot that shares chip 0 (64–300 MHz) with the APRS slot, so the two take turns on it: A or B
-    /// when it listens there (active or watched). None when C has the chip to itself, or isn't the APRS slot.
+    /// APRS-21: the slot that shares the APRS slot's chip (0 = BK4829 #0, 64–300 MHz; 1 = BK4829 #1, 300 MHz up
+    /// and HF), so the two take turns on it: A or B when it listens there (active or watched) and holds the chip's
+    /// band relay as C does. Watch cancels a mixed-relay set (BCR-15), so an HF slot on chip 1 isn't sharing
+    /// turns with UHF/VHF-high C. None when C has the chip to itself, or isn't the APRS slot.
     pub fn aprs_shared(&self) -> Option<u8> {
-        if !self.aprs_c() || ferrite_core::freq::band(self.aprs_freq()).1 != 0 {
+        if !self.aprs_c() {
             return None;
         }
+        let freq = self.aprs_freq();
+        let chip = ferrite_core::freq::band(freq).1;
+        let relay = ferrite_core::freq::needs_relay(freq);
         let listening = (self.watch_mask() | 1 << self.active) & !self.off; // HOME-15.1: an off slot shares nothing
-        (0..APRS_SLOT).find(|&s| listening & 1 << s != 0 && ferrite_core::freq::band(self.tuned_freq(s)).1 == 0)
+        (0..APRS_SLOT).find(|&s| {
+            let f = self.tuned_freq(s);
+            listening & 1 << s != 0 && ferrite_core::freq::band(f).1 == chip && ferrite_core::freq::needs_relay(f) == relay
+        })
     }
 
     /// APRS-19: the APRS slot can't be changed; the toast names what holds it (KISS-9, APRS-29; decision 181).
@@ -950,8 +1396,15 @@ impl App {
 
     /// The reset: APRS settings back to their defaults (the store's went with [`crate::data::Op::Wipe`]).
     pub(crate) fn reset_aprs(&mut self) {
-        (self.aprs, self.aprs_st) = (AprsCfg::DEFAULT, LOADED | self.aprs_st & HELD);
-        self.send_slot(APRS_SLOT);
+        // Keep a deferred slot C follow/retune so the reset settings still reach the radio when APRS returns.
+        let old = (self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up);
+        let old_nominal = self.aprs_freq();
+        let keep = self.aprs_st & (HELD | DEFER_FOLLOW | RETUNE);
+        (self.aprs, self.aprs_st) = (AprsCfg::DEFAULT, LOADED | keep);
+        self.aprs_commit(old, old_nominal);
+        if self.aprs_st & (DEFER_FOLLOW | RETUNE) == 0 {
+            self.aprs_retune();
+        }
     }
 
     /// Every tick: the APRS settings from their owner once, and written back after a change.
@@ -960,10 +1413,11 @@ impl App {
             self.aprs_st |= LOADED;
             let c = data.aprs_cfg();
             if c != self.aprs {
+                let old = (self.aprs.sat_id, self.aprs.sat_down, self.aprs.sat_up);
+                let old_nominal = self.aprs_freq();
                 self.aprs = c;
-                if self.aprs_c() {
-                    self.send_slot(APRS_SLOT);
-                }
+                self.aprs_commit(old, old_nominal);
+                self.aprs_retune();
             }
         }
         // KISS-9, APRS-29: KISS or beacons turned on or off (the menu, `set`, a settings write): C follows, and
@@ -973,6 +1427,15 @@ impl App {
             match self.aprs_holder() {
                 Some(h) => self.show_toast(b"Slot C held by", h.name().as_bytes(), false),
                 None => self.show_toast(b"Slot C", b"restored", false),
+            }
+        }
+        if self.aprs_st & DEFER_FOLLOW != 0 && self.aprs_available() {
+            self.aprs_st &= !(DEFER_FOLLOW | RETUNE);
+            self.c_follow();
+        } else if self.aprs_st & RETUNE != 0 && self.aprs_available() {
+            self.aprs_st &= !RETUNE;
+            if self.aprs_c() {
+                self.send_slot(APRS_SLOT);
             }
         }
         if self.aprs_st & DIRTY != 0 {
@@ -1131,6 +1594,7 @@ mod tests {
         assert_eq!(region_freq(Some(Region::Australia)), 14_517_500);
         assert_eq!(region_freq(Some(Region::NewZealand)), 14_457_500);
         assert_eq!(region_freq(Some(Region::Japan)), 14_464_000);
+        assert_eq!(region_freq(Some(Region::China)), 14_464_000);
     }
 
     #[test]

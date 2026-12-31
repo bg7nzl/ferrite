@@ -277,17 +277,21 @@ impl View for ScanLists {
                         // the channel on it, if one is stored
                         let ch = (0..store.count()).filter_map(|k| store.by_number(k)).find(|c| c.rx == f);
                         let mut sub = Buf::<40>::new();
+                        let mut sub_chan = None;
                         match ch {
                             Some(c) => {
                                 let mut l = Buf::<32>::new();
                                 crate::slot::chan_label(c.num, &mut l);
                                 let _ = uwrite!(sub, "{} \u{b7} ", Txt(l.as_bytes()));
-                                sub.push(c.name());
+                                sub.push(crate::name_draw::display(&c));
+                                if c.name_is_ref() {
+                                    sub_chan = Some(c.num);
+                                }
                             }
                             None => sub.set(crate::slot::band_name(f).as_bytes()),
                         }
-                        let r2 = Row2 { title: t.as_bytes(), right: b"MHz", sub: sub.as_bytes(), selected: i == self.cur.sel, ..Row2::default() };
-                        app.row2(lcd, row, &r2);
+                        let r2 = Row2 { title: t.as_bytes(), right: b"MHz", sub: sub.as_bytes(), sub_chan, selected: i == self.cur.sel, ..Row2::default() };
+                        app.row2_name(lcd, row, &r2, store);
                     }
                 });
                 app.rows_end(lcd, rows, ROWS2, ROW2_H);

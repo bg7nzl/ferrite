@@ -396,20 +396,58 @@ fn wfm_mode_and_refusal_match_their_goldens() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// DEC-20.1: C's pager card, small (A active) and large (C active), after the fake system's first page; DEC-21's
-/// hint bar says "OK Pages".
+/// FT8MAP-1 to FT8MAP-20: the monitor's Mercator and great-circle views, one ABC press each, with 20 m heard
+/// fields, a 40 m field (3/15) and a 20 m QSO's red dot.
 #[test]
-fn pager_card_matches_its_goldens() {
+fn ftx_map_matches_its_goldens() {
+    use ferrite_app::data::{Data, Op};
+    use ferrite_core::ftx_qso::{FtxQso, StrBuf};
     use ferrite_core::keys::Key;
+
+    let at = jump_names().position(|n| n.ends_with("FTX")).expect("FTX in the jump list");
     let mut r = Radio::new();
-    r.run("menu 0 4 2 2; press OK; home");
-    r.wait(26_000);
-    let mut failures: Vec<String> = check("pager-card-small", &r.sim.screen_rgb()).into_iter().collect();
-    while r.sim.app().active() != 2 {
-        r.press(Key::Slot).wait(300);
-    }
-    r.wait(4000); // the page's toast gone
-    failures.extend(check("pager-card-large", &r.sim.screen_rgb()));
+    r.sim.jump(at);
+    r.wait(300);
+    r.sim.app_mut().set_callsign(b"BG7NZL");
+    r.sim.app_mut().settings_mut().ftx_grid = ferrite_app::settings::Text(*b"FN25\0\0");
+    let heard = |r: &mut Radio, text: &str| {
+        let p = ferrite_app::ftx::pack_ftx(text).expect("encode");
+        let slot = (r.sim.app().utc_ms_now().expect("a clock") / 15_000) as u32;
+        r.sim.ftx_heard(&p, 14_820, -7, 6, 0, slot);
+        r.wait(200);
+    };
+    // A 40 m field first, so the current 20 m fields read brighter (FT8MAP-11).
+    r.knob(-3);
+    heard(&mut r, "CQ VE3XYZ EN93");
+    r.knob(3);
+    heard(&mut r, "CQ K1ABC FN31");
+    heard(&mut r, "BG7NZL W1AW FM18");
+    let q = FtxQso {
+        start_time: 1_791_400_000,
+        end_time: 1_791_400_060,
+        my_call: StrBuf::from_bytes(b"BG7NZL"),
+        peer_call: StrBuf::from_bytes(b"W1AW"),
+        stage: 6,
+        complete: true,
+        rst_sent: -7,
+        rst_rcvd: -9,
+        my_grid: *b"FN25",
+        peer_grid: *b"FM18",
+        tx_freq_hz: 14_075_500,
+        tx_offset_hz: 1_500,
+        rx_carrier_hz: 14_074_000,
+        rx_offset_hz: 1_480,
+        proto: ferrite_core::msg::FtxProto::Ft8,
+        prop: ferrite_core::ftx_qso::FtxProp::Terrestrial,
+        submode: 0,
+    };
+    assert!(r.sim.store().request(Op::AppendFtxQso(q)));
+    r.press(Key::Slot);
+    r.wait(1000);
+    let mut failures: Vec<String> = check("ftx-map-mercator", &r.sim.screen_rgb()).into_iter().collect();
+    r.press(Key::Slot);
+    r.wait(1000);
+    failures.extend(check("ftx-map-great-circle", &r.sim.screen_rgb()));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

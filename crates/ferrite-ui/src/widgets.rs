@@ -77,6 +77,13 @@ pub fn field(lcd: &mut impl Panel, x: i32, w: i32, y0: i32, y1: i32, baseline: i
     field_at(lcd, x, w, y0, y1, baseline, s, st)
 }
 
+/// [`field`] with the panel already erased (the boot screen and the status bar, which take a `dyn Panel`).
+#[inline]
+#[cfg_attr(feature = "clipcheck", track_caller)]
+pub fn field_dyn(lcd: &mut dyn Panel, x: i32, w: i32, y0: i32, y1: i32, baseline: i32, s: &[u8], st: &Style) -> i32 {
+    field_at(lcd, x, w, y0, y1, baseline, s, st)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "clipcheck", track_caller)]
@@ -444,7 +451,7 @@ pub fn hint_width(lcd: &mut impl Panel, items: &[(&str, &str)]) -> i32 {
 
 /// The hint bar (KEY-9): up to [`HINT_MAX`] key + label pairs, the first at the left margin, the last at the
 /// right, the one between centred in the gap.
-pub fn hint_bar(lcd: &mut impl Panel, items: &[(&str, &str)]) {
+pub fn hint_bar(lcd: &mut dyn Panel, items: &[(&str, &str)]) {
     // Off-screen, sent once (DISP-25): the key boxes were drawn over their own blank.
     crate::canvas::banded(lcd, 0, HINT_Y, 240, 20, BG, |b| hint_bar_now(b, items));
 }
@@ -583,7 +590,7 @@ pub const POPUP_BOX: (i32, i32, i32, i32) = (24, 128, 192, 64);
 /// A hold-digit shortcut's popup in the middle of the content area (HOME-8): what ran, and under it the new
 /// value when it has one.
 #[cfg_attr(feature = "clipcheck", track_caller)]
-pub fn popup(lcd: &mut impl Panel, head: &[u8], body: &[u8]) {
+pub fn popup(lcd: &mut dyn Panel, head: &[u8], body: &[u8]) {
     clip_site!();
     let (x, _, w, _) = POPUP_BOX;
     let (y, h) = if body.is_empty() { (138, 44) } else { (128, 64) };
@@ -632,7 +639,7 @@ pub fn popup_fits(head: &[u8], body: &[u8]) -> bool {
 }
 
 #[cfg_attr(feature = "clipcheck", track_caller)]
-pub fn toast(lcd: &mut impl Panel, head: &[u8], body: &[u8], icon: bool) {
+pub fn toast(lcd: &mut dyn Panel, head: &[u8], body: &[u8], icon: bool) {
     clip_site!();
     crate::canvas::banded(lcd, 0, HINT_Y, 240, 20, TOAST, |b| toast_now(b, head, body, icon));
 }
@@ -941,7 +948,6 @@ pub struct StatusBar {
     /// A speaker mic plugged in (SND-12, SBAR-26): `SPK` after VOX, so it's clear which mic is live.
     pub spk: bool,
     pub inbox: u8,
-    pub alert: bool,
     pub clock: Option<u16>,
     pub utc: bool,
     /// The 12 h clock (MENU 0 6 6, SBAR-2.1): `2:32p`; UTC stays 24 h, as it always is (`14:32Z`).
@@ -961,8 +967,6 @@ pub struct StatusBar {
     pub battery_cutoff: bool,
     /// The cut-off blink's off phase.
     pub blink_off: bool,
-    /// Weather alerts paused (HF mode with SAME on): a slashed bell after the inbox (SBAR-18).
-    pub alerts_paused: bool,
     /// Dry TX on (TX-48, SBAR-22): "DRY" left of the Bluetooth and GPS marks.
     pub dry: bool,
     /// Low Power Mode (PWR-24, SBAR-24): "LOW" left of those.
@@ -978,8 +982,8 @@ pub const SAT_TEXT: u16 = 0x8000;
 
 impl StatusBar {
     fn left_eq(&self, o: &Self) -> bool {
-        (self.name, self.locked, self.lock_ptt, self.scan, self.watch, self.vox, self.spk, self.inbox, self.alert, self.alerts_paused)
-            == (o.name, o.locked, o.lock_ptt, o.scan, o.watch, o.vox, o.spk, o.inbox, o.alert, o.alerts_paused)
+        (self.name, self.locked, self.lock_ptt, self.scan, self.watch, self.vox, self.spk, self.inbox)
+            == (o.name, o.locked, o.lock_ptt, o.scan, o.watch, o.vox, o.spk, o.inbox)
     }
 
     fn right_eq(&self, o: &Self) -> bool {
@@ -988,7 +992,7 @@ impl StatusBar {
     }
 
     /// Draws what differs from `old` (everything with None).
-    pub fn draw(&self, lcd: &mut impl Panel, old: Option<&StatusBar>) {
+    pub fn draw(&self, lcd: &mut dyn Panel, old: Option<&StatusBar>) {
         if old.is_none() {
             lcd.fill(0, SBAR_H - 1, 240, 1, RULE);
         }
@@ -1010,7 +1014,7 @@ impl StatusBar {
                 None => self.call.as_bytes(),
             };
             // 98..142: wide enough for `14:32Z` (41 px) or a 6-character callsign, still centred on 120 (SBAR-2).
-            field(lcd, 98, 44, 0, SBAR_H - 1, 14, t, const { &st(&UI_12B, KEYS, BG, Align::Center) });
+            field_dyn(lcd, 98, 44, 0, SBAR_H - 1, 14, t, const { &st(&UI_12B, KEYS, BG, Align::Center) });
         }
         if old.is_none_or(|o| !self.right_eq(o)) {
             crate::canvas::banded(lcd, 142, 0, 98, SBAR_H - 1, BG, |b| self.draw_right(b));
@@ -1018,65 +1022,90 @@ impl StatusBar {
     }
 
     fn draw_left(&self, lcd: &mut impl Panel) {
-        let (y0, y1, base, gap, x_end) = (0, SBAR_H - 1, 14, 5, 98);
+        let (y0, y1, base, x_end) = (0, SBAR_H - 1, 14, 98);
         let mut count = Buf::<4>::new();
         let _ = ufmt::uwrite!(count, "{}", self.inbox.min(99));
         // Icons first, in order (SBAR-3): the name gets what is left of the ~90 px (SBAR-5).
-        let icons = if self.locked { 14 + gap } else { 0 }
-            + if self.scan { 21 + gap } else { 0 }
-            + if self.watch >= 2 { 14 + gap } else { 0 }
-            + if self.vox { text4_width(b"VOX", &UI_12) + gap } else { 0 }
-            + if self.spk { text4_width(b"SPK", &UI_12) + gap } else { 0 }
-            + if self.inbox > 0 { 14 + text4_width(count.as_bytes(), &UI_12B) + gap } else { 0 }
-            + if self.alerts_paused { 11 + gap } else { 0 };
+        let (icon_w, icon_n) = (
+            (if self.locked { 14 } else { 0 })
+                + if self.scan { 21 } else { 0 }
+                + if self.watch >= 2 { 14 } else { 0 }
+                + if self.vox { text4_width(b"VOX", &UI_12) } else { 0 }
+                + if self.spk { text4_width(b"SPK", &UI_12) } else { 0 }
+                + if self.inbox > 0 { 14 + text4_width(count.as_bytes(), &UI_12B) } else { 0 },
+            self.locked as i32
+                + self.scan as i32
+                + (self.watch >= 2) as i32
+                + self.vox as i32
+                + self.spk as i32
+                + (self.inbox > 0) as i32,
+        );
+        // Five px apart, tighter when that would run into the clock's field (SBAR-5).
+        let mut gap = 5;
+        let mut icons = icon_w + icon_n * gap;
+        if 8 + icons > x_end {
+            gap = 3;
+            icons = icon_w + icon_n * gap;
+        }
         let mut x = 8;
+        let mut fits = true;
         lcd.fill(0, y0, 8, y1, BG);
         if !self.name.is_empty() {
             let name = fit(self.name.as_bytes(), &UI_12, 90 - icons);
-            x += field(lcd, x, text4_width(name, &UI_12), y0, y1, base, name, const { &st(&UI_12, SUB, BG, Align::Left) });
-            lcd.fill(x, y0, gap, y1, BG);
-            x += gap;
+            if !name.is_empty() {
+                x += field(lcd, x, text4_width(name, &UI_12), y0, y1, base, name, const { &st(&UI_12, SUB, BG, Align::Left) });
+                lcd.fill(x, y0, gap, y1, BG);
+                x += gap;
+            }
         }
-        if self.locked {
+        if self.locked && x + 14 <= x_end {
             lcd.mask4(x, 2, &ICON_LOCK, if self.lock_ptt { RED } else { SUB }, None, BG);
             lcd.fill(x, 16, 14, 3, BG);
             lcd.fill(x + 14, y0, gap, y1, BG);
             x += 14 + gap;
+        } else if self.locked {
+            fits = false;
         }
         for (on, t) in [(self.scan, b"SCN".as_slice()), (self.watch >= 2, if self.watch >= 3 { b"TW" } else { b"DW" })] {
             if on {
                 let w = text4_width(t, &UI_12);
-                field(lcd, x, w + gap, y0, y1, base, t, const { &st(&UI_12, SUB, BG, Align::Left) });
-                x += w + gap;
+                if fits && x + w <= x_end {
+                    field(lcd, x, w + gap, y0, y1, base, t, const { &st(&UI_12, SUB, BG, Align::Left) });
+                    x += w + gap;
+                } else {
+                    fits = false;
+                }
             }
         }
         // SBAR-25: VOX on, in amber (attention, SBAR-12): speech keys the radio.
         if self.vox {
             let w = text4_width(b"VOX", &UI_12);
-            field(lcd, x, w + gap, y0, y1, base, b"VOX", const { &st(&UI_12, AMBER, BG, Align::Left) });
-            x += w + gap;
+            if fits && x + w <= x_end {
+                field(lcd, x, w + gap, y0, y1, base, b"VOX", const { &st(&UI_12, AMBER, BG, Align::Left) });
+                x += w + gap;
+            } else {
+                fits = false;
+            }
         }
         // SBAR-26: a speaker mic plugged in, in grey (a state, not a warning).
         if self.spk {
             let w = text4_width(b"SPK", &UI_12);
-            field(lcd, x, w + gap, y0, y1, base, b"SPK", const { &st(&UI_12, SUB, BG, Align::Left) });
-            x += w + gap;
+            if fits && x + w <= x_end {
+                field(lcd, x, w + gap, y0, y1, base, b"SPK", const { &st(&UI_12, SUB, BG, Align::Left) });
+                x += w + gap;
+            } else {
+                fits = false;
+            }
         }
         if self.inbox > 0 {
-            let c = if self.alert { RED } else { SUB };
-            lcd.fill(x, y0, 14, y1, BG);
-            envelope(lcd, x, 5, c);
-            x += 14;
             let w = text4_width(count.as_bytes(), &UI_12B);
-            field(lcd, x, w, y0, y1, base, count.as_bytes(), &st(&UI_12B, if self.alert { RED } else { TEXT }, BG, Align::Left));
-            x += w;
-        }
-        if self.alerts_paused {
-            lcd.fill(x, y0, gap, y1, BG);
-            x += gap;
-            lcd.fill(x, y0, 11, y1, BG);
-            bell(lcd, x, 4, SUB, BG, true);
-            x += 11;
+            if fits && x + 14 + w <= x_end {
+                lcd.fill(x, y0, 14, y1, BG);
+                envelope(lcd, x, 5, SUB);
+                x += 14;
+                field(lcd, x, w, y0, y1, base, count.as_bytes(), &st(&UI_12B, TEXT, BG, Align::Left));
+                x += w;
+            }
         }
         lcd.fill(x, y0, x_end - x, y1, BG);
     }

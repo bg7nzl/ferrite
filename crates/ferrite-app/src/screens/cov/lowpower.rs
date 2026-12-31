@@ -67,7 +67,7 @@ fn last_heard_line() {
     t.shows("s ago \u{b7} S9");
     t.wait(120_000);
     t.shows("min ago");
-    t.app.last_rx.2 = t.app.now.wrapping_sub(2 * 3600 * 1000);
+    t.app.last_rx.2 = t.app.now().wrapping_sub(2 * 3600 * 1000);
     t.draw();
     t.shows("2 h ago");
 }

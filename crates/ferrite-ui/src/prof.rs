@@ -1,6 +1,7 @@
 //! The drawing profile (bench builds, the `prof` feature; Oct 23, 2026): cycles each stage of a redraw took, and
 //! the big fonts' glyph rows decoded against drawn, summed until the UI task's draw log takes them. Without the
 //! feature every call is empty and the clock reads 0.
+#[cfg(feature = "prof")]
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// A region's drawing run into its recording (DISP-29).
@@ -34,48 +35,63 @@ pub const CARD: usize = 13;
 pub const APRS: usize = 16;
 pub const N: usize = 17;
 
+#[cfg(feature = "prof")]
 static P: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
 /// The cycle counter, a `fn() -> u32` (0: none).
+#[cfg(feature = "prof")]
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
 
 /// The firmware's cycle counter.
 pub fn set_clock(f: fn() -> u32) {
-    if cfg!(feature = "prof") {
-        CLOCK.store(f as usize, Relaxed);
-    }
+    #[cfg(feature = "prof")]
+    CLOCK.store(f as usize, Relaxed);
+    #[cfg(not(feature = "prof"))]
+    let _ = f;
 }
 
 #[inline(always)]
 pub fn now() -> u32 {
-    if !cfg!(feature = "prof") {
-        return 0;
+    #[cfg(feature = "prof")]
+    {
+        match CLOCK.load(Relaxed) {
+            0 => 0,
+            // SAFETY: only `set_clock` stores here, a `fn() -> u32`.
+            f => unsafe { core::mem::transmute::<usize, fn() -> u32>(f)() },
+        }
     }
-    match CLOCK.load(Relaxed) {
-        0 => 0,
-        // SAFETY: only `set_clock` stores here, a `fn() -> u32`.
-        f => unsafe { core::mem::transmute::<usize, fn() -> u32>(f)() },
+    #[cfg(not(feature = "prof"))]
+    {
+        0
     }
 }
 
 /// Cycles since `t0` into stage `i`.
 #[inline(always)]
 pub fn add(i: usize, t0: u32) {
-    if cfg!(feature = "prof") {
-        P[i].fetch_add(now().wrapping_sub(t0), Relaxed);
-    }
+    #[cfg(feature = "prof")]
+    P[i].fetch_add(now().wrapping_sub(t0), Relaxed);
+    #[cfg(not(feature = "prof"))]
+    let _ = (i, t0);
 }
 
 /// `n` more into count `i`.
 #[inline(always)]
 pub fn count(i: usize, n: u32) {
-    if cfg!(feature = "prof") {
-        P[i].fetch_add(n, Relaxed);
-    }
+    #[cfg(feature = "prof")]
+    P[i].fetch_add(n, Relaxed);
+    #[cfg(not(feature = "prof"))]
+    let _ = (i, n);
 }
 
-/// Everything so far, zeroed.
+/// Everything so far, zeroed (the `prof` feature; without it the tests get the zero profile).
+#[cfg(feature = "prof")]
 pub fn take() -> [u32; N] {
     core::array::from_fn(|i| P[i].swap(0, Relaxed))
+}
+
+#[cfg(all(test, not(feature = "prof")))]
+pub fn take() -> [u32; N] {
+    [0; N]
 }
 
 #[cfg(test)]

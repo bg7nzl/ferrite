@@ -83,7 +83,7 @@ impl App {
         } else if !want && on {
             self.lpm_leave(false);
         }
-        if self.lpm & LPM_COMBO != 0 && self.now.wrapping_sub(self.lpm_at) >= LPM_COMBO_MS {
+        if self.lpm & LPM_COMBO != 0 && self.now().wrapping_sub(self.lpm_at) >= LPM_COMBO_MS {
             self.lpm &= !LPM_COMBO;
             if self.keys.is_held(Key::Side(1)) && self.keys.is_held(Key::Side(2)) && self.low_power() {
                 self.lpm_leave(true);
@@ -166,7 +166,7 @@ impl App {
 
     /// PWR-24.4: how far the SIDE1 + SIDE2 hold to leave has got, in thousandths (None: not held), for a fill bar.
     pub fn lpm_leave_progress(&self) -> Option<u16> {
-        (self.lpm & LPM_COMBO != 0).then(|| (self.now.wrapping_sub(self.lpm_at).min(LPM_COMBO_MS) * 1000 / LPM_COMBO_MS) as u16)
+        (self.lpm & LPM_COMBO != 0).then(|| (self.now().wrapping_sub(self.lpm_at).min(LPM_COMBO_MS) * 1000 / LPM_COMBO_MS) as u16)
     }
 
     /// PWR-24.4: what the mode doesn't do (a scan, a mode screen) says so.
@@ -192,16 +192,6 @@ impl App {
         &self.gps_auto
     }
 
-    /// PWR-24: SAME alerts decoded (0 4 5 1, WX-3), never in the mode.
-    pub fn same_wanted(&self) -> bool {
-        self.set.same_on() && !self.low_power()
-    }
-
-    /// DEC-6: the DTMF detector (0 4 3), never in the mode.
-    pub fn dtmf_wanted(&self) -> bool {
-        self.set.dtmf_rx && !self.low_power()
-    }
-
     /// PWR-24: KISS on (KISS-6), never in the mode.
     /// PWR-24.10: when a key or the knob was last used (ms, the App's clock): Low Power Mode's core runs at full
     /// speed for a moment after, so menus and the knob keep up.
@@ -225,15 +215,8 @@ impl App {
         if input_holds(now.wrapping_sub(self.last_input), self.dark()) {
             r |= why::INPUT;
         }
-        // SAME only while a slot is on a weather channel (162.400-162.550 MHz, ferrite_radio::chip::WX): the
-        // Radio task arms the BK4829's FSK receiver only then. Two compares, not a range: a range literal here was
-        // merged with the Radio task's WX into a slow-flash constant (slowcheck).
-        let wx = live.slots.iter().any(|s| s.freq >= 16_240_000 && s.freq <= 16_255_000);
         // PWR-26.9: APRS (mode, KISS, a flagged channel) isn't a reason by itself: its capture runs only while the
         // APRS slot's squelch is open, and a running capture is (AUDIO)
-        if self.pager_wanted(live) || self.same_wanted() && wx {
-            r |= why::DECODE;
-        }
         if live.slots.iter().any(|s| s.scanning) {
             r |= why::SCAN;
         }
@@ -242,9 +225,6 @@ impl App {
         }
         if live.tx.keyed || self.radio.keyed.is_some() || matches!(self.screen, Screen::Transmit(_) | Screen::Emergency(_)) {
             r |= why::TX;
-        }
-        if matches!(self.screen, Screen::Alert(_)) {
-            r |= why::ALERT;
         }
         if self.sat_busy() {
             r |= why::PREDICT;

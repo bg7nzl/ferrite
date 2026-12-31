@@ -486,6 +486,17 @@ pub fn tick_wake(started: u64, ticked: u64, period: u64, due: Option<u64>) -> u6
     }
 }
 
+/// Whether the Radio task ticks at its fast 10 ms rather than its 50 ms poll. `wanted`: what asks for it outside
+/// satellite mode (a watch of more than one slot, the APRS slot, a scan, the counter, the scope, a seek,
+/// the crossband repeater). SAT-14, SAT-14.1: satellite mode runs none of those, so there only a key-up (the
+/// sequencer's checks): the downlink is polled as one slot listening alone, as on the SSTV screen, which pauses the
+/// watch (SSTV-1). With the watch set's A+B kept, satellite mode ticked every 10 ms, each tick's downlink level
+/// woke a pass of the UI task (KEY-25), and the pass page's redraws took the main loop's time from the store: an
+/// SSTV picture from the pass page lost a row pair about once a second, and its end (black, Dec 20, 2026).
+pub fn fast_tick(sat: bool, keyed: bool, wanted: bool) -> bool {
+    keyed || wanted && !sat
+}
+
 /// Channel numbers 0-3999 (shown 1-4000; CHAN-1, decision 333).
 pub const MAX_CHANNELS: u16 = 4000;
 /// Priority channels a channel scan looks at (SCAN-12: the zone's priority 1 and 2, then flagged ones).
@@ -1179,6 +1190,25 @@ mod tests {
         assert!(gap >= MIN_GAP_MS);
         assert_eq!(Scan::new().due(), None, "nothing running: nothing due");
         assert_eq!(tick_wake(0, 2, 10, None), 12, "no scan: the 10 ms tick");
+    }
+
+    /// SAT-14.1: the pass page's decoder gets the SSTV screen's receive tick (one slot listening, the 50 ms poll),
+    /// whatever the watch set asks for outside satellite mode; a key-up keeps the fast tick everywhere. The radio's
+    /// zero-IF satellite path (RS-44) passes `sat = false`, so its old fast tick is unchanged.
+    #[test]
+    fn satellite_mode_polls_as_one_slot() {
+        assert!(fast_tick(false, false, true), "watch A+B, the APRS slot or a scan: 10 ms");
+        assert!(!fast_tick(false, false, false), "one slot listening: the poll");
+        assert!(!fast_tick(true, false, true), "satellite mode with the watch set's A+B: the poll");
+        assert!(!fast_tick(true, false, false));
+        assert!(fast_tick(true, true, true) && fast_tick(true, true, false), "the uplink keyed: 10 ms");
+        assert!(fast_tick(false, true, false));
+        // sat_zif (RS-44) keeps the original expression: keyed || wanted
+        for keyed in [false, true] {
+            for wanted in [false, true] {
+                assert_eq!(fast_tick(false, keyed, wanted), keyed || wanted);
+            }
+        }
     }
 
     /// SCAN-21, decision 165: whatever the tick does, the loop never runs it more often than its period, plus once per

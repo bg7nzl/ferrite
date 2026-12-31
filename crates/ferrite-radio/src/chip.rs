@@ -2,9 +2,10 @@
 //! driver's (stock's values, uradio's `bk4829`), the order and the choices are the Radio task's. The firmware calls
 //! these on its bit-banged bus; the tests on a recording bus.
 
-use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk};
+use bk4829::{AfOut, Bandwidth, Bk4829, Bus, Demod, Squelch};
+#[cfg(feature = "bench")]
+use bk4829::Fsk;
 use ferrite_core::freq::{mhz, Freq10};
-use ferrite_core::same_rx;
 use ferrite_core::settle::Settle;
 
 /// What a chip needs to receive a slot.
@@ -175,6 +176,68 @@ pub fn rx_data<B: Bus>(bk: &mut Bk4829<B>, on: bool) {
     }
 }
 
+/// Squelch wide open for a baseband capture: RSSI never closes it, noise and glitch at the top of their scales.
+const ZIF_SQ: Squelch = Squelch {
+    rssi_open: 0,
+    rssi_close: 0,
+    noise_open: 127,
+    noise_close: 127,
+    glitch_open: 255,
+    glitch_close: 255,
+};
+
+/// Zero-IF baseband receive (FT8). `freq` is 10 Hz units, as the rest of the Radio task.
+///
+/// Wake, REG_37 for receive, receive off, the frequency, the narrow filter, squelch wide open, FM (REG_31 bit 0
+/// clear) with flat AF ([`DATA_RX_AF`]), REG_3D cleared, AFC off, stock receive gain, receive on, then raw
+/// baseband on EARO ([`AfOut::Raw`] 5 writes REG_47 `0x6542`, past the FM discriminator).
+///
+/// The Radio task's register shadow only skips a repeated REG_47. REG_3D and REG_73 are written through it.
+pub fn tune_zif<B: Bus>(bk: &mut Bk4829<B>, freq: Freq10) {
+    bk.wake();
+    bk.ldo_rx();
+    bk.rx_off();
+    bk.set_freq(freq * 10);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.squelch(&ZIF_SQ);
+    bk.demod(Demod::Fm);
+    bk.write(bk4829::reg::AF_FILTERS, DATA_RX_AF);
+    bk.zif_enter();
+    bk.af_gain_rx();
+    bk.rx_on();
+    bk.af_out(AfOut::Raw(5));
+}
+
+/// Leave zero-IF: REG_3D and REG_73 back to the chip's stock FM/AM words ([`bk4829::IF_NORMAL`],
+/// [`bk4829::AFC_RESET`]), so the next FM/AM tune is not still direct-conversion.
+pub fn zif_off<B: Bus>(bk: &mut Bk4829<B>) {
+    bk.zif_leave();
+}
+
+/// The chips that have entered zero-IF and are still owed [`zif_off`]: a bit per chip.
+pub type ZifMask = u8;
+
+/// Record chip `n` as having actually entered zero-IF ([`tune_zif`]). The mark is independent of the current
+/// downlink: a chip stays owed a restore after the downlink moves away or the pass list is shown.
+pub fn zif_enter(mask: ZifMask, n: u8) -> ZifMask {
+    mask | 1 << n
+}
+
+/// Whether chip `n` entered zero-IF and is still owed [`zif_off`].
+pub fn zif_owes(mask: ZifMask, n: u8) -> bool {
+    mask & (1 << n) != 0
+}
+
+/// [`zif_off`] for chip `n` when it is still owed, then forget it: `false` (and no register write) when it isn't.
+pub fn zif_restore<B: Bus>(bk: &mut Bk4829<B>, mask: &mut ZifMask, n: u8) -> bool {
+    if !zif_owes(*mask, n) {
+        return false;
+    }
+    zif_off(bk);
+    *mask &= !(1 << n);
+    true
+}
+
 /// A wait that lets the rest of the firmware run (the Radio task's `Timer::after_millis`; PWR-21's waits are a few
 /// ms on the highest-priority executor, too long to spin).
 #[allow(async_fn_in_trait)]
@@ -310,10 +373,9 @@ fn snap_ctcss(d: u16, ctcss: &[u16]) -> Option<u16> {
 
 /// TX-49.2, TX-49.3 (decision 492): a user's set-up turned off on a chip another user is taking
 /// ([`ferrite_core::chipown::Claim::SetUp`]), or on one its user lets go of ([`ferrite_core::chipown::Act::Off`]).
-/// The only place the Radio task turns DTMF detection or the modem off.
+/// The only place the Radio task turns the modem off.
 pub fn own_off<B: Bus>(bk: &mut Bk4829<B>, off: ferrite_core::chipown::Off) {
     match off {
-        ferrite_core::chipown::Off::Dtmf => bk.dtmf_rx(false),
         ferrite_core::chipown::Off::Fsk => bk.fsk_off(),
     }
 }
@@ -322,71 +384,6 @@ pub fn own_off<B: Bus>(bk: &mut Bk4829<B>, off: ferrite_core::chipown::Off) {
 /// back by the receive tick. Nothing else: its mode (REG_30), tone register (REG_70) and modem stay as they are.
 pub fn beep_mute<B: Bus>(bk: &mut Bk4829<B>) {
     bk.af_out(AfOut::Mute);
-}
-
-/// The weather channels, 162.400-162.550 MHz (WX-1). A `static`: the Radio task checks it every tick, and only named
-/// statics stay in the firmware's fast flash (unnamed constants go to the slow part: firmware/memory.x).
-pub static WX: core::ops::RangeInclusive<Freq10> = mhz(162) + 40_000..=mhz(162) + 55_000;
-
-/// The modem in its NOAA SAME receive mode (DEC-19; BK4819 application note, nobody's firmware uses it yet, so
-/// every value is bench-confirm, roadmap 6b): REG_58 receive mode 000 with bandwidth 010 and receive gain 3 (bits
-/// 7:6 set as in both of stock's modem modes), the rate in Tone 2's word (520.83 baud x 10.32444), the four sync
-/// bytes `ZCZC`, no CRC (stock's REG_5C with bit 6 clear), and the longest header's length.
-pub static SAME_FSK: Fsk = Fsk {
-    mode: 0x03C4,
-    tone_word: ((same_rx::BAUD_MILLI as u64 * 1_032_444 + 50_000_000) / 100_000_000) as u16,
-    tone_gain: 0,
-    preamble: 16,
-    sync: same_rx::SYNC,
-    sync4: true,
-    crc: 0xA730 & !(1 << 6),
-    scramble: false,
-    rx_invert: false,
-    len: same_rx::MAX_LEN as u16,
-};
-
-/// The SAME modem listening for a burst's sync word.
-/// DEC-23: the FSK modem for POCSAG at `baud` (1200 or 2400): FSK 1.2K or 2.4K receive (stock's REG_58 and REG_5C
-/// for FSK, the chip's CRC off), POCSAG's sync codeword as the 4-byte sync word, up to 30 batches a frame.
-pub fn pager_fsk(baud: u16) -> Fsk {
-    use ferrite_core::pagerrx as p;
-    Fsk {
-        mode: if baud <= 1200 { 0x00C0 } else { 0x00C8 }, // receive gain 0: 1 and 2 decoded less near the floor
-        tone_word: (baud as u32 * 1_032_444 / 100_000) as u16,
-        tone_gain: 0x2C,
-        preamble: 16, // the preamble the modem wants before a sync: with 8 about half the first syncs stalled (bench, Nov 24, 2026)
-        sync: p::SYNC_BYTES,
-        sync4: true,
-        crc: 0x5665 & !(1 << 6),
-        scramble: false,
-        rx_invert: false,
-        len: p::FRAME_BYTES,
-    }
-}
-
-/// DEC-23: the modem set up and listening for POCSAG's sync (FIFO cleared, receive on, its interrupts); again
-/// after each batch.
-pub fn pager_arm<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
-    let f = pager_fsk(baud);
-    bk.fsk_setup(&f);
-    bk.fsk_rx(&f);
-}
-
-/// DEC-23: between transmissions, the receive FIFO emptied with receive left on: a frame that runs on past the
-/// transmission's end keeps filling it with noise, and a frame that starts on a full FIFO gets nothing until the
-/// next sync (bench, Nov 24, 2026).
-pub fn pager_clear<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
-    bk.fsk_rx_clear(&pager_fsk(baud));
-}
-
-/// DEC-23: listening for the next batch's sync (FIFO cleared, receive on again).
-pub fn pager_rearm<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
-    bk.fsk_rx(&pager_fsk(baud));
-}
-
-pub fn same_arm<B: Bus>(bk: &mut Bk4829<B>) {
-    bk.fsk_setup(&SAME_FSK);
-    bk.fsk_rx(&SAME_FSK);
 }
 
 /// Where each chip sits while counting (TSRCH-10): its band's middle, for the front end the path selects.
@@ -414,6 +411,21 @@ pub enum SiUp {
 /// a power-up or a change of mode (the patch) still goes quiet first.
 pub fn hf_keeps_speaker(si: bool, was_si: bool, up: SiUp, want_ssb: bool) -> bool {
     si && was_si && up == if want_ssb { SiUp::Ssb } else { SiUp::Am }
+}
+
+/// PWR-23.5, HF-19: leaving HF mode, whether the SI4732 is powered down (and held in reset): when HF's last tune
+/// was on it (`last_on_si`), or whenever it is up in SSB (only HF mode runs SSB), so it never stays powered after HF
+/// mode and the next sideband streams the patch again (the driver's `patched` goes with the power-down).
+pub fn hf_off_powers_down(last_on_si: bool, up: SiUp) -> bool {
+    last_on_si || up == SiUp::Ssb
+}
+
+/// BCR-6.1, HF-19: whether the SI4732 is left hard-muted after a start or tune in FM or AM. The broadcast starts
+/// muted and the broadcast's tick unmutes it once it is heard; HF mode's AM has no such tick (HF mode plays the chip
+/// at once, with the speaker), so it is unmuted, also on a chip the broadcast already had up in AM. 0.9.17 muted it
+/// in both, and HF's AM was silent.
+pub fn si_starts_muted(hf: bool) -> bool {
+    !hf
 }
 
 /// What the transmitting chip is set to before the path plan keys it (TX-23).
@@ -455,8 +467,8 @@ pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
     bk.wake(); // SQL-18.9: REG_37 0x9D1F first, as stock's transmit set-up (0x0801EB04); receive leaves 0x9F1F
     bk.tx_start();
     // TX-49.1: REG_70 (the tone generators, also DTMF detection's and the FSK modem's) and the modem off, as stock's
-    // "tones off": a receive decoder left on this chip (the pager's modem, SAME's) went out as a steady tone under
-    // the voice. The end tone, a burst or DTMF switch the generator on again when they play.
+    // "tones off": a receive set-up left on this chip went out as a steady tone under the voice. The end tone, a
+    // burst or DTMF switch the generator on again when they play.
     bk.fsk_off();
     bk.af_out(AfOut::Normal);
     bk.set_freq(s.freq * 10);
@@ -482,10 +494,16 @@ pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
 /// REG_50 as V0.29 writes it at a key-up (TX-46.1).
 #[cfg(feature = "tx")]
 pub const REG50_TX: u16 = 0x3B18;
+/// REG_50 with bit 15 set (TX mic muted), for pure-carrier Vernier FSK transmit.
+#[cfg(feature = "tx")]
+pub const REG50_TX_MUTE: u16 = 0xBB18;
 
 /// REG_30 read back after a key-up with the microphone (TX-7): stock's transmit value.
 #[cfg(feature = "tx")]
 pub const REG30_TX_MIC: u16 = 0xC1FE;
+/// REG_30 read back after a pure-carrier / tone key-up (`Source::Tones`, mic ADC off).
+#[cfg(feature = "tx")]
+pub const REG30_TX_TONE: u16 = 0xC3FA;
 
 /// What the keyed chip must hold before the PA is driven (TX-7): the TX frequency word Ferrite wrote (10 Hz units,
 /// REG_38/39, trimmed: CAL-13) and REG_3B (the crystal register Ferrite never writes: the value read after the chip's start-up).
@@ -536,12 +554,122 @@ pub fn key_mic<B: Bus>(bk: &mut Bk4829<B>, high: bool, want: &TxExpect) -> Resul
     Ok(())
 }
 
+/// Set up `bk` for a pure-carrier Vernier FSK transmission (CW-style: AF muted, tone generators and FSK modem off,
+/// sub-tones off, mic gain zeroed and `REG_50` muted, `REG_38/39/3B` loaded from `tune`).
+#[cfg(feature = "tx")]
+pub fn tx_vernier_setup<B: Bus>(bk: &mut Bk4829<B>, tune: bk4829::VernierTune) {
+    bk.wake();
+    bk.tx_start();
+    bk.zif_leave();
+    bk.fsk_off();
+    bk.write(bk4829::reg::TONE1_FREQ, 0);
+    bk.af_out(AfOut::Mute);
+    bk.set_vernier(tune);
+    bk.bandwidth(Bandwidth::Narrow);
+    bk.subtone_off();
+    bk.mic_gain(0);
+    bk.write(0x50, REG50_TX_MUTE);
+}
+
+/// Key `bk` as an unmodulated carrier (`Source::Tones`, `wide` as the keyed slot) and verify `TX-7` read-back
+/// against `tune` (`REG_30 == REG30_TX_TONE`, `REG_38/39 == tune.freq_word`, `REG_3B == tune.reg3b`, and
+/// `REG_36` bias).
+#[cfg(feature = "tx")]
+pub fn key_carrier<B: Bus>(bk: &mut Bk4829<B>, high: bool, tune: bk4829::VernierTune, wide: bool) -> Result<(), ReadBack> {
+    bk.tx_on(bk4829::tx::Source::Tones, wide);
+    if bk.read(0x30) != REG30_TX_TONE {
+        return Err(ReadBack::Power);
+    }
+    let word = bk.read(0x38) as u32 | (bk.read(0x39) as u32) << 16;
+    if word != tune.freq_word {
+        return Err(ReadBack::Freq);
+    }
+    if bk.read(0x3B) != tune.reg3b {
+        return Err(ReadBack::Xtal);
+    }
+    let bias = if high { 0x7F } else { 0x57 };
+    bk.write(0x36, bias);
+    if bk.read(0x36) != bias {
+        return Err(ReadBack::Bias);
+    }
+    Ok(())
+}
+
+/// BK4829 registers a sub-tone FSK transmission changes and puts back at the unkey: `REG_40`, `REG_51`, `REG_07`
+/// and `REG_70`.
+#[cfg(feature = "tx")]
+#[derive(Clone, Copy)]
+pub struct SubToneSaved {
+    regs: [(u8, u16); 4],
+}
+
+/// `REG_40` for a sub-tone transmission at mantissa `m`: the transmit deviation on (bits 13:12), exponent 2, and
+/// `m` in the low byte. Written whole, top nibble included.
+#[cfg(feature = "tx")]
+pub const fn sub_tone_reg40(m: u8) -> u16 {
+    0x3200 | m as u16
+}
+
+/// `REG_51` for the all-ones CDCSS codeword: sub-tone transmit on, CDCSS, normal polarity, gain 64 (the gain the
+/// step in [`ferrite_core::ftx_gfsk::SLOPE_1E4`] was measured at).
+#[cfg(feature = "tx")]
+const SUB_TONE_REG51: u16 = bk4829::tx::DCS_TX_NORMAL | 64;
+
+/// Set up `bk` for a sub-Hz FSK transmission on one fixed carrier, the method from Matt, NQ6N: what
+/// [`tx_vernier_setup`] writes for the carrier (`REG_38/39/3B` loaded from `tune`), on a wide channel (the step
+/// in [`ferrite_core::ftx_gfsk::SLOPE_1E4`] is a wide-channel figure; narrow FM halves the deviation), with the
+/// sub-tone generator primed instead of off: an all-ones CDCSS codeword, a constant +1 into the modulator, and
+/// `REG_40` at mantissa `m`. Returns what [`tx_cdcss_end`] puts back.
+#[cfg(feature = "tx")]
+pub fn tx_cdcss_setup<B: Bus>(bk: &mut Bk4829<B>, tune: bk4829::VernierTune, m: u8) -> SubToneSaved {
+    bk.wake();
+    bk.tx_start();
+    let regs = [bk4829::reg::DEVIATION, bk4829::reg::SUBTONE, bk4829::reg::CTC, bk4829::reg::TONE].map(|r| (r, bk.read(r)));
+    bk.zif_leave();
+    bk.fsk_off();
+    bk.write(bk4829::reg::TONE1_FREQ, 0);
+    bk.af_out(AfOut::Mute);
+    bk.set_vernier(tune);
+    bk.bandwidth(Bandwidth::Wide);
+    bk.mic_gain(0);
+    bk.write(0x50, REG50_TX_MUTE);
+    bk.write(bk4829::reg::DEVIATION, sub_tone_reg40(m));
+    bk.cdcss_word(0x7F_FFFF);
+    bk.write(bk4829::reg::SUBTONE, SUB_TONE_REG51);
+    SubToneSaved { regs }
+}
+
+/// The transmission's next tone: `REG_40`'s mantissa alone, one bus write. The carrier does not move.
+#[cfg(feature = "tx")]
+#[inline]
+pub fn tx_cdcss_set_m<B: Bus>(bk: &mut Bk4829<B>, m: u8) {
+    bk.write(bk4829::reg::DEVIATION, sub_tone_reg40(m));
+}
+
+/// TX-7's read-back for a sub-tone transmission: the key-up wrote mantissa `m` and the sub-tone word, and the
+/// chip holds them.
+#[cfg(feature = "tx")]
+pub fn tx_cdcss_check<B: Bus>(bk: &mut Bk4829<B>, m: u8) -> bool {
+    bk.read(bk4829::reg::DEVIATION) == sub_tone_reg40(m) && bk.read(bk4829::reg::SUBTONE) == SUB_TONE_REG51
+}
+
+/// After the transmission: the sub-tone off first, then the registers [`tx_cdcss_setup`] found.
+#[cfg(feature = "tx")]
+pub fn tx_cdcss_end<B: Bus>(bk: &mut Bk4829<B>, saved: &SubToneSaved) {
+    bk.write(bk4829::reg::SUBTONE, saved.regs[1].1);
+    bk.write(bk4829::reg::CTC, saved.regs[2].1);
+    bk.write(bk4829::reg::DEVIATION, saved.regs[0].1);
+    bk.write(bk4829::reg::TONE, saved.regs[3].1);
+}
+
 /// While keyed (TONE-13, DTMF-7, DTMF-11): the tone burst or a DTMF symbol on the keyed chip, as stock sends any
 /// internal tone: the generator set, REG_30 to tone transmit (the microphone off) and the sidetone as asked; both
-/// None goes back to the microphone with the key-up's AF route (REG_47 0x6142, F14). `narrow`: the keyed slot's
-/// bandwidth, for stock's REG_30 step (F3). Returns (a tone is sending, the microphone read-back is good).
+/// None goes back to the microphone with the key-up's AF route (REG_47 0x6142, F14). REG_30 switches straight
+/// between 0xC1FE and 0xC3FA ([`Bk4829::tx_source`], TX-46): stock's 0x0200-or-0 step between them takes the chip
+/// out of transmit for 50 us with the PA still biased (ferrite#354). Returns (a tone is sending, the microphone
+/// read-back is good).
 #[cfg(feature = "tx")]
-pub fn keyed_tone<B: Bus>(bk: &mut Bk4829<B>, hz: Option<u16>, dtmf: Option<char>, heard: bool, narrow: bool) -> (bool, bool) {
+pub fn keyed_tone<B: Bus>(bk: &mut Bk4829<B>, hz: Option<u16>, dtmf: Option<char>, heard: bool) -> (bool, bool) {
     use bk4829::tx::Source;
     let sending = match (hz, dtmf) {
         (Some(hz), _) => {
@@ -553,26 +681,28 @@ pub fn keyed_tone<B: Bus>(bk: &mut Bk4829<B>, hz: Option<u16>, dtmf: Option<char
     };
     if sending {
         bk.tone_deviation(true); // TONE-19: the tones' REG_40 while they play
-        bk.tx_on(Source::Tones, !narrow);
+        bk.tx_source(Source::Tones);
         bk.sidetone(heard);
         return (true, true);
     }
     bk.tone_tx(0);
     bk.tone_deviation(false);
     bk.af_out(AfOut::Normal);
-    bk.tx_on(Source::Mic, !narrow);
+    bk.tx_source(Source::Mic);
     (false, bk.read(0x30) == REG30_TX_MIC)
 }
 
 /// The generator's silent lead-in before a keyed tone sequence (TONE-10, TONE-19): the tone off, the tones' REG_40,
-/// then tone transmit (REG_30 through stock's step, the microphone off). The first tone after entering tone transmit
-/// swells (time constant about 80 ms, 90 % at about 190 ms; measured Oct 13, 2026), so the caller waits
+/// then tone transmit (REG_30 straight from 0xC1FE to 0xC3FA, [`Bk4829::tx_source`], TX-46; the microphone off).
+/// Not through stock's 0x0200-or-0 step: at the end tone that step dropped the chip out of transmit with the UHF PA
+/// still at High's bias and shut a radio off (ferrite#354). The first tone after entering tone transmit swells (time
+/// constant about 80 ms, 90 % at about 190 ms; measured Oct 13, 2026), so the caller waits
 /// [`ferrite_core::tonegen::TONE_LEAD_MS`] before the first step (decision 141).
 #[cfg(feature = "tx")]
-pub fn tones_begin<B: Bus>(bk: &mut Bk4829<B>, narrow: bool) {
+pub fn tones_begin<B: Bus>(bk: &mut Bk4829<B>) {
     bk.tone_tx(0);
     bk.tone_deviation(true);
-    bk.tx_on(bk4829::tx::Source::Tones, !narrow);
+    bk.tx_source(bk4829::tx::Source::Tones);
 }
 
 /// After a keyed tone sequence: the tone off and REG_40 back to the key-up's (stock's 0x50A). REG_30 stays at tone
@@ -700,7 +830,7 @@ pub fn tx_test_extra_restore<B: Bus>(bk: &mut Bk4829<B>, r: &ExtraRegs) {
 }
 
 /// TERM-33 `afsk-bk`, on the keyed chip after the key-up's plan: AFSK from the tone generator, as stock sends any
-/// internal tone while keyed (the end tone's path, [`bk4829::Bk4829::tone_tx`] after `tx_on(Tones)`): REG_30 to
+/// internal tone while keyed ([`bk4829::Bk4829::tone_tx`] after REG_30 mode 4; a bench test, Dry TX on): REG_30 to
 /// tone transmit through stock's step (0x0200 wide or 0 narrow, about 50 us, then 0xC3FA: the mic ADC off, so the
 /// mic adds nothing), then tone 1 at `hz` (REG_71), tone 2 off (REG_72 0) and REG_70 tone 1 on at `gain` (bits
 /// 14:8; tone 2 off). BD1EEA's `BK4819_AFSK_BeginTx` writes the same REG_70/71 and the same REG_30 value

@@ -13,7 +13,7 @@
 //!
 //! Then each past audio breakage that the simulator can model, as its own test (the `incident_` ones).
 
-use ferrite_core::chipown::{ChipMode, Use};
+use ferrite_core::chipown::ChipMode;
 use ferrite_radio::chipsim::{Ev, Excl, Key, Sim, AF_GAIN_RX, C};
 use std::path::PathBuf;
 
@@ -40,7 +40,7 @@ fn tick(s: &mut Sim, n: usize) {
 }
 
 fn tune(chip: u8, slot: u8, kind: u8) -> Ev {
-    Ev::Tune { chip, slot: Some(slot), wx: false, kind }
+    Ev::Tune { chip, slot: Some(slot), kind }
 }
 
 fn signal(slot: u8, open: bool) -> Ev {
@@ -179,7 +179,7 @@ fn watch_hop_same_chip() {
 #[test]
 fn band_change_chip_swap() {
     let mut s = a_heard();
-    golden("band_change_chip_swap", &mut s, &[tune(1, A, 0), Ev::Tune { chip: 0, slot: None, wx: false, kind: 0 }, Ev::Tick]);
+    golden("band_change_chip_swap", &mut s, &[tune(1, A, 0), Ev::Tune { chip: 0, slot: None, kind: 0 }, Ev::Tick]);
     heard(&s, Some(1));
     assert_eq!(s.regs(0).mode(), ChipMode::Off);
 }
@@ -254,26 +254,6 @@ fn broadcast_beside_a_slot() {
     assert!(!s.speaker, "the broadcast waits out BCR-24's 2 s");
     tick(&mut s, 200);
     assert!(s.speaker, "and comes back");
-}
-
-/// TX-49.2, decision 494: the pager, SAME and DTMF detection set up on the chip heard: the audio stays out, no click.
-#[test]
-fn decoders_set_up_on_a_heard_chip() {
-    let mut s = a_heard();
-    let offs = s.regs(0).dac_offs;
-    golden("decoders_set_up_on_a_heard_chip", &mut s, &[Ev::Tune { chip: 0, slot: Some(A), wx: true, kind: 0 }, Ev::Tick, Ev::Tick, Ev::Tick]);
-    heard(&s, Some(0));
-    assert_eq!(s.decoder_on(0), Some(Use::Same));
-    no_click(&s, 0, offs);
-    // the pager on C, heard on chip 0
-    let mut s = two_slots();
-    ok(&mut s, &[signal(C, true), tune(0, C, 0), Ev::Pager(1200)]);
-    tick(&mut s, 3);
-    heard(&s, Some(0));
-    assert_eq!(s.decoder_on(0), Some(Use::Pager));
-    // DTMF detection on both, A heard
-    let s = a_heard();
-    assert_eq!((s.decoder_on(0), s.decoder_on(1)), (Some(Use::Dtmf), Some(Use::Dtmf)));
 }
 
 // ----- beeps -----

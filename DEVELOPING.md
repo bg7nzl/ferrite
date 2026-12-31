@@ -82,7 +82,7 @@ CI on Forgejo (`.forgejo/workflows/release.yml`) runs all of these on a release,
 | [`crates/ferrite-radio`](crates/ferrite-radio) | The chips' recipes: tuning, modes, squelch, transmit sequences |
 | [`crates/ferrite-store`](crates/ferrite-store) | The SPI-flash store, safe against a power cut at any byte |
 | [`drivers/`](drivers) | Chip drivers: BK4829, SI4732, ST7789, W25Q, keypad, NMEA |
-| [`digimodes/`](digimodes) | AFSK and FX.25, APRS, POCSAG, DSC and their DSP |
+| [`digimodes/`](digimodes) | AFSK and FX.25, APRS, DSC and their DSP |
 | [`reader/`](reader) | The read-only backup reader |
 | [`sim/`](sim), [`sim-web/`](sim-web) | The radio on the PC, with the firmware's own code |
 | [`tools/`](tools) | Packing and flashing, the size and fast-flash checks, the UI and bench test runners |

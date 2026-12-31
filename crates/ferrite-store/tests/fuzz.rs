@@ -12,7 +12,6 @@
 use ferrite_app::aprs::AprsCfg;
 use ferrite_app::chan::{channel, ChanWrite, Channel, ChannelStore, Name, MAX_CHANNELS, NO_ZONE};
 use ferrite_app::data::{Contact, Data, Dtmf, Event, Fix, Op, Pos, RangePreset, Src, Station, Sym, Waypoint, WpSrc, ZoneCfg};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
@@ -41,8 +40,7 @@ type Store = FlashStore<SimFlash, Tasks>;
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn mount(f: SimFlash) -> Store {

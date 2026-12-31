@@ -5,17 +5,27 @@
 //!
 //! Nothing is buffered whole: [`dump_line`] makes one line at a time from where [`DumpPos`] says it is.
 
+#[cfg(feature = "line-cmds")]
 use super::{blocked, mhz5, parse_mhz};
-use crate::chan::{Channel, ChannelStore, Name, FLAG_APRS, FLAG_HIDDEN, FLAG_PRIORITY, FLAG_RX_ONLY, FLAG_SKIP, MAX_CHANNELS, NO_ZONE, ZoneId};
+use crate::chan::{Channel, ChannelStore};
+#[cfg(feature = "line-cmds")]
+use crate::chan::{Name, FLAG_APRS, FLAG_HIDDEN, FLAG_PRIORITY, FLAG_RX_ONLY, FLAG_SKIP, MAX_CHANNELS, NO_ZONE, ZoneId};
+#[cfg(feature = "line-cmds")]
 use crate::data::{Op, Pos, RangePreset, ZoneCfg};
+#[cfg(feature = "line-cmds")]
 use crate::screens::groups::{self, SUBS};
+#[cfg(feature = "line-cmds")]
 use crate::screens::tones::{CTCSS_MAX, CTCSS_MIN};
 use crate::chfield::{self, ChField, Refusal};
-use crate::slot::{Item, DCS_FLAG, DCS_INV, DEFAULT_CFG, MODES, SQ_GLOBAL, STEPS, STEP_12K5};
+use crate::slot::Item;
+#[cfg(feature = "line-cmds")]
+use crate::slot::{DCS_FLAG, DCS_INV, DEFAULT_CFG, MODES, SQ_GLOBAL, STEPS, STEP_12K5};
 use crate::text::Txt;
 use crate::App;
+#[cfg(feature = "line-cmds")]
 use ferrite_core::freq::{mhz, Freq10};
 use ferrite_core::msg::Device;
+#[cfg(feature = "line-cmds")]
 use ferrite_core::VERSION;
 use ferrite_ui::text::{Buf, Bytes};
 
@@ -123,6 +133,7 @@ impl<'a> From<Bytes<'a>> for Arg<'a> {
 }
 
 /// `pre`, then `n` in decimal.
+#[cfg(feature = "line-cmds")]
 fn num(out: &mut Line, pre: &[u8], n: u32) {
     out.push(pre);
     out.push(super::digits(n, &mut [0; 10]));
@@ -184,6 +195,7 @@ pub enum Done {
     /// `sat add` (SAT-3): the lines that follow are a TLE or OMM CSV to paste, until `end` ([`sat_line`]).
     SatPaste,
     /// A debug command: its lines come from the firmware's answers (TERM-21).
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     Debug(super::debug::Job),
 }
 
@@ -213,6 +225,7 @@ pub enum List {
 
 // ---- Words ----
 
+#[cfg(feature = "line-cmds")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tok<'a> {
     Word(&'a [u8]),
@@ -222,12 +235,14 @@ enum Tok<'a> {
 
 /// A line's words: separated by spaces, `"..."` quoted (with `\"` and `\\`), `#` outside quotes starting a note.
 /// It also holds the line's refusal ([`No`]).
+#[cfg(feature = "line-cmds")]
 struct Toks<'a> {
     s: &'a [u8],
     i: usize,
     e: Msg,
 }
 
+#[cfg(feature = "line-cmds")]
 impl<'a> Toks<'a> {
     fn new(s: &'a [u8]) -> Self {
         Toks { s, i: 0, e: Msg::new() }
@@ -333,6 +348,33 @@ impl<'a> Toks<'a> {
     }
 }
 
+/// In a build without the line commands, [`Toks`] only carries the one refusal [`run`] answers (decision 347).
+#[cfg(not(feature = "line-cmds"))]
+struct Toks {
+    e: Msg,
+}
+
+#[cfg(not(feature = "line-cmds"))]
+impl Toks {
+    fn new() -> Self {
+        Toks { e: Msg::new() }
+    }
+
+    /// The refusal from a template in the text pack ([`no!`]).
+    #[inline(never)]
+    fn no(&mut self, f: Txt, _args: &[Arg]) -> No {
+        let t = crate::text::load(f);
+        self.e.clear();
+        if t.is_empty() {
+            self.e.set(NO_PACK);
+        } else {
+            fmt_into(&mut self.e, t.as_str(), &[]);
+        }
+        No
+    }
+}
+
+#[cfg(feature = "line-cmds")]
 fn trim(s: &[u8]) -> &[u8] {
     let a = s.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(s.len());
     let b = s.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(a, |k| k + 1);
@@ -340,6 +382,7 @@ fn trim(s: &[u8]) -> &[u8] {
 }
 
 /// Same letters, case and spaces aside ("night red" is "Night red", "12.5khz" is "12.5 kHz").
+#[cfg(feature = "line-cmds")]
 fn same(a: &[u8], b: &[u8]) -> bool {
     // spaces don't count, and a middle dot (UTF-8 C2 B7) reads as "." ("A·B first" is typed "A.B first")
     let fold = |c: &u8| (*c != b' ' && *c != 0xC2).then_some(if *c == 0xB7 { b'.' } else { *c });
@@ -354,6 +397,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn number(w: &[u8]) -> Option<u32> {
     if w.is_empty() || w.len() > 9 || !w.iter().all(u8::is_ascii_digit) {
         return None;
@@ -361,6 +405,7 @@ fn number(w: &[u8]) -> Option<u32> {
     Some(w.iter().fold(0, |n, &c| n * 10 + (c - b'0') as u32))
 }
 
+#[cfg(feature = "line-cmds")]
 fn on_off(v: &[u8], what: &str, t: &mut Toks) -> Result<bool, No> {
     if same(v, b"on") || same(v, b"yes") {
         Ok(true)
@@ -372,6 +417,7 @@ fn on_off(v: &[u8], what: &str, t: &mut Toks) -> Result<bool, No> {
 }
 
 /// A quoted name, unescaped, up to `N` characters of printable ASCII.
+#[cfg(feature = "line-cmds")]
 fn unquote<const N: usize>(q: &[u8], what: &str, t: &mut Toks) -> Result<Buf<N>, No> {
     let mut b = Buf::<N>::new();
     let mut i = 0;
@@ -395,6 +441,7 @@ fn unquote<const N: usize>(q: &[u8], what: &str, t: &mut Toks) -> Result<Buf<N>,
 }
 
 /// A name between quotes, `"` and `\` escaped.
+#[cfg(feature = "line-cmds")]
 fn quoted(name: &[u8], out: &mut Line) {
     out.push(b"\"");
     for &c in name {
@@ -408,6 +455,7 @@ fn quoted(name: &[u8], out: &mut Line) {
 
 /// A line's start: `ch 12 "Name"`, `zone 2 "Repeaters"`, `preset 1 "2 m"` (`n` 0-based).
 #[inline(never)]
+#[cfg(feature = "line-cmds")]
 fn head(what: &[u8], n: u16, name: &[u8], out: &mut Line) {
     num(out, what, n as u32 + 1);
     out.push(b" ");
@@ -415,6 +463,7 @@ fn head(what: &[u8], n: u16, name: &[u8], out: &mut Line) {
 }
 
 /// A channel or zone number as written, 1-based, to the radio's 0-based one.
+#[cfg(feature = "line-cmds")]
 fn index(w: &[u8], max: u32, what: &str, t: &mut Toks) -> Result<u32, No> {
     match number(w) {
         Some(n) if (1..=max).contains(&n) => Ok(n - 1),
@@ -423,6 +472,7 @@ fn index(w: &[u8], max: u32, what: &str, t: &mut Toks) -> Result<u32, No> {
 }
 
 /// "146.52", "146.520 00" (one word here): MHz from 0.15 MHz (HF channels, CHAN-26) up to 1300 MHz.
+#[cfg(feature = "line-cmds")]
 fn freq(w: &[u8], what: &str, t: &mut Toks) -> Result<Freq10, No> {
     match parse_mhz(w) {
         Some(f) if w.iter().all(|c| c.is_ascii_digit() || *c == b'.') && (crate::chan::CH_LO..=mhz(1300)).contains(&f) => Ok(f),
@@ -431,6 +481,7 @@ fn freq(w: &[u8], what: &str, t: &mut Toks) -> Result<Freq10, No> {
 }
 
 /// Degrees x 1e7 as written: "45.4215", "-75.6972" (up to seven decimals, trailing zeros left off).
+#[cfg(feature = "line-cmds")]
 fn deg_word(v: i32, out: &mut Line) {
     if v < 0 {
         out.push(b"-");
@@ -450,6 +501,7 @@ fn deg_word(v: i32, out: &mut Line) {
 }
 
 /// A position as `pos=` writes it (CHAN-2, TERM-9): "45.4215,-75.6972".
+#[cfg(feature = "line-cmds")]
 fn pos_word(p: Pos, out: &mut Line) {
     deg_word(p.lat, out);
     out.push(b",");
@@ -457,6 +509,7 @@ fn pos_word(p: Pos, out: &mut Line) {
 }
 
 /// "-75.6972" to degrees x 1e7, within +-max degrees; up to seven decimals.
+#[cfg(feature = "line-cmds")]
 fn deg_val(w: &[u8], max: u32) -> Option<i32> {
     let (neg, w) = match w.strip_prefix(b"-") {
         Some(r) => (true, r),
@@ -477,6 +530,7 @@ fn deg_val(w: &[u8], max: u32) -> Option<i32> {
 
 /// A position typed for `ch N pos=` or `set 0 6 9`: "45.4215,-75.6972" (degrees, north and east positive), a grid
 /// square ("FN25dk", its centre: GPS-21), or "none" (Ok(None)).
+#[cfg(feature = "line-cmds")]
 fn pos_val(v: &[u8], what: &str, t: &mut Toks) -> Result<Option<Pos>, No> {
     if same(v, b"none") {
         return Ok(None);
@@ -493,6 +547,7 @@ fn pos_val(v: &[u8], what: &str, t: &mut Toks) -> Result<Option<Pos>, No> {
 // ---- Values in a line ----
 
 /// "off", "100.0", "D023N".
+#[cfg(feature = "line-cmds")]
 fn tone_word(t: u16, out: &mut Line) {
     if t == 0 {
         out.push(b"off");
@@ -507,6 +562,7 @@ fn tone_word(t: u16, out: &mut Line) {
 
 /// " tone=100.0", or " txtone=100.0 rxtone=off" when they differ: the channel and slot lines' tones.
 #[inline(never)]
+#[cfg(feature = "line-cmds")]
 fn tones(tx: u16, rx: u16, out: &mut Line) {
     if rx == tx {
         out.push(b" tone=");
@@ -520,6 +576,7 @@ fn tones(tx: u16, rx: u16, out: &mut Line) {
 
 /// " mode=NFM".
 #[inline(never)]
+#[cfg(feature = "line-cmds")]
 fn mode_word(m: u8, out: &mut Line) {
     out.push(b" mode=");
     out.push(MODES[m as usize % MODES.len()].as_bytes());
@@ -527,11 +584,13 @@ fn mode_word(m: u8, out: &mut Line) {
 
 /// " power=high".
 #[inline(never)]
+#[cfg(feature = "line-cmds")]
 fn power_word(p: u8, out: &mut Line) {
     out.push(b" power=");
     out.push(POWERS[p as usize % 3].as_bytes());
 }
 
+#[cfg(feature = "line-cmds")]
 fn tone(w: &[u8], what: &str, t: &mut Toks) -> Result<u16, No> {
     if same(w, b"off") || same(w, b"none") {
         return Ok(0);
@@ -564,6 +623,7 @@ fn tone(w: &[u8], what: &str, t: &mut Toks) -> Result<u16, No> {
 
 /// `slot`'s tone argument (TONE-2.1): one word as [`tone`] reads it ("off", "100.0", "D023N"), or a mode and a
 /// value: "ctcss 100.0", "dcs-n 023", "dcs-i 023" ("off" alone is the Off mode).
+#[cfg(feature = "line-cmds")]
 fn tone_arg(t: &mut Toks, what: &str) -> Result<u16, No> {
     use crate::screens::tones::MODE_NAMES;
     const HELP: Txt = txt!(": off, 100.0, D023N, or a mode and value (ctcss 100.0, dcs-n 023, dcs-i 023)");
@@ -588,6 +648,7 @@ fn tone_arg(t: &mut Toks, what: &str) -> Result<u16, No> {
 
 /// " tx=146.52000" (split), or " offset=+0.60000".
 #[inline(never)]
+#[cfg(feature = "line-cmds")]
 fn offset_kv(split: bool, o: i32, out: &mut Line) {
     if split {
         out.push(b" tx=");
@@ -599,6 +660,7 @@ fn offset_kv(split: bool, o: i32, out: &mut Line) {
 }
 
 /// "simplex", "+0.60000", "-5.00000".
+#[cfg(feature = "line-cmds")]
 fn offset_word(o: i32, out: &mut Line) {
     if o == 0 {
         out.push(b"simplex");
@@ -608,6 +670,7 @@ fn offset_word(o: i32, out: &mut Line) {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn offset(w: &[u8], t: &mut Toks) -> Result<i32, No> {
     if same(w, b"simplex") || w == b"0" {
         return Ok(0);
@@ -624,16 +687,19 @@ fn offset(w: &[u8], t: &mut Toks) -> Result<i32, No> {
 }
 
 /// "12.5kHz": the step's name without its space.
+#[cfg(feature = "line-cmds")]
 fn step_word(s: u8, out: &mut Line) {
     for c in STEPS[s as usize % STEPS.len()].1.bytes().filter(|&c| c != b' ') {
         out.push(&[c]);
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn step(w: &[u8], t: &mut Toks) -> Result<u8, No> {
     STEPS.iter().position(|s| same(w, s.1.as_bytes())).map(|i| i as u8).ok_or_else(|| no!(t, "step: one of the radio's steps, e.g. 12.5kHz or 25kHz"))
 }
 
+#[cfg(feature = "line-cmds")]
 fn pick(w: &[u8], list: &[&str], what: &str, t: &mut Toks) -> Result<u8, No> {
     match list.iter().position(|l| same(w, l.as_bytes())) {
         Some(i) => Ok(i as u8),
@@ -650,25 +716,32 @@ fn pick(w: &[u8], list: &[&str], what: &str, t: &mut Toks) -> Result<u8, No> {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 const POWERS: [&str; 3] = ["low", "mid", "high"];
+#[cfg(feature = "line-cmds")]
 const BUSY: [&str; 2] = ["off", "on"];
+#[cfg(feature = "line-cmds")]
 const BW: [&str; 2] = ["wide", "narrow"];
 /// Channel fields by name, in the order a `ch` line writes them.
+#[cfg(feature = "line-cmds")]
 const FIELDS: [&str; 22] = [
     "name", "rx", "offset", "mode", "bw", "tone", "rxtone", "txtone", "power", "zone", "step", "squelch", "busy", "reverse", "skip", "aprs", "rxonly", "tx", "hidden",
     "priority", "endtone", "tail",
 ];
 /// A channel's end tone and tail words (crate::chan::END_TONES, TAILS; decision 86).
+#[cfg(feature = "line-cmds")]
 const END_WORDS: [&str; 7] = ["global", "off", "beep", "up", "down", "chirp", "quindar"];
+#[cfg(feature = "line-cmds")]
 const TAIL_WORDS: [&str; 3] = ["global", "off", "on"];
 
 // ---- Channels ----
 
 /// Channel `c` as its `ch` line: number, name and RX, then the fields always written, then those not at their
 /// defaults. Every field `load` reads back is here, so a dump and a load give the same channel.
+#[cfg(feature = "line-cmds")]
 fn ch_line<S: ChannelStore>(c: &Channel, st: &S, out: &mut Line) {
     let g = &c.cfg;
-    head(b"ch ", c.num, c.name(), out);
+    head(b"ch ", c.num, crate::name_draw::display(c), out);
     out.push(b" ");
     out.push(mhz5(c.rx).as_bytes());
     if g.split {
@@ -723,6 +796,7 @@ fn ch_line<S: ChannelStore>(c: &Channel, st: &S, out: &mut Line) {
 }
 
 /// One field of a channel from `key` and its value (a bare flag word is "on").
+#[cfg(feature = "line-cmds")]
 fn field<S: ChannelStore>(c: &mut Channel, key: &[u8], v: Option<Tok>, st: &S, t: &mut Toks) -> Result<(), No> {
     let k = FIELDS.iter().position(|f| same(key, f.as_bytes())).ok_or_else(|| no!(t, "{}: no such field; help lists them", Bytes(key)))?;
     let mut flag = |c: &mut Channel, bit: u8, v: Option<Tok>, what: &str| -> Result<(), No> {
@@ -849,6 +923,7 @@ fn refusal(r: Refusal) -> Msg {
 pub(crate) const ZONE_FULL: Txt = txt!("zone: full (256 channels at most)");
 
 /// Saves a channel (TERM-9) unless the store already holds it exactly: a load of the same dump writes nothing.
+#[cfg(feature = "line-cmds")]
 fn save<S: ChannelStore>(app: &mut App, st: &S, c: Channel, t: &mut Toks) -> Result<Msg, No> {
     if !st.zone_room(c.zone, c.num) {
         return Err(t.say_t(ZONE_FULL));
@@ -857,13 +932,14 @@ fn save<S: ChannelStore>(app: &mut App, st: &S, c: Channel, t: &mut Toks) -> Res
         app.put_channel(c);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
 }
 
 /// [`save`] with the channel's position set or cleared (CHAN-2: `pos=`); nothing written when both are as stored.
+#[cfg(feature = "line-cmds")]
 fn save_pos<S: ChannelStore>(app: &mut App, st: &S, c: Channel, pos: Option<Pos>, t: &mut Toks) -> Result<Msg, No> {
     if !st.zone_room(c.zone, c.num) {
         return Err(t.say_t(ZONE_FULL));
@@ -872,12 +948,13 @@ fn save_pos<S: ChannelStore>(app: &mut App, st: &S, c: Channel, pos: Option<Pos>
         app.put_channel_pos(c, pos);
     }
     let mut m = msg!("Channel {} saved", c.num as u32 + 1);
-    if c.name().is_empty() {
+    if !c.name_is_ref() && c.name().is_empty() {
         m.push(b" (no name)");
     }
     Ok(m)
 }
 
+#[cfg(feature = "line-cmds")]
 fn ch<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     let num = index(t.word_t(txt!("ch: which channel, e.g. ch 12"))?, MAX_CHANNELS as u32, "ch", t)? as u16;
     let old = st.get(num);
@@ -943,6 +1020,7 @@ fn ch<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> 
 // ---- Zones and range presets ----
 
 /// "radio", "5s", "carrier", "stop".
+#[cfg(feature = "line-cmds")]
 fn resume_word(r: u8, out: &mut Line) {
     match r {
         0 => out.push(b"radio"),
@@ -956,6 +1034,7 @@ fn resume_word(r: u8, out: &mut Line) {
 }
 
 /// The other way: "radio" (or "global") is 0.
+#[cfg(feature = "line-cmds")]
 fn resume_val(v: &[u8], t: &mut Toks) -> Result<u8, No> {
     Ok(match v {
         _ if same(v, b"radio") || same(v, b"global") => 0,
@@ -965,6 +1044,7 @@ fn resume_val(v: &[u8], t: &mut Toks) -> Result<u8, No> {
     })
 }
 
+#[cfg(feature = "line-cmds")]
 fn secs(w: &[u8], max: u32, what: &str, t: &mut Toks) -> Result<u8, No> {
     match number(w.strip_suffix(b"s").unwrap_or(w)) {
         Some(n) if (1..=max).contains(&n) => Ok(n as u8),
@@ -972,6 +1052,7 @@ fn secs(w: &[u8], max: u32, what: &str, t: &mut Toks) -> Result<u8, No> {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn zone_line<S: ChannelStore>(z: ZoneId, st: &S, out: &mut Line) {
     let c = st.data().zone_cfg(z);
     head(b"zone ", z, st.zone_label(z, b"", b"").as_bytes(), out);
@@ -998,9 +1079,11 @@ fn zone_line<S: ChannelStore>(z: ZoneId, st: &S, out: &mut Line) {
 }
 
 /// A `key=value` field: the key and the value.
+#[cfg(feature = "line-cmds")]
 type Kv<'a> = (&'a [u8], &'a [u8]);
 
 /// The next `key=value` after a zone's or preset's name; `what` names the line ("zone"), `eg` an example field.
+#[cfg(feature = "line-cmds")]
 fn kv<'a>(t: &mut Toks<'a>, what: &str, eg: &str) -> Result<Option<Kv<'a>>, No> {
     match t.next()? {
         None => Ok(None),
@@ -1013,6 +1096,7 @@ fn kv<'a>(t: &mut Toks<'a>, what: &str, eg: &str) -> Result<Option<Kv<'a>>, No> 
 }
 
 /// Zones and presets are numbered in order: `n` (0-based) may replace one up to `have`, or add the next.
+#[cfg(feature = "line-cmds")]
 fn in_order(what: &str, n: u16, have: u16, t: &mut Toks) -> Result<(), No> {
     if n > have {
         return Err(no!(t, "{} {}: {}s are made in order; the radio has {}, so the next is {} {}", what, n as u32 + 1, what, have, what, have as u32 + 1));
@@ -1021,6 +1105,7 @@ fn in_order(what: &str, n: u16, have: u16, t: &mut Toks) -> Result<(), No> {
 }
 
 /// Hands a zone or preset to the store, unless it is already what the store holds.
+#[cfg(feature = "line-cmds")]
 fn put<S: ChannelStore>(st: &S, cap: &str, what: &str, n: u16, same_as_stored: bool, op: Op, t: &mut Toks) -> Result<Done, No> {
     if same_as_stored {
         return Ok(Done::Said(msg!("{} {} unchanged", cap, n as u32 + 1)));
@@ -1031,8 +1116,10 @@ fn put<S: ChannelStore>(st: &S, cap: &str, what: &str, n: u16, same_as_stored: b
     Ok(Done::Said(msg!("{} {} saved", cap, n as u32 + 1)))
 }
 
+#[cfg(feature = "line-cmds")]
 const ZONE_KEYS: [&str; 7] = ["scan", "shown", "distance", "resume", "dwell", "pri1", "pri2"];
 
+#[cfg(feature = "line-cmds")]
 fn zone<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
     let z = index(t.word_t(txt!("zone: which zone, e.g. zone 2 \"Repeaters\""))?, crate::chan::MAX_ZONES as u32, "zone", t)? as ZoneId;
     let have = st.zones();
@@ -1058,6 +1145,7 @@ fn zone<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
     put(st, "Zone", "zone", z, stored, Op::PutZone(z, name, c), t)
 }
 
+#[cfg(feature = "line-cmds")]
 fn preset_line(i: u8, p: &RangePreset, out: &mut Line) {
     head(b"preset ", i as u16, p.name.as_bytes(), out);
     out.push(b" ");
@@ -1073,6 +1161,7 @@ fn preset_line(i: u8, p: &RangePreset, out: &mut Line) {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn preset<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
     let d = st.data();
     let i = index(t.word_t(txt!("preset: which one, e.g. preset 1 \"2 m\" 144 148"))?, 16, "preset", t)? as u8;
@@ -1111,6 +1200,7 @@ fn preset<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
 
 /// TEXT-7: `quick N` shows quick message N (1-9, "factory" after the factory text), `quick N "text"` sets it (up
 /// to 67 characters, as compose takes them; "" leaves it empty), `quick N factory` puts the factory text back.
+#[cfg(feature = "line-cmds")]
 fn quick<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
     let usage = txt!("quick 3 \"On my way\", quick 3 factory, or quick 3 to show it");
     let i = index(t.word_t(usage)?, crate::words::QUICK as u32, "quick", t)? as u8;
@@ -1146,6 +1236,7 @@ fn quick<S: ChannelStore>(st: &S, t: &mut Toks) -> Result<Done, No> {
 // ---- Settings ----
 
 /// The menu number after MENU (TERM-6): "0", the group, the item, and the third level where the item has one.
+#[cfg(feature = "line-cmds")]
 fn path(t: &mut Toks) -> Result<([u8; 3], usize), No> {
     const USAGE: Txt = txt!("a menu number from MENU, e.g. 0 7 1 (Theme)");
     if t.word("")
@@ -1185,6 +1276,7 @@ fn path(t: &mut Toks) -> Result<([u8; 3], usize), No> {
 }
 
 /// The item's name ("Theme").
+#[cfg(feature = "line-cmds")]
 fn path_name(p: &[u8]) -> &'static str {
     match p {
         [g, x] => groups::items(*g, 0)[*x as usize - 1].name(),
@@ -1194,6 +1286,7 @@ fn path_name(p: &[u8]) -> &'static str {
 }
 
 /// "0 7 1 Theme".
+#[cfg(feature = "line-cmds")]
 fn path_text<const N: usize>(p: &[u8], out: &mut Buf<N>) {
     out.push(b"0");
     for x in p {
@@ -1202,6 +1295,7 @@ fn path_text<const N: usize>(p: &[u8], out: &mut Buf<N>) {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn value(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> bool {
     *b = Buf::new(); // some wired values push: start empty, or the knob loop never sees its start again
     match groups::wired(app, dev, p, b) {
@@ -1218,6 +1312,7 @@ fn value(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> bool {
     }
 }
 
+#[cfg(feature = "line-cmds")]
 fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
     let (p, n) = path(t)?;
     let p = &p[..n];
@@ -1266,22 +1361,9 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
     if want.is_empty() {
         return Err(no!(t, "set needs a value, e.g. set 0 7 1 Dark"));
     }
-    // Typed values (DEC-4's capcode, APRS-26's custom path): taken as written, "None" clears.
+    // Typed values (APRS-26's custom path): taken as written, "None" clears.
     match p {
-        [4, 2, 4] => {
-            let v = if same(want, b"none") {
-                0
-            } else if want.len() <= 7 && want.iter().all(u8::is_ascii_digit) {
-                want.iter().fold(0u32, |a, &c| a * 10 + (c - b'0') as u32)
-            } else {
-                u32::MAX
-            };
-            if v > ferrite_core::decoders::CAPCODE_MAX {
-                return Err(no!(t, "{}: a capcode up to 2097151, or None", name));
-            }
-            app.set.pocsag_cap = v;
-        }
-        [5, 9, 2] | [5, 5, 3] if same(want, b"none") => groups::reset(app, p),
+        [5, 4, 3] | [5, 4, 6] | [5, 5, 3] if same(want, b"none") => groups::reset(app, p),
         // APRS-50: the comment as written (a dump line's '#' starts its note, so none in it)
         [5, 5, 3] => {
             if want.len() > crate::aprs::COMMENT_LEN || !want.iter().all(|&c| (b' '..=b'~').contains(&c)) {
@@ -1290,10 +1372,10 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
             app.set_aprs_comment(want);
         }
         // MENU-31: a frequency setting typed in MHz, with the entry box's checks
-        [5, 4] | [4, 2, 3] => {
-            let fs = if p == [5, 4] { crate::screens::entry::FreqSet::Aprs } else { crate::screens::entry::FreqSet::Pager };
+        [5, 4, 1] => {
+            let fs = crate::screens::entry::FreqSet::Aprs;
             let f = ferrite_core::freq::parse(want).ok_or_else(|| no!(t, "{}: a frequency in MHz, e.g. 145.495", name))?;
-            let now = if p == [5, 4] { app.aprs_freq() } else { app.set.pocsag_freq };
+            let now = app.aprs_set_freq();
             // `get` and `dump` show 3 decimals: the value as shown is the value kept (439.987 stays 439.9875)
             if ferrite_ui::widgets::freq3(now).as_bytes() != want {
                 if let Err(why) = fs.set_setting(app, f) {
@@ -1301,7 +1383,14 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
                 }
             }
         }
-        [5, 9, 2] => {
+        // Satellite binding by NORAD id, 0 or Off for none (the snapshot comes from the satellite table).
+        [5, 4, 4] => {
+            let id = if same(want, b"off") { 0 } else { number(want).ok_or_else(|| no!(t, "{}: a NORAD id, or 0", name))? };
+            if let Err(why) = app.set_aprs_sat_id(id) {
+                return Err(no!(t, "{}: {}", name, why));
+            }
+        }
+        [5, 4, 3] | [5, 4, 6] => {
             let mut up = Buf::<24>::new();
             for &c in want {
                 up.push(&[c.to_ascii_uppercase()]);
@@ -1309,11 +1398,15 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
             if !crate::aprs::path_ok(up.as_bytes()) {
                 return Err(no!(t, "{}: one or two entries like WIDE1-1,WIDE2-1 (16 characters at most), or None", name));
             }
-            app.set_aprs_custom_path(up.as_bytes());
+            if p == [5, 4, 3] {
+                app.set_aprs_custom_path(up.as_bytes());
+            } else {
+                app.set_aprs_sat_custom_path(up.as_bytes());
+            }
         }
         _ => {}
     }
-    if matches!(p, [4, 2, 4] | [5, 9, 2] | [5, 5, 3] | [5, 4] | [4, 2, 3]) {
+    if matches!(p, [5, 4, 1] | [5, 4, 3] | [5, 4, 4] | [5, 4, 6] | [5, 5, 3]) {
         let mut v = Buf::<24>::new();
         value(app, dev, p, &mut v);
         let mut m = Msg::new();
@@ -1342,6 +1435,7 @@ fn set(app: &mut App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
 }
 
 /// What [`walk`] found.
+#[cfg(feature = "line-cmds")]
 enum Walk {
     /// Set: what it says.
     Set(Msg),
@@ -1354,6 +1448,7 @@ enum Walk {
 /// A short form of a setting's value (TERM-12): a bare number names the one value that has it as a whole word
 /// ("1" for "Level 1", "10" for "10 s"), so a number still means that number; anything else is the start of a
 /// value ("night" for "Night red"). Only when one value matches, checked by the caller.
+#[cfg(feature = "line-cmds")]
 fn loose(v: &[u8], want: &[u8]) -> bool {
     let numeric = want.iter().any(u8::is_ascii_digit) && want.iter().all(|c| c.is_ascii_digit() || b".+-".contains(c));
     if numeric {
@@ -1366,6 +1461,7 @@ fn loose(v: &[u8], want: &[u8]) -> bool {
 /// Step through the values as the knob does until one reads as asked: up, and a full turn brings it back. A
 /// value that stops at its ends (a level, 1-10) is walked up to its top, then down, then back to where it was.
 /// Not found: the one value [`loose`] matches if exactly one does, or the "one of" message.
+#[cfg(feature = "line-cmds")]
 fn walk(app: &mut App, dev: &Device, p: &[u8], name: &str, want: &[u8]) -> Walk {
     let mut v = Buf::<24>::new();
     value(app, dev, p, &mut v);
@@ -1412,6 +1508,7 @@ fn walk(app: &mut App, dev: &Device, p: &[u8], name: &str, want: &[u8]) -> Walk 
     fail(all, hits, hit)
 }
 
+#[cfg(feature = "line-cmds")]
 fn get(app: &App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
     if t.peek()?.is_none() {
         return Ok(Done::List(List::Changed));
@@ -1433,6 +1530,7 @@ fn get(app: &App, dev: &Device, t: &mut Toks) -> Result<Done, No> {
 }
 
 /// A setting's `set` line, or a note for those that change only on the radio.
+#[cfg(feature = "line-cmds")]
 fn set_line(app: &App, dev: &Device, p: &[u8], out: &mut Line) {
     let mut v = Buf::<24>::new();
     value(app, dev, p, &mut v);
@@ -1444,6 +1542,8 @@ fn set_line(app: &App, dev: &Device, p: &[u8], out: &mut Line) {
         // APRS-50: the whole comment (the row shows its start)
         [5, 5, 3] if !c.comment_text().is_empty() => out.push(c.comment_text()),
         [5, 5, 3] => out.push(b"None"),
+        // Satellite binding: the dump gives the NORAD id `set` takes (0 = Off).
+        [5, 4, 4] => num(out, b"", c.sat_id),
         _ => out.push(v.as_bytes()),
     }
     while out.len() < 32 {
@@ -1456,6 +1556,7 @@ fn set_line(app: &App, dev: &Device, p: &[u8], out: &mut Line) {
 // ---- Satellites (SAT-3) ----
 
 /// `sat`: the satellites held; `sat add`: paste a TLE or OMM CSV next; `sat del N`: the satellite in place N goes.
+#[cfg(feature = "line-cmds")]
 fn sat<S: ChannelStore>(st: &S, t: &mut Toks, loading: bool) -> Result<Done, No> {
     const USE: Txt = txt!("sat lists them; sat add pastes a TLE or OMM CSV; sat del N deletes one");
     match t.next()? {
@@ -1477,12 +1578,13 @@ fn sat<S: ChannelStore>(st: &S, t: &mut Toks, loading: bool) -> Result<Done, No>
 }
 
 /// `sat`'s line `i`: place, name, catalogue number, the elements' age, transponders.
+#[cfg(feature = "line-cmds")]
 fn sat_list_line<S: ChannelStore>(st: &S, i: u16, out: &mut Line) -> bool {
     let d = st.data();
     let held = d.sat_places();
     if held == 0 {
         if i == 0 {
-            out.push("No satellites. Load them from Ferrite Console, or sat add to paste a TLE.".as_bytes());
+            out.push("No satellites. Load them from Cementite Console, or sat add to paste a TLE.".as_bytes());
         }
         return i == 0;
     }
@@ -1495,13 +1597,20 @@ fn sat_list_line<S: ChannelStore>(st: &S, i: u16, out: &mut Line) -> bool {
 }
 
 /// What `sat add` holds between lines: a name line, and line 1 of a TLE as read (catalogue number, epoch, B*).
+#[cfg(feature = "line-cmds")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct SatPaste {
     name: Buf<16>,
     l1: Option<(u32, ferrite_core::sat::Elements)>,
 }
 
+/// Without the line commands `sat add` is never entered (decision 347): nothing to hold between lines.
+#[cfg(not(feature = "line-cmds"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct SatPaste;
+
 /// A TLE's catalogue number (columns 3-7), alpha-5 too ("A0001" is 100001; I and O aren't used).
+#[cfg(feature = "line-cmds")]
 fn tle_id(l1: &[u8]) -> Option<u32> {
     let f = l1.get(2..7)?;
     let lead = match f[0] {
@@ -1515,6 +1624,7 @@ fn tle_id(l1: &[u8]) -> Option<u32> {
     Some(if lead == 0 { digits(f)? } else { lead * 10_000 + digits(&f[1..])? })
 }
 
+#[cfg(feature = "line-cmds")]
 fn trim_sp(s: &[u8]) -> &[u8] {
     let a = s.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(s.len());
     let b = s.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(a, |k| k + 1);
@@ -1525,11 +1635,19 @@ fn trim_sp(s: &[u8]) -> &[u8] {
 /// header line is skipped). A satellite held with the same catalogue number gets the new elements (its name,
 /// transponders and choices stay); another is added in the first free place, with no transponders (passes and
 /// pointing only: Console adds the frequencies).
+#[cfg(feature = "line-cmds")]
 pub fn sat_line<S: ChannelStore>(st: &S, p: &mut SatPaste, line: &[u8]) -> Result<Done, Msg> {
     let mut t = Toks::new(b"");
     sat_paste(st, p, line, &mut t).map_err(|_| t.e)
 }
 
+/// Without the line commands `sat add` is never entered (decision 347); the call is refused.
+#[cfg(not(feature = "line-cmds"))]
+pub fn sat_line<S: ChannelStore>(_st: &S, _p: &mut SatPaste, _line: &[u8]) -> Result<Done, Msg> {
+    Err(Msg::from(b"Line commands: not in this build."))
+}
+
+#[cfg(feature = "line-cmds")]
 fn sat_paste<S: ChannelStore>(st: &S, p: &mut SatPaste, line: &[u8], t: &mut Toks) -> Result<Done, No> {
     use ferrite_core::sat::{tle, Sat, Status};
     let line = trim_sp(line);
@@ -1585,6 +1703,7 @@ fn sat_paste<S: ChannelStore>(st: &S, p: &mut SatPaste, line: &[u8], t: &mut Tok
 /// is `get`, `help`, `dump`, `mem`/`mem32`, `gpio`, `gps`, `ch`, `zone` or `preset` with nothing more than a number
 /// (they show it), a bare `home`, `rx` or `txtest`, and `bk settle` alone; everything else, `home N`, the BK4829 and SI4732 commands included, counts
 /// as a write.
+#[cfg(feature = "line-cmds")]
 pub fn writes(line: &[u8]) -> bool {
     let mut w = line.split(|b| b.is_ascii_whitespace()).filter(|x| !x.is_empty());
     let Some(c) = w.next() else { return false };
@@ -1606,6 +1725,7 @@ pub fn writes(line: &[u8]) -> bool {
 }
 
 /// What a command is, by [`CMDS`]: the first five are the lines a dump holds (`load` takes only those).
+#[cfg(feature = "line-cmds")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum C {
     Set,
@@ -1637,6 +1757,7 @@ enum C {
 }
 
 /// The commands by name (TERM-12): one table, looked up once; the arguments are each command's.
+#[cfg(feature = "line-cmds")]
 const CMDS: &[(&str, C)] = &[
     ("set", C::Set),
     ("ch", C::Ch),
@@ -1695,19 +1816,24 @@ const CMDS: &[(&str, C)] = &[
     ("clear", C::Clear),
 ];
 
+#[cfg(feature = "line-cmds")]
 pub fn run<S: ChannelStore>(app: &mut App, st: &S, dev: &Device, line: &[u8], loading: bool) -> Result<Done, Msg> {
     let mut t = Toks::new(line);
-    // Decision 347: a user build has no line commands (Console uses the records); the compiler drops them.
-    if !cfg!(feature = "line-cmds") {
-        let _ = no!(t, "Line commands: not in this build.");
-        return Err(t.e);
-    }
     match line_run(app, st, dev, loading, &mut t) {
         Ok(d) => Ok(d),
         Err(No) => Err(t.e),
     }
 }
 
+/// Decision 347: a user build has no line commands (Console uses the records); the compiler drops them.
+#[cfg(not(feature = "line-cmds"))]
+pub fn run<S: ChannelStore>(_app: &mut App, _st: &S, _dev: &Device, _line: &[u8], _loading: bool) -> Result<Done, Msg> {
+    let mut t = Toks::new();
+    let _ = no!(t, "Line commands: not in this build.");
+    Err(t.e)
+}
+
+#[cfg(feature = "line-cmds")]
 fn line_run<S: ChannelStore>(app: &mut App, st: &S, dev: &Device, loading: bool, t: &mut Toks) -> Result<Done, No> {
     let c = match t.next()? {
         None => return Ok(Done::Nothing),
@@ -1760,6 +1886,7 @@ fn line_run<S: ChannelStore>(app: &mut App, st: &S, dev: &Device, loading: bool,
 }
 
 /// `home N`, `home none`: the home channel.
+#[cfg(feature = "line-cmds")]
 fn home<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     let w = t.word_t(txt!("home: a channel number, or none"))?;
     if same(w, b"none") {
@@ -1775,6 +1902,7 @@ fn home<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
 }
 
 /// `clear channels N`: every channel deleted, N their count.
+#[cfg(feature = "line-cmds")]
 fn clear<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     const USAGE: Txt = txt!("clear channels N: deletes every channel");
     if !same(t.word_t(USAGE)?, b"channels") {
@@ -1794,6 +1922,7 @@ fn clear<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, N
 // ---- Remote keys (LINK-19) ----
 
 /// `key NAME [short|long|down|up]`: a keypad or side key, as the link's `KEY` presses it (LINK-19).
+#[cfg(feature = "line-cmds")]
 fn key<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     use crate::remote::Press;
     let usage = txt!("key NAME [long|down|up]: ui keys lists the names");
@@ -1807,7 +1936,7 @@ fn key<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No>
         Some(Tok::Word(w)) if same(w, b"up") => Press::Up,
         _ => return Err(t.say_t(usage)),
     };
-    let now = app.now;
+    let now = app.now();
     match app.remote_press(code, how, crate::remote::BY_TERM, now, st) {
         Ok(()) => Ok(Done::Said(msg!("key {} {}", crate::uistate::key_name(code), ["up", "down", "short", "long"][how as usize]))),
         Err(r) => Err(no!(t, "key: {}", r.text())),
@@ -1815,6 +1944,7 @@ fn key<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No>
 }
 
 /// `knob +N|-N`: knob steps, as the link's `KEY` turns it (LINK-19).
+#[cfg(feature = "line-cmds")]
 fn knob<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     let usage = txt!("knob +N or -N: 1 to 20 steps, + clockwise");
     let w = t.word_t(usage)?;
@@ -1824,7 +1954,7 @@ fn knob<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
         _ => (false, w),
     };
     let n = number(digits).filter(|&n| (1..=20).contains(&n)).ok_or_else(|| t.say_t(usage))? as i8;
-    let now = app.now;
+    let now = app.now();
     match app.remote_knob(if neg { -n } else { n }, now, st) {
         Ok(()) => Ok(Done::Said(msg!("knob {}{}", if neg { "-" } else { "+" }, n as u32))),
         Err(r) => Err(no!(t, "knob: {}", r.text())),
@@ -1836,6 +1966,7 @@ fn knob<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
 /// `xb`, `xb start`, `xb stop` (XB-20, decision 161): the crossband repeater's state; started as its # starts it
 /// (XB-2's checks, its screen opened from home if it isn't up); stopped as a key stops it. Who ran it is logged
 /// (XB-20.6: the terminal, or the link's port).
+#[cfg(feature = "line-cmds")]
 fn xb(app: &mut App, t: &mut Toks) -> Result<Done, No> {
     use crate::screens::xb;
     use crate::{Dest, Screen};
@@ -1892,6 +2023,7 @@ fn xb(app: &mut App, t: &mut Toks) -> Result<Done, No> {
 
 // ---- Debug (TERM-21 to TERM-24) ----
 
+#[cfg(feature = "line-cmds")]
 use super::debug::{Job, Kind};
 #[cfg(feature = "bench")]
 use super::debug::{BK_REGS, MEM_MAX};
@@ -1899,6 +2031,7 @@ use super::debug::{BK_REGS, MEM_MAX};
 /// TERM-38 (decision 151): the bench builds' commands (bring-up and tx-bench, the `bench` cargo feature). A receive
 /// or tx build compiles them out but knows their names, so it can say where they are; `gps` alone (the last fix)
 /// is in every build, its `query`, `nmea` and `standby` are the bench's.
+#[cfg(feature = "line-cmds")]
 pub const BENCH_ONLY: [&str; 18] = ["dac", "pin", "mem", "mem32", "gpio", "bk", "si", "bt", "rx", "mic", "af", "txtest", "lcd", "fsk", "meter", "synthfsk", "crash", "acars"];
 
 /// ACARS-8: `acars feed [N]` hands the first N sample frames (all without N) to the ACARS list as if just heard on
@@ -1920,7 +2053,7 @@ fn acars<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, N
                 Some(Tok::Word(w)) => number(w).filter(|&n| n > 0).ok_or_else(|| t.say_t(USAGE))? as usize,
                 Some(_) => return Err(t.say_t(USAGE)),
             };
-            let put = crate::acars::sample::feed(live, n, app.acars_freq(), app.now / 1000);
+            let put = crate::acars::sample::feed(live, n, app.acars_freq(), app.now() / 1000);
             Ok(Done::Said(msg!("ACARS: {} sample frames fed, {} messages", put, live.len())))
         }
         Some(Tok::Word(w)) if same(w, b"clear") => {
@@ -1945,7 +2078,7 @@ fn acars<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, N
 }
 
 /// TERM-38: what a user build says to a bench command.
-#[cfg(not(feature = "bench"))]
+#[cfg(all(feature = "line-cmds", not(feature = "bench")))]
 fn not_in_build(c: &[u8], t: &mut Toks) -> No {
     no!(t, "{}: not in this build: a bench build has it", Bytes(c))
 }
@@ -2531,7 +2664,7 @@ fn crash(t: &mut Toks) -> Result<Done, No> {
 }
 
 /// TERM-30, TERM-38: a user build's `gps`, the last GGA; the module's CASIC sends (TERM-36) are a bench build's.
-#[cfg(not(feature = "bench"))]
+#[cfg(all(feature = "line-cmds", not(feature = "bench")))]
 fn gps(t: &mut Toks) -> Result<Done, No> {
     match t.next()? {
         None => Ok(Done::Debug(Job::new(Kind::Gga))),
@@ -2669,10 +2802,13 @@ fn si(t: &mut Toks) -> Result<Done, No> {
 /// Where a dump is: the section and the item in it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DumpPos {
+    #[cfg(feature = "line-cmds")]
     sec: u8,
+    #[cfg(feature = "line-cmds")]
     i: u16,
 }
 
+#[cfg(feature = "line-cmds")]
 const HEAD: [&str; 3] = [
     "# One command per line, as typed after : in the terminal; :load reads it back. # starts a note.",
     "# Channels and zones are merged by number: lines replace what they name, nothing else is deleted.",
@@ -2680,6 +2816,7 @@ const HEAD: [&str; 3] = [
 ];
 
 /// The dump's next line into `out`; false once it is over (TERM-13: streamed, never held whole).
+#[cfg(feature = "line-cmds")]
 pub fn dump_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, p: &mut DumpPos, out: &mut Line) -> bool {
     out.clear();
     let settable = groups::settable().count();
@@ -2688,7 +2825,7 @@ pub fn dump_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, p: &mut DumpP
         p.i += 1;
         match p.sec {
             0 if i == 0 => {
-                put!(out, "# Ferrite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
+                put!(out, "# Cementite dump v1, firmware {}", VERSION.strip_prefix('v').unwrap_or(VERSION));
                 return true;
             }
             0 if (i as usize) <= HEAD.len() => {
@@ -2756,12 +2893,16 @@ pub fn dump_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, p: &mut DumpP
     }
 }
 
+/// Without the line commands there is no dump (decision 347).
+#[cfg(not(feature = "line-cmds"))]
+pub fn dump_line<S: ChannelStore>(_app: &App, _st: &S, _dev: &Device, _p: &mut DumpPos, out: &mut Line) -> bool {
+    out.clear();
+    false
+}
+
 /// The console's lists: help, the settings not at their defaults, one channel.
 pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrite_core::msg::LiveAll, l: List, i: u16, out: &mut Line) -> bool {
     out.clear();
-    if !cfg!(feature = "line-cmds") && !matches!(l, List::Ui | List::UiKeys | List::UiStatus | List::UiTexts | List::UiRadio) {
-        return false; // decision 347: the text lists are the line commands'; the readback stays
-    }
     match l {
         List::Ui | List::UiTexts => crate::uistate::line(app, st, dev, live, i, out), // the texts: the link's own
         List::UiKeys => crate::uistate::key_line(i, out),
@@ -2771,6 +2912,7 @@ pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrit
         }
         List::UiStatus => false,
         List::UiRadio => crate::uistate::radio_line(app, st, dev, i, out),
+        #[cfg(feature = "line-cmds")]
         List::Help => {
             // UPD-22: the lines are in the text pack; without it, one line saying so
             let i = i as usize;
@@ -2786,6 +2928,7 @@ pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrit
                 None => false,
             }
         }
+        #[cfg(feature = "line-cmds")]
         List::Changed => {
             let mut changed = groups::settable().filter(|p| {
                 let mut v = Buf::<24>::new();
@@ -2803,7 +2946,9 @@ pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrit
                 None => false,
             }
         }
+        #[cfg(feature = "line-cmds")]
         List::Sats => sat_list_line(st, i, out),
+        #[cfg(feature = "line-cmds")]
         List::Slots => {
             if i as usize >= ferrite_core::msg::SLOTS {
                 return false;
@@ -2811,6 +2956,7 @@ pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrit
             slot_line(app, st, i as u8, out);
             true
         }
+        #[cfg(feature = "line-cmds")]
         List::Show(n) => match (i, st.get(n)) {
             (0, Some(c)) => {
                 ch_line(&c, st, out);
@@ -2818,9 +2964,12 @@ pub fn list_line<S: ChannelStore>(app: &App, st: &S, dev: &Device, live: &ferrit
             }
             _ => false,
         },
+        #[cfg(not(feature = "line-cmds"))]
+        _ => false,
     }
 }
 
+#[cfg(feature = "line-cmds")]
 static HELP: [Txt; 22] = [
     txt!("Commands: type : then one of these, and Enter. A dump is made of the same lines."),
     txt!(""),
@@ -2863,7 +3012,7 @@ static HELP_BENCH: [Txt; 35] = [
     txt!("  crash fault|hang       bench test: the radio restarts and says so (SAFE-8.1)"),
     txt!("  bk settle 2 1          bench test: BK4829 wake and sleep waits, ms (0 stock's)"),
     txt!("  gps query [0|1|2|4|6]  ask the GPS module (CAS06: 0 firmware, 1 hardware, 6 chip)"),
-    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Ferrite's set"),
+    txt!("  gps nmea off   on      bench test: CAS03, all NMEA off (RAM only); on: Cementite's set"),
     txt!("  gps standby 60         bench test: CAS12, the module asleep 60 s (cable log)"),
     txt!("  gps standby 60 quiet   bench test: NMEA off, CAS12; NMEA on after the wake or 63 s"),
     txt!("  mic                    bench test: 32 ms of the mic tap (PA0) at 8 kHz, summed up"),
@@ -2884,7 +3033,7 @@ static HELP_BENCH: [Txt; 35] = [
     txt!("  acars feed [N]         the ACARS list: N sample messages heard now; acars clear; acars"),
     txt!("  The radio's own logic may rewrite a register you set (a tune, Battery Save)."),
 ];
-#[cfg(not(feature = "bench"))]
+#[cfg(all(feature = "line-cmds", not(feature = "bench")))]
 static HELP_BENCH: [Txt; 3] = [
     txt!(""),
     txt!("Bench commands: mem mem32 gpio bk si bt rx mic txtest fsk, gps query|nmea|standby:"),
@@ -2896,6 +3045,7 @@ static HELP_BENCH: [Txt; 3] = [
 /// `slot`, `slot X`, `slot X [vfo] [FREQ] [fm|nfm|am|wfm] [low|mid|high] [tone T] [rxtone T] [txtone T] [active]`: the
 /// slots' working fields, read or changed as the keypad would ([`crate::slotctl`]); a refusal changes nothing. T is
 /// one word (off, 100.0, D023N) or a mode and a value (ctcss 100.0, dcs-n 023, dcs-i 023; TONE-2.1).
+#[cfg(feature = "line-cmds")]
 fn slot<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No> {
     const USAGE: Txt = txt!("slot A|B|C [vfo] [FREQ] [MODE] [POWER] [tone|rxtone|txtone T] [offset N] [split TX] [active]");
     let s = match t.next()? {
@@ -2942,13 +3092,14 @@ fn slot<S: ChannelStore>(app: &mut App, st: &S, t: &mut Toks) -> Result<Done, No
 
 /// "A* vfo 146.52000 mode=NFM power=high tone=100.0 offset=+0.6" or "B  ch 12 "Club" 145.23000 ...": the active
 /// slot starred.
+#[cfg(feature = "line-cmds")]
 pub fn slot_line<S: ChannelStore>(app: &App, st: &S, s: u8, out: &mut Line) {
     let g = app.slot_state(s);
     out.push(&[b'A' + s, if g.active { b'*' } else { b' ' }, b' ']);
     match g.channel {
         Some(n) => {
             match st.get(n) {
-                Some(c) => head(b"ch ", n, c.name(), out),
+                Some(c) => head(b"ch ", n, crate::name_draw::display(&c), out),
                 None => num(out, b"ch ", n as u32 + 1),
             }
             out.push(b" ");
@@ -2968,7 +3119,7 @@ pub fn slot_line<S: ChannelStore>(app: &App, st: &S, s: u8, out: &mut Line) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "line-cmds"))]
 mod tests {
     /// SAT-3: a TLE's catalogue number, five digits or alpha-5 (a letter for the ten-thousands, I and O unused).
     #[test]

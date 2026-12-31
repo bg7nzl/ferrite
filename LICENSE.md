@@ -1,5 +1,11 @@
 Required Notice: Copyright 2026 Alex Harvey (https://ferritefw.dev)
 
+Required Notice: Copyright 2026 bg7nzl (https://github.com/bg7nzl) in the modifications.
+
+Required Notice: Cementite is unofficial, built from Ferrite, and is not supported by the Ferrite project.
+
+Anyone who distributes this build must give recipients these terms and every line above that begins with "Required Notice:".
+
 Ferrite is licensed under the PolyForm Noncommercial License 1.0.0, below: everything in this repository, the chip
 drivers in `drivers/` included.
 

@@ -19,7 +19,29 @@ pub struct Receiver<const S: usize = 4> {
 
 impl<const S: usize> Receiver<S> {
     pub fn new(cfg: Config) -> Self {
-        Receiver { fsk: Fsk::new(cfg, DSC_VHF), framers: core::array::from_fn(|_| Framer::new()), last: None, age: 0 }
+        let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `slot` is aligned stack storage for `Self`, written fully by `init_in_place`.
+        unsafe {
+            Self::init_in_place(slot.as_mut_ptr(), cfg);
+            slot.assume_init()
+        }
+    }
+
+    /// Write a fresh DSC receiver into `dst` without building `Self` on the stack.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, currently uninitialised or already invalid, and unaliased
+    /// for the duration of the call. Previous contents are overwritten and not dropped.
+    pub unsafe fn init_in_place(dst: *mut Self, cfg: Config) {
+        unsafe {
+            Fsk::init_in_place(core::ptr::addr_of_mut!((*dst).fsk), cfg, DSC_VHF);
+            let framers = core::ptr::addr_of_mut!((*dst).framers);
+            for s in 0..S {
+                Framer::init_in_place(core::ptr::addr_of_mut!((*framers)[s]));
+            }
+            core::ptr::addr_of_mut!((*dst).last).write(None);
+            core::ptr::addr_of_mut!((*dst).age).write(0);
+        }
     }
 
     /// Feed one sample; `found` gets each call once.

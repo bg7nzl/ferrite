@@ -45,7 +45,7 @@ pub(crate) fn row_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// The Status page's rows (SBAR-14) and where OK on each goes (SBAR-15).
-const ROWS: [(&str, Val<()>); 20] = [
+const ROWS: [(&str, Val<()>); 19] = [
     // SBAR-14: why transmit is locked, if it is (BOOT-11).
     ("Transmit", |c, b| match super::info::tx_lock(c.dev) {
         None => {
@@ -164,12 +164,12 @@ const ROWS: [(&str, Val<()>); 20] = [
         }
         TEXT
     }),
-    // Decision 63: where the clock comes from.
+    // FR-5/FR-10: the Status page's source is the UTC clock's real ownership, never the GPS fix state.
     ("Clock", |c, b| {
-        match c.dev.clock_min {
-            None => b.set(b"Not set"),
-            Some(_) if c.app.set.clock_gps && c.dev.gps == GpsState::Fix => b.set(b"From GPS"),
-            Some(_) => b.set(b"Set by hand"),
+        match c.app.clock_source() {
+            0 => b.set(b"Not set"),
+            1 => b.set(b"From GPS"),
+            _ => b.set(b"Set by hand"),
         }
         TEXT
     }),
@@ -210,24 +210,11 @@ const ROWS: [(&str, Val<()>); 20] = [
     }),
     // VOX-1: VOX shows here when on.
     ("VOX", |c, b| on_off(b, c.app.set.vox)),
-    // SBAR-18: paused in HF mode; WX-3: US and Canada only.
-    ("Weather alerts", |c, b| {
-        if !c.app.set.wx_region() {
-            b.set(b"Not in region");
-            SUB
-        } else if !c.app.set.same {
-            on_off(b, false)
-        } else if paused(c, b) {
-            AMBER
-        } else {
-            on_off(b, true)
-        }
-    }),
     // Chapter 38: the packet mailbox (no menu number: it is reached from here).
     ("Mailbox", |_, b| on_off(b, false)),
 ];
 
-const GO: [Go; 20] = [
+const GO: [Go; 19] = [
     Go::Open(Dest::Group(8)),
     Go::Open(Dest::Group(9)),
     Go::Open(Dest::Group(8)),
@@ -246,7 +233,6 @@ const GO: [Go; 20] = [
     Go::Later,
     Go::Later,
     Go::Open(Dest::Sub(8, 2)),
-    Go::Open(Dest::Sub(4, 5)),
     Go::Open(Dest::Mailbox),
 ];
 
@@ -302,7 +288,7 @@ mod tests {
     /// The Region row is the one radio-wide setting (setup, MENU 0 9 4), never a copy of its own.
     #[test]
     fn region_row_reads_the_settings() {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         assert_eq!(ROWS[1].0, "Region");
         assert_eq!(region_row(&app).as_bytes(), b"Not set");
         app.settings_mut().set_region(Some(Region::Uk));
@@ -310,10 +296,33 @@ mod tests {
         assert_ne!(region_row(&app).as_bytes(), b"Not set");
     }
 
+    /// FR-5/FR-10: the Clock row's source is the UtcClock's real ownership, never the GPS fix state or a
+    /// manual setting while GPS owns the clock.
+    #[test]
+    fn clock_row_follows_the_utc_clock_source() {
+        use ferrite_core::utc::GpsTimeSample;
+        let mut app = App::new(crate::tests::set());
+        let i = ROWS.iter().position(|r| r.0 == "Clock").expect("a Clock row");
+        let row = |app: &App, gps: GpsState| {
+            let mut b = Buf::<40>::new();
+            let live = LiveAll::default();
+            let dev = Device { gps, clock_min: Some(600), ..Default::default() };
+            (ROWS[i].1)(&Ctx { app, live: &live, dev: &dev, x: &() }, &mut b);
+            b
+        };
+        assert_eq!(row(&app, GpsState::Fix).as_bytes(), b"Not set", "no clock even with a GPS fix");
+        app.set_now(1_000);
+        assert!(app.gps_time_sample(GpsTimeSample { utc_ms: 1_791_383_530_000, tick: app.now_tick() }));
+        assert_eq!(row(&app, GpsState::Searching).as_bytes(), b"From GPS", "ownership, not a current fix");
+        app.set_now(12_000); // >5 s: manual accepted, retains good/fix state unchanged
+        assert_eq!(app.manual_clock_now(1_791_383_600_000), ferrite_core::utc::ManualOutcome::Applied);
+        assert_eq!(row(&app, GpsState::Fix).as_bytes(), b"Set by hand", "manual override never reads as GPS");
+    }
+
     /// SND-12.6: the speaker mic row follows the input task's detect.
     #[test]
     fn speaker_mic_row() {
-        let app = App::new(crate::tests::set(), crate::tests::alert());
+        let app = App::new(crate::tests::set());
         let i = ROWS.iter().position(|r| r.0 == "Speaker mic").expect("a Speaker mic row");
         assert!(matches!(GO[i], Go::Later));
         let row = |on: bool| {
@@ -330,7 +339,7 @@ mod tests {
     /// VOX-1: VOX is off by default; when on, it shows on the Status page.
     #[test]
     fn vox_row() {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         let i = ROWS.iter().position(|r| r.0 == "VOX").expect("a VOX row");
         let row = |app: &App| {
             let mut b = Buf::<40>::new();

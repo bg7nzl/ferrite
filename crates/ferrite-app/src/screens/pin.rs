@@ -112,12 +112,12 @@ impl Pin {
 
     /// What the screen shows, for the UI readback (LINK-19): the heading, how many digits are typed (never the
     /// digits), and the line under them.
-    pub(crate) fn shown(self, app: &App) -> (&'static str, u8, Buf<32>) {
+    pub(crate) fn shown(self, app: &App) -> (crate::text::Txt, u8, Buf<32>) {
         let head = match self.purpose {
-            AGAIN.. => "New PIN again",
-            SET.. => "New PIN",
-            CHANGE | OFF => "Current PIN",
-            _ => "Enter PIN",
+            AGAIN.. => txt!("New PIN again"),
+            SET.. => txt!("New PIN"),
+            CHANGE | OFF => txt!("Current PIN"),
+            _ => txt!("Enter PIN"),
         };
         (head, self.n, self.note(app).0)
     }
@@ -129,7 +129,7 @@ impl Pin {
         if owed == 0 {
             return 0;
         }
-        let gone = if app.pin_wait_at == 0 { 0 } else { (app.now.wrapping_sub(app.pin_wait_at) as i32).max(0) as u32 };
+        let gone = if app.pin_wait_at == 0 { 0 } else { (app.now().wrapping_sub(app.pin_wait_at) as i32).max(0) as u32 };
         owed.saturating_sub(gone).div_ceil(1000) as u16
     }
 
@@ -273,7 +273,7 @@ impl App {
         if s.pin_misses >= TRIES {
             s.pin_misses = 0;
             s.pin_wait = WAIT_S;
-            self.pin_wait_at = self.now.max(1);
+            self.pin_wait_at = self.now().max(1);
             return true;
         }
         false
@@ -297,8 +297,8 @@ impl App {
         if owed == 0 {
             self.pin_wait_at = 0;
         } else if self.pin_wait_at == 0 {
-            self.pin_wait_at = self.now.max(1);
-        } else if self.now.wrapping_sub(self.pin_wait_at) as i32 >= owed as i32 {
+            self.pin_wait_at = self.now().max(1);
+        } else if self.now().wrapping_sub(self.pin_wait_at) as i32 >= owed as i32 {
             (self.set.pin_wait, self.pin_wait_at) = (0, 0);
         }
     }
@@ -386,15 +386,17 @@ impl View for Pin {
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, _: &Cx<impl ChannelStore>) {
         let set = self.new_pin();
-        let (head, t): (&[u8], &[u8]) = match self.purpose {
-            AGAIN.. => (b"New PIN again", b"The same digits once more."),
-            SET.. => (b"New PIN", b"4 to 6 digits."),
-            CHANGE | OFF => (b"Current PIN", b"The PIN set on this radio."),
-            _ => (b"Enter PIN", b"This radio has a PIN."),
+        let (head, t): (crate::text::Txt, crate::text::Txt) = match self.purpose {
+            AGAIN.. => (txt!("New PIN again"), txt!("The same digits once more.")),
+            SET.. => (txt!("New PIN"), txt!("4 to 6 digits.")),
+            CHANGE | OFF => (txt!("Current PIN"), txt!("The PIN set on this radio.")),
+            _ => (txt!("Enter PIN"), txt!("This radio has a PIN.")),
         };
-        if app.dirty(R_TOP, Mix::new().h(&head).get()) {
-            w::field(lcd, 10, 220, 40, 66, 60, head, const { &w::st(&UI_15B, TEXT, BG, Align::Center) });
-            w::field(lcd, 10, 220, 70, 88, 84, t, const { &w::st(&UI_12, SUB, BG, Align::Center) });
+        if app.dirty(R_TOP, Mix::new().n(head.0 as u32).n(t.0 as u32).get()) {
+            let head = crate::text::load(head);
+            let t = crate::text::load(t);
+            w::field(lcd, 10, 220, 40, 66, 60, head.or(b"PIN"), const { &w::st(&UI_15B, TEXT, BG, Align::Center) });
+            w::field(lcd, 10, 220, 70, 88, 84, t.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Center) });
         }
         // Six boxes: a dot per digit typed (PIN-2), the digit itself when setting.
         let n = self.n;

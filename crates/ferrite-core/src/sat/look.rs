@@ -157,6 +157,26 @@ impl Tracker {
         let s = self.g.at(secs)?;
         Ok(self.obs.look(&s, unix))
     }
+
+    /// Where the satellite is at UTC `t_ms`, milliseconds since 1970: for a frame that starts between two whole
+    /// seconds (an FT4 slot's +0.500 s). On a whole second this is exactly [`Tracker::look`] (the same seconds,
+    /// the same propagator time); between them, the fraction of a second joins the propagation time.
+    ///
+    /// The accuracy is the f32 propagator's (SAT-4, no f64 here): the ULP of the f32 minutes since the epoch grows
+    /// with the TLE's age. Within a day or two of the epoch a 1 s difference gives the Doppler rate to about
+    /// ±3 Hz/s (1 day ≈ 0.0073 s, about 0.44 Hz at 60 Hz/s); 10 days ≈ 0.0586 s (≈3.5 Hz, so ±3.5 Hz/s) and
+    /// 30 days ≈ 0.234 s (≈14 Hz, so ±14 Hz/s). A Doppler plan wants a fresh TLE.
+    #[inline(never)]
+    pub fn look_ms(&self, t_ms: u64) -> Result<Look, Error> {
+        let unix = (t_ms / 1000) as u32;
+        // the whole seconds as `look` has them, then the milliseconds after (adding 0.0 leaves `look`'s t bit
+        // for bit on a whole second)
+        let secs = unix.wrapping_sub(self.epoch) as i32;
+        let frac = (t_ms % 1000) as f32 * 1e-3;
+        let t = (secs as f32 - self.g.epoch_ms as f32 * 1e-3 + frac) * (1.0 / 60.0);
+        let s = self.g.propagate(t)?;
+        Ok(self.obs.look(&s, unix))
+    }
 }
 
 /// SAT-18: the bearing on a magnetic compass for a true bearing, with the declination in 0.1° (east positive),

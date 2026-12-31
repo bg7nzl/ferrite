@@ -1,6 +1,6 @@
 //! The chip owner simulator (TX-49.2 to TX-49.5, decision 492): the Radio task's use of its two BK4829s, step for
-//! step as `firmware/src/tasks/radio/` does it (the receive path's tunes and sleeps, SAME, the pager, DTMF
-//! detection, the key-ups of PTT, a beacon, a crossband pass and a satellite uplink, the keyed tones, the unkeys,
+//! step as `firmware/src/tasks/radio/` does it (the receive path's tunes and sleeps, the key-ups of
+//! PTT, a beacon, a crossband pass and a satellite uplink, the keyed tones, the unkeys,
 //! local beeps, Battery Save, the exclusive modes, the bench's FSK test), with the same owner table
 //! ([`ferrite_core::chipown`]) and the real chip recipes ([`crate::chip`]) writing into the register model
 //! ([`ferrite_core::chipown::Regs`]). After every event [`Sim::check`] says whether the invariants hold.
@@ -75,7 +75,7 @@ pub const ALERT_HZ: u16 = 1050;
 /// A tick, ms.
 const TICK: u32 = 10;
 
-/// Home slots; slot C (2) is the one APRS mode and Pager mode hold.
+/// Home slots; slot C (2) is the one APRS mode holds.
 pub const SLOTS: u8 = 3;
 pub const C: u8 = 2;
 /// The slot an exclusive mode's or a key-up's tune stands for (not a home slot).
@@ -132,9 +132,9 @@ pub enum Tone {
 pub enum Ev {
     /// The Radio task's tick.
     Tick,
-    /// The watch hop or the user moves chip `chip` to a home slot (a new frequency, a weather channel or not, set
-    /// up as `kind` says: bit 0 narrow, bit 1 AM, bit 2 a CTCSS tone), or sleeps it.
-    Tune { chip: u8, slot: Option<u8>, wx: bool, kind: u8 },
+    /// The watch hop or the user moves chip `chip` to a home slot (a new frequency, set up as `kind` says: bit 0
+    /// narrow, bit 1 AM, bit 2 a CTCSS tone), or sleeps it.
+    Tune { chip: u8, slot: Option<u8>, kind: u8 },
     /// A slot's squelch open (a carrier) or closed, and its tone matched (CTCSS/DCS, or none set) or not: what the
     /// watch reads for it. Slot `AWAY` stands for an exclusive mode's own receiver (the downlink, the strip, ACARS).
     Signal { slot: u8, open: bool, toned: bool },
@@ -150,10 +150,6 @@ pub enum Ev {
     /// An exclusive mode's own retune (a Doppler step, the strip, the repeater's side): the same mode, a new
     /// frequency.
     ModeStep,
-    Dtmf(bool),
-    Same(bool),
-    /// Pager mode's speed (0: off).
-    Pager(u16),
     /// APRS mode (holds slot C).
     Aprs(bool),
     KeyUp(Key, u8),
@@ -168,10 +164,6 @@ pub enum Ev {
     FskRx(bool),
     /// TERM-43 `fsk tx`: armed for the next PTT.
     FskTx,
-    /// SAME's burst ended (listening again).
-    SameBurst,
-    /// The pager's transmission ended inside a frame (the modem off and on again).
-    PagerOver,
     /// The active slot.
     Active(u8),
 }
@@ -185,8 +177,6 @@ pub enum SimBroken {
     /// SQL-18.10 (decision 494): the model's click: see `chipown::Broken::Click` (reported through `Check`).
     /// SND-11.1: a beep changed a chip's register other than REG_47.
     BeepWrote { chip: u8, reg: u8 },
-    /// DEC-6: DTMF detection kept the chip SAME wants past the tick (its interrupt flags are SAME's).
-    DtmfOnSame { chip: u8 },
     /// The audio out isn't as the rules say after a tick: `what` names the check (WATCH-3, SQL-9, HOME-15, BCR-24,
     /// SND-11, decision 102).
     Audio { what: &'static str, chip: u8 },
@@ -200,8 +190,8 @@ struct FskRun {
     chip: Option<u8>,
 }
 
-/// What a chip is tuned to: a slot and a frequency (a counter: each tune a new one), a weather channel or not.
-type Tuned = Option<(u8, u16, bool)>;
+/// What a chip is tuned to: a slot and a frequency (a counter: each tune a new one).
+type Tuned = Option<(u8, u16)>;
 
 /// The radio.
 #[derive(Clone, Debug)]
@@ -237,18 +227,12 @@ pub struct Sim {
     now: u32,
     excl_freq: u16,
     freq: u16,
-    pub dtmf_on: bool,
-    pub same_on: bool,
-    pub pager_baud: u16,
-    pager_set: u16,
     pub aprs: bool,
     pub keyed: Option<(u8, Key)>,
     pub excl: Option<Excl>,
     pub asleep: bool,
     pub active: u8,
     fsk: Option<FskRun>,
-    /// SAME's chip as its last tick found it (DTMF detection stands aside there).
-    same_chip: Option<u8>,
     /// Counts of what the runs reached, for the tests' coverage checks ([`Reach`]).
     pub reached: [u32; REACH],
 }
@@ -257,17 +241,8 @@ pub struct Sim {
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum Reach {
-    DtmfSetUp,
-    PagerSetUp,
-    SameSetUp,
     FskSetUp,
-    TxTookDtmf,
-    TxTookPager,
-    TxTookSame,
     TxTookFsk,
-    BenchTookDecoder,
-    DecoderWaited,
-    ReleasedAsleep,
     BeepPlayed,
     KeyedTone,
     DeafChecked,
@@ -276,7 +251,7 @@ pub enum Reach {
     /// A home tick with a slot heard.
     Heard,
 }
-pub const REACH: usize = 16;
+pub const REACH: usize = 7;
 
 impl Default for Sim {
     fn default() -> Self {
@@ -311,17 +286,12 @@ impl Sim {
             now: 0,
             excl_freq: 0,
             freq: 0,
-            dtmf_on: true, // 0 4 3's default
-            same_on: true,
-            pager_baud: 0,
-            pager_set: 0,
             aprs: false,
             keyed: None,
             excl: None,
             asleep: false,
             active: 0,
             fsk: None,
-            same_chip: None,
             reached: [0; REACH],
         };
         // power-on: both chips off (`Radio::new` sleeps them until the engines give them a slot); the path's safe
@@ -389,13 +359,9 @@ impl Sim {
         [self.tuned[0].is_some(), self.tuned[1].is_some()]
     }
 
-    /// The slot APRS mode or Pager mode holds (`aprs_slots`).
+    /// The slot APRS mode holds (`aprs_slots`).
     fn held(&self) -> bool {
-        self.aprs || self.pager_baud != 0
-    }
-
-    fn home(&self, n: u8) -> bool {
-        self.tuned[n as usize].is_some_and(|(s, _, _)| s < SLOTS)
+        self.aprs
     }
 
     /// The firmware's `turn_off`: what a step's acts say to turn off, written as `me`.
@@ -407,108 +373,6 @@ impl Sim {
                 _ => {}
             }
         }
-    }
-
-    // ----- the decoders: `same_tick`, `pager_tick`, `dtmf_tick` -----
-
-    /// SAME's chip: the first tuned to a weather channel for a home slot, alerts on.
-    fn same_want(&self) -> Option<u8> {
-        if !self.same_on {
-            return None;
-        }
-        (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _, wx)| s < SLOTS && wx))
-    }
-
-    fn pager_want(&self) -> Option<u8> {
-        if self.pager_baud == 0 {
-            return None;
-        }
-        (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _, _)| s == C))
-    }
-
-    fn dtmf_want(&self) -> [bool; 2] {
-        chipown::dtmf_want(self.dtmf_on, self.held(), [self.home(0), self.home(1)], self.same_chip)
-    }
-
-    fn same_tick(&mut self) {
-        if self.fsk.is_some() {
-            return self.fsk_tick();
-        }
-        let want = self.same_want();
-        self.same_chip = want;
-        let awake = self.awake();
-        let acts = chipown::step(&mut self.own, Use::Same, mask(want), awake);
-        self.offs(Use::Same, acts);
-        let Some(n) = want else { return };
-        match acts[n as usize] {
-            Act::SetUp(_) => {
-                chip::same_arm(&mut self.bk(n, Self::of(Use::Same)));
-                self.reach(Reach::SameSetUp);
-            }
-            Act::Wait => self.reach(Reach::DecoderWaited),
-            _ => {}
-        }
-    }
-
-    fn pager_tick(&mut self) {
-        if self.fsk.is_some() {
-            return;
-        }
-        let want = self.pager_want();
-        if let Some(n) = want.filter(|_| self.pager_baud != self.pager_set) {
-            self.own.again(n, Use::Pager); // a new speed: set up again
-        }
-        let awake = self.awake();
-        let acts = chipown::step(&mut self.own, Use::Pager, mask(want), awake);
-        self.offs(Use::Pager, acts);
-        let Some(n) = want else { return };
-        match acts[n as usize] {
-            Act::SetUp(_) => {
-                self.pager_set = self.pager_baud;
-                let baud = self.pager_baud;
-                chip::pager_arm(&mut self.bk(n, Self::of(Use::Pager)), baud);
-                self.reach(Reach::PagerSetUp);
-            }
-            Act::Keep => {
-                let baud = self.pager_baud;
-                chip::pager_clear(&mut self.bk(n, Self::of(Use::Pager)), baud);
-            }
-            Act::Wait => self.reach(Reach::DecoderWaited),
-            _ => {}
-        }
-    }
-
-    fn dtmf_tick(&mut self) {
-        let want = self.dtmf_want();
-        let awake = self.awake();
-        let acts = chipown::step(&mut self.own, Use::Dtmf, want, awake);
-        self.offs(Use::Dtmf, acts);
-        for n in 0..2u8 {
-            match acts[n as usize] {
-                Act::SetUp(_) => {
-                    self.bk(n, Self::of(Use::Dtmf)).dtmf_rx(true);
-                    self.reach(Reach::DtmfSetUp);
-                }
-                Act::Keep => {
-                    let _ = self.bk(n, Self::of(Use::Dtmf)).interrupts();
-                }
-                Act::Wait => self.reach(Reach::DecoderWaited),
-                _ => {}
-            }
-        }
-    }
-
-    /// DEC-23.1: `pager_park`, each tick of an exclusive mode.
-    fn pager_park(&mut self) {
-        if let Some(n) = self.own.chip_of(Use::Pager) {
-            let awake = self.tuned[n as usize].is_some();
-            if let Some(o) = self.own.release(n, Use::Pager, awake) {
-                chip::own_off(&mut self.bk_releasing(n, Use::Pager), o);
-            } else {
-                self.reach(Reach::ReleasedAsleep);
-            }
-        }
-        self.own.park();
     }
 
     // ----- the bench's FSK test (`fskbench.rs`) -----
@@ -529,25 +393,15 @@ impl Sim {
                 self.fsk_tx_end(n);
             }
         }
-        // SAME and the pager stood aside meanwhile, unread: set up again (`same` reset, `pager_after_fsk`)
-        self.same_chip = None;
-        for u in [Use::Same, Use::Pager] {
-            if let Some(n) = self.own.chip_of(u) {
-                self.own.again(n, u);
-            }
-        }
     }
 
     fn fsk_tick(&mut self) {
         let Some(mut run) = self.fsk.take() else { return };
         if !run.tx {
             let active = self.active;
-            let want = (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _, _)| s == active));
+            let want = (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _)| s == active));
             let awake = self.awake();
-        let acts = chipown::step(&mut self.own, Use::FskBench, mask(want), awake);
-            if acts.iter().any(|a| matches!(a, Act::SetUp(Some(_)))) {
-                self.reach(Reach::BenchTookDecoder);
-            }
+            let acts = chipown::step(&mut self.own, Use::FskBench, mask(want), awake);
             self.offs(Use::FskBench, acts);
             run.chip = want;
             if let Some(n) = want {
@@ -578,8 +432,8 @@ impl Sim {
         }
     }
 
-    /// The receive set-up for chip `n` on `t` (`tune_finish`'s `RxSetup`).
-    fn setup_for(&self, n: u8, t: (u8, u16, bool)) -> RxSetup {
+    /// The receive set-up for chip `n` on `t` (`tune_finish`'s `RxSetup`, a slot and a frequency).
+    fn setup_for(&self, n: u8, t: (u8, u16)) -> RxSetup {
         let kind = if t.0 < SLOTS { self.kind[n as usize] } else { 0 };
         let am = kind & 2 != 0;
         let data = t.0 == C && self.held() && !am;
@@ -633,7 +487,7 @@ impl Sim {
 
     /// The APRS slot's chip (C held) stays awake through Battery Save and a key-up on the other chip (PWR-4).
     fn kept(&self, n: u8) -> bool {
-        self.held() && self.tuned[n as usize].is_some_and(|(s, _, _)| s == C)
+        self.held() && self.tuned[n as usize].is_some_and(|(s, _)| s == C)
     }
 
     // ----- transmit (`transmit`, `xb_key`, `sat_key`, the unkeys) -----
@@ -692,18 +546,12 @@ impl Sim {
         if !core::mem::replace(&mut self.woke[n as usize], true) {
             self.bk(n, Writer::Rx).wake(); // `ldo_on`
         }
-        self.tuned[n as usize] = Some((AWAY, 0, false));
+        self.tuned[n as usize] = Some((AWAY, 0));
         self.rx_set[n as usize] = None; // SQL-18.10: the next receive tune is the full one
         // TX-49.2: the key-up takes the chip; what was there is turned off first
         let off = self.own.take_tx(n);
         if let Some(o) = off {
-            let r = match self.chips[n as usize].0.by(match o {
-                chipown::Off::Dtmf => chipown::Group::Dtmf,
-                chipown::Off::Fsk => chipown::Group::Modem,
-            }) {
-                Writer::Of(Use::Dtmf) => Some(Reach::TxTookDtmf),
-                Writer::Of(Use::Pager) => Some(Reach::TxTookPager),
-                Writer::Of(Use::Same) => Some(Reach::TxTookSame),
+            let r = match self.chips[n as usize].0.by(chipown::Group::Modem) {
                 Writer::Of(Use::FskBench) => Some(Reach::TxTookFsk),
                 _ => None,
             };
@@ -757,16 +605,16 @@ impl Sim {
         let mut bk = self.bk(n, Writer::Of(Use::Tx));
         match t {
             Tone::Burst => {
-                chip::keyed_tone(&mut bk, Some(1750), None, true, false);
+                chip::keyed_tone(&mut bk, Some(1750), None, true);
             }
             Tone::Dtmf => {
-                chip::keyed_tone(&mut bk, None, Some('5'), true, false);
+                chip::keyed_tone(&mut bk, None, Some('5'), true);
             }
             Tone::Mic => {
-                chip::keyed_tone(&mut bk, None, None, true, false);
+                chip::keyed_tone(&mut bk, None, None, true);
             }
             Tone::EndTone => {
-                chip::tones_begin(&mut bk, false);
+                chip::tones_begin(&mut bk);
                 bk.tone_tx(1000);
                 bk.tone_tx(0);
                 bk.tone_tx(1300);
@@ -875,7 +723,7 @@ impl Sim {
     /// The watch's audio pick (a stand-in for `watch::Watcher::turn`'s `out.audio`): an open home slot on a chip,
     /// not muted or off, the active one first.
     fn watch_audio(&self) -> Option<u8> {
-        let ok = |s: u8| self.open[s as usize] && (self.user_mute | self.user_off) & 1 << s == 0 && self.tuned.iter().any(|t| t.is_some_and(|(x, _, _)| x == s));
+        let ok = |s: u8| self.open[s as usize] && (self.user_mute | self.user_off) & 1 << s == 0 && self.tuned.iter().any(|t| t.is_some_and(|(x, _)| x == s));
         if ok(self.active) {
             return Some(self.active);
         }
@@ -885,7 +733,7 @@ impl Sim {
     /// Step 5 of the receive tick and `bcast_audio`: the firmware's own decision (`audioout::home`), each tuned chip's
     /// route, the broadcast's turn, the speaker.
     fn audio(&mut self) {
-        let tuned = self.tuned.map(|t| t.map(|(s, _, _)| s));
+        let tuned = self.tuned.map(|t| t.map(|(s, _)| s));
         let toned = tuned.map(|t| t.is_some_and(|s| self.toned[s as usize % 10]));
         let aprs_arming = (0..2u8).find(|&n| self.held() && tuned[n as usize] == Some(C) && self.open[C as usize]);
         let h = audioout::Home { tuned, toned, watch_audio: self.watch_audio(), hold: None, aprs_arming, monitor: self.monitor, user_mute: self.user_mute, user_off: self.user_off, active: self.active, si_on: self.bcast };
@@ -958,13 +806,13 @@ impl Sim {
     fn oracle(&self) -> Option<u8> {
         let gone = (self.user_mute | self.user_off) & 1 << self.active != 0;
         let s = if self.monitor & 1 << self.active != 0 && !gone { Some(self.active) } else { self.watch_audio().filter(|&s| self.toned[s as usize]) };
-        s.and_then(|s| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(x, _, _)| x == s)))
+        s.and_then(|s| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(x, _)| x == s)))
     }
 
     // ----- the tick -----
 
     /// The tick (`tick`): keyed, the sequencer's backstops; an exclusive mode's tick; Battery Save asleep; else
-    /// home's: SAME, the pager, DTMF detection, then the hop's tune and the receive path, then the audio.
+    /// home's: the hop's tune and the receive path, then the audio.
     fn tick(&mut self) -> Result<(), SimBroken> {
         self.now = self.now.wrapping_add(TICK);
         if self.keyed.is_some() {
@@ -972,7 +820,6 @@ impl Sim {
             return Ok(());
         }
         if let Some(m) = self.excl {
-            self.pager_park();
             if m == Excl::SatList {
                 // `sat_tune` with `SAT_IDLE`: both chips asleep; `sat_tick`: the amp off with no downlink
                 for n in 0..2u8 {
@@ -987,7 +834,7 @@ impl Sim {
             // the mode's own tune (sat downlink, HF, the repeater's sides, the scope), through `tune_chip` too
             for n in 0..2u8 {
                 // the repeater listens on its sides' slots, as home does (`xb_tick`): back home, nothing retunes
-                let want = if m == Excl::Crossband && self.target[n as usize].is_some() { self.target[n as usize] } else { Some((AWAY, self.excl_freq, false)) };
+                let want = if m == Excl::Crossband && self.target[n as usize].is_some() { self.target[n as usize] } else { Some((AWAY, self.excl_freq)) };
                 self.tune(n, want);
             }
             self.select(m.listens().0);
@@ -1004,13 +851,8 @@ impl Sim {
         // TX-49.4: who is free and wanted now, to see they are set up by the end of this tick
         let before = self.wanted();
         let owners = [self.own.owner(0), self.own.owner(1)];
-        self.same_tick();
-        self.pager_tick();
-        self.dtmf_tick();
-        if let Some(n) = self.same_want().filter(|_| self.fsk.is_none()) {
-            if self.own.owner(n) == Use::Dtmf {
-                return Err(SimBroken::DtmfOnSame { chip: n });
-            }
+        if self.fsk.is_some() {
+            self.fsk_tick();
         }
         let after = self.wanted();
         for (who, want) in after {
@@ -1029,7 +871,7 @@ impl Sim {
         for n in 0..2u8 {
             self.tune(n, target[n as usize]);
         }
-        let listen = self.oracle().or_else(|| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _, _)| s == self.active)));
+        let listen = self.oracle().or_else(|| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _)| s == self.active)));
         if let Some(n) = listen {
             self.select(n);
         }
@@ -1044,17 +886,10 @@ impl Sim {
         self.check_audio()
     }
 
-    /// The decoders (and the bench test) that want each chip now and may run (the bench test stands SAME and the
-    /// pager aside meanwhile).
-    fn wanted(&self) -> [(Use, [bool; 2]); 4] {
-        let bench = self.fsk.is_some();
-        let fsk = self.fsk.filter(|r| !r.tx).and_then(|_| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _, _)| s == self.active)));
-        [
-            (Use::Same, if bench { [false; 2] } else { mask(self.same_want()) }),
-            (Use::Pager, if bench { [false; 2] } else { mask(self.pager_want()) }),
-            (Use::Dtmf, chipown::dtmf_want(self.dtmf_on, self.held(), [self.home(0), self.home(1)], if bench { self.same_chip } else { self.same_want() })),
-            (Use::FskBench, mask(fsk)),
-        ]
+    /// The bench test that wants each chip now and may run.
+    fn wanted(&self) -> [(Use, [bool; 2]); 1] {
+        let fsk = self.fsk.filter(|r| !r.tx).and_then(|_| (0..2u8).find(|&n| self.tuned[n as usize].is_some_and(|(s, _)| s == self.active)));
+        [(Use::FskBench, mask(fsk))]
     }
 
     /// The model shows `who`'s set-up on chip `n`.
@@ -1065,11 +900,8 @@ impl Sim {
             r.modem() && r.read(0x58) == mode | 1 && r.read(0x59) & 1 << 12 != 0 && r.read(0x70) & 0x80 != 0 && r.by(chipown::Group::Modem) == Writer::Of(who) && r.by(chipown::Group::Tone) == Writer::Of(who) && r.fresh(chipown::Group::Tone)
         };
         match who {
-            Use::Dtmf => r.dtmf() && r.read(0x70) == chipown::R70_DTMF && r.by(chipown::Group::Tone) == Writer::Of(who) && r.fresh(chipown::Group::Dtmf),
-            Use::Pager => modem(chip::pager_fsk(self.pager_baud).mode),
-            Use::Same => modem(chip::SAME_FSK.mode),
             Use::FskBench => modem(Self::bench_fsk().mode),
-            Use::None | Use::Tx => false,
+            Use::None | Use::Tx | Use::Ftx => false,
         }
     }
 
@@ -1077,10 +909,10 @@ impl Sim {
     pub fn step(&mut self, ev: Ev) -> Result<(), SimBroken> {
         match ev {
             Ev::Tick => self.tick()?,
-            Ev::Tune { chip, slot, wx, kind } => {
+            Ev::Tune { chip, slot, kind } => {
                 self.freq = self.freq.wrapping_add(1) % 1000;
                 let n = chip & 1;
-                self.target[n as usize] = slot.map(|s| (s % SLOTS, self.freq, wx));
+                self.target[n as usize] = slot.map(|s| (s % SLOTS, self.freq));
                 self.kind[n as usize] = kind & 7;
             }
             Ev::Signal { slot, open, toned } => {
@@ -1109,9 +941,6 @@ impl Sim {
                     self.excl_freq = self.excl_freq.wrapping_add(1) % 1000;
                 }
             }
-            Ev::Dtmf(on) => self.dtmf_on = on,
-            Ev::Same(on) => self.same_on = on,
-            Ev::Pager(b) => self.pager_baud = b,
             Ev::Aprs(on) => self.aprs = on,
             Ev::KeyUp(how, n) => self.key_up(how, n & 1),
             Ev::Tone(t) => self.tone(t),
@@ -1157,19 +986,6 @@ impl Sim {
                     self.fsk = Some(FskRun { tx: true, spent: false, sent: false, chip: None });
                 }
             }
-            Ev::SameBurst => {
-                if let Some(n) = self.own.chip_of(Use::Same).filter(|&n| self.own.ready(n)) {
-                    self.own.again(n, Use::Same);
-                }
-            }
-            Ev::PagerOver => {
-                if let Some(n) = self.own.chip_of(Use::Pager).filter(|&n| self.own.ready(n) && self.excl.is_none() && self.fsk.is_none()) {
-                    let baud = self.pager_set;
-                    let mut bk = self.bk(n, Writer::Of(Use::Pager));
-                    bk.fsk_off();
-                    chip::pager_arm(&mut bk, baud);
-                }
-            }
             Ev::Active(s) => {
                 if self.keyed.is_none() && s % SLOTS != self.active {
                     self.active = s % SLOTS;
@@ -1210,7 +1026,7 @@ impl Sim {
 
     /// The decoder set up on chip `n` now (as the model shows it), if any.
     pub fn decoder_on(&self, n: u8) -> Option<Use> {
-        [Use::Dtmf, Use::Pager, Use::Same, Use::FskBench].into_iter().find(|&u| self.own.owner(n) == u && self.own.ready(n) && self.set_up(n, u))
+        [Use::FskBench].into_iter().find(|&u| self.own.owner(n) == u && self.own.ready(n) && self.set_up(n, u))
     }
 }
 
@@ -1223,31 +1039,26 @@ fn mask(n: Option<u8>) -> [bool; 2] {
 pub fn event(b: u8, arg: u8) -> Ev {
     let chip = arg & 1;
     let slot = (arg >> 1) % SLOTS;
-    match b % 40 {
+    match b % 38 {
         0..=8 => Ev::Tick,
-        9..=11 => Ev::Tune { chip, slot: if arg & 6 == 6 { None } else { Some(slot) }, wx: arg & 8 != 0, kind: arg >> 4 },
-        12 => Ev::Dtmf(arg & 1 != 0),
-        13 => Ev::Same(arg & 1 != 0),
-        14 => Ev::Pager([0, 1200, 2400, 0][(arg & 3) as usize]),
-        15 => Ev::Aprs(arg & 2 != 0),
-        16 | 17 => Ev::KeyUp([Key::Ptt, Key::Beacon, Key::Crossband, Key::Satellite][(arg >> 1 & 3) as usize], chip),
-        18 => Ev::Tone([Tone::Burst, Tone::Dtmf, Tone::Mic, Tone::EndTone, Tone::SynthFsk, Tone::FskFrame][(arg as usize >> 1) % 6]),
-        19 | 20 => Ev::Unkey,
-        21 => Ev::Beep(arg & 1 != 0),
-        22 => Ev::Sleep,
-        23 => Ev::Wake,
-        24 => Ev::Mode([None, Some(Excl::Hf), Some(Excl::Satellite), Some(Excl::Crossband), Some(Excl::Scope), Some(Excl::Acars), Some(Excl::Counter), Some(Excl::ToneSearch), Some(Excl::SatList), None][(arg % 10) as usize]),
-        25 => Ev::FskRx(arg & 1 != 0),
-        26 => Ev::FskTx,
-        27 => Ev::SameBurst,
-        28 => Ev::PagerOver,
-        29 => Ev::Active(arg),
-        30..=33 => Ev::Signal { slot: if arg & 0x80 != 0 { AWAY } else { slot }, open: arg & 8 != 0, toned: arg & 0x30 != 0 },
-        34 => Ev::Monitor(arg & 1 != 0),
-        35 => Ev::Mute { slot, on: arg & 8 != 0 },
-        36 => Ev::Off { slot, on: arg & 8 != 0 && arg & 0x30 == 0 },
-        37 => Ev::Bcast(arg & 1 != 0),
-        38 => Ev::ModeStep,
+        9..=11 => Ev::Tune { chip, slot: if arg & 6 == 6 { None } else { Some(slot) }, kind: arg >> 4 },
+        12 => Ev::Aprs(arg & 2 != 0),
+        13 | 14 => Ev::KeyUp([Key::Ptt, Key::Beacon, Key::Crossband, Key::Satellite][(arg >> 1 & 3) as usize], chip),
+        15 => Ev::Tone([Tone::Burst, Tone::Dtmf, Tone::Mic, Tone::EndTone, Tone::SynthFsk, Tone::FskFrame][(arg as usize >> 1) % 6]),
+        16 | 17 => Ev::Unkey,
+        18 => Ev::Beep(arg & 1 != 0),
+        19 => Ev::Sleep,
+        20 => Ev::Wake,
+        21 => Ev::Mode([None, Some(Excl::Hf), Some(Excl::Satellite), Some(Excl::Crossband), Some(Excl::Scope), Some(Excl::Acars), Some(Excl::Counter), Some(Excl::ToneSearch), Some(Excl::SatList), None][(arg % 10) as usize]),
+        22 => Ev::FskRx(arg & 1 != 0),
+        23 => Ev::FskTx,
+        24 => Ev::Active(arg),
+        25..=28 => Ev::Signal { slot: if arg & 0x80 != 0 { AWAY } else { slot }, open: arg & 8 != 0, toned: arg & 0x30 != 0 },
+        29 => Ev::Monitor(arg & 1 != 0),
+        30 => Ev::Mute { slot, on: arg & 8 != 0 },
+        31 => Ev::Off { slot, on: arg & 8 != 0 && arg & 0x30 == 0 },
+        32 => Ev::Bcast(arg & 1 != 0),
+        33 => Ev::ModeStep,
         _ => Ev::Volume(arg),
     }
 }
@@ -1342,7 +1153,7 @@ impl Hw for SimHw<'_> {
     async fn end_tone(&mut self) {
         if let Some(n) = self.tx {
             let mut bk = self.bk(n);
-            chip::tones_begin(&mut bk, false);
+            chip::tones_begin(&mut bk);
             bk.tone_tx(1000);
             bk.tone_tx(1300);
             chip::tones_end(&mut bk);

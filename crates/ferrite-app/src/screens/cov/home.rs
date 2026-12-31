@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::aprs::{AprsCfg, APRS_SLOT};
+use crate::data::Data;
 use ferrite_core::freq::mhz;
 use ferrite_core::msg::ModeLive;
 
@@ -161,7 +162,7 @@ fn aprs_card_large_rows() {
     t.app.set.kiss_port = 0;
     t.app.set_aprs_mode(true);
     t.app.set_aprs(AprsCfg { beacon: 5, ..*t.app.aprs_cfg() });
-    t.s.aprs_tick(10, true, true);
+    t.s.aprs_tick(10, true, true, t.app.beacon_fix(t.s.fix()));
     t.wait(100);
     t.shows("Beacon in");
 }
@@ -593,7 +594,7 @@ fn meter_peak_across_the_clock_wrap() {
     for (dt, held) in [(100u32, 17), (1_000, 17), (1_900, 17), (2_000, 0), (5_000, 0)] {
         let now = at.wrapping_add(dt);
         t.app.meter_peak_tick(now, &t.live);
-        t.app.now = now;
+        t.app.set_now(now);
         assert_eq!(t.app.meter_peak(a, &t.live, 8), held, "{dt} ms after a peak at {at}");
     }
 }

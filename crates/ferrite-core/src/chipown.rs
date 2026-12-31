@@ -1,12 +1,12 @@
 //! One owner for each BK4829 (TX-49.2 to TX-49.5, decision 492): who has a chip's tone register (REG_70), its FSK
-//! modem (REG_58-5F, with DTMF detection's REG_24) and its mode (REG_30) now. Transmit, the bench's FSK test and three
-//! decoders (DTMF detection, DEC-6; the pager, DEC-23; SAME, DEC-19) share them; before this table each kept its own
-//! idea of whether it was set up, and a path that took a chip had to tell every other user (TX-49, TX-49.1, #337).
+//! modem (REG_58-5F) and its mode (REG_30) now. Transmit and the bench's FSK test share them; before this table
+//! each kept its own idea of whether it was set up, and a path that took a chip had to tell
+//! every other user (TX-49, TX-49.1, #337).
 //!
 //! - A user claims a chip before writing its set-up there ([`Owners::claim`]). Taking it from another user, the
 //!   claim says what to turn off first ([`Off`]); the claimer writes that, then its own set-up.
-//! - Priority ([`Use::rank`]): transmit takes a chip from anyone, at every key-up; the bench's FSK test from a
-//!   decoder; between decoders the first to claim keeps it.
+//! - Priority ([`Use::rank`]): transmit takes a chip from anyone, at every key-up; the bench's FSK test from
+//!   FT8.
 //! - A decoder has no "armed" flag: it is set up while it owns the chip and the table says it is ready. The receive
 //!   path's retune or wake ([`Owners::retuned`]) and the decoder's own end of a frame ([`Owners::again`]) make it
 //!   set up again on its next tick.
@@ -26,26 +26,21 @@
 pub enum Use {
     #[default]
     None,
-    /// DTMF detection (DEC-6): REG_70 0xC5C5, REG_24, the DTMF interrupt.
-    Dtmf,
-    /// POCSAG through the modem (DEC-23).
-    Pager,
-    /// The SAME weather alerts through the modem (DEC-19).
-    Same,
     /// The bench's FSK modem test receiving (TERM-43); its `fsk tx` sends under transmit's claim.
     FskBench,
     /// A key-up (PTT, a beacon, a crossband pass, a satellite uplink), with its own tones.
     Tx,
+    /// FT8 Zero-IF receive. Holds the chip so a modem decoder does not rewrite REG_30 or REG_73.
+    /// No modem of its own: leaving calls `zif_off`.
+    Ftx,
 }
 
 /// Every user, for tests.
-pub const USES: [Use; 6] = [Use::None, Use::Dtmf, Use::Pager, Use::Same, Use::FskBench, Use::Tx];
+pub const USES: [Use; 4] = [Use::None, Use::FskBench, Use::Tx, Use::Ftx];
 
-/// What turns a user's set-up off: DTMF detection's off (`Bk4829::dtmf_rx(false)`), or the modem's
-/// (`Bk4829::fsk_off`: REG_70 then REG_58 to 0).
+/// What turns a user's set-up off: the modem's (`Bk4829::fsk_off`: REG_70 then REG_58 to 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Off {
-    Dtmf,
     Fsk,
 }
 
@@ -55,7 +50,7 @@ impl Use {
     pub const fn rank(self) -> u8 {
         match self {
             Use::None => 0,
-            Use::Dtmf | Use::Pager | Use::Same => 1,
+            Use::Ftx => 1,
             Use::FskBench => 2,
             Use::Tx => 3,
         }
@@ -65,14 +60,9 @@ impl Use {
     /// from it, and its unkey ends its own ([`Owners::release_tx`]).
     pub const fn off(self) -> Option<Off> {
         match self {
-            Use::Dtmf => Some(Off::Dtmf),
-            Use::Pager | Use::Same | Use::FskBench => Some(Off::Fsk),
-            Use::None | Use::Tx => None,
+            Use::FskBench => Some(Off::Fsk),
+            Use::None | Use::Tx | Use::Ftx => None,
         }
-    }
-
-    pub const fn decoder(self) -> bool {
-        matches!(self, Use::Dtmf | Use::Pager | Use::Same)
     }
 }
 
@@ -121,7 +111,7 @@ impl Owners {
         if self.owner(n) == Use::Tx { Mode::Tx } else { Mode::Rx }
     }
 
-    /// The chip `me` owns, the lower first (a decoder owns at most one, but for DTMF detection).
+    /// The chip `me` owns, the lower first (a decoder owns at most one).
     pub fn chip_of(&self, me: Use) -> Option<u8> {
         (0..2u8).find(|&n| me != Use::None && self.owner(n) == me)
     }
@@ -198,20 +188,11 @@ impl Owners {
         }
     }
 
-    /// `me` sets its own set-up up again on its next tick (SAME after a burst, the pager at a new speed).
+    /// `me` sets its own set-up up again on its next tick.
     pub fn again(&mut self, n: u8, me: Use) {
         let i = n as usize & 1;
         if self.who[i] == me {
             self.ready[i] = false;
-        }
-    }
-
-    /// DEC-23.1: an exclusive mode has the chips: the decoders set up again when home is back.
-    pub fn park(&mut self) {
-        for i in 0..2 {
-            if self.who[i].decoder() {
-                self.ready[i] = false;
-            }
         }
     }
 }
@@ -265,14 +246,6 @@ pub fn step(own: &mut Owners, me: Use, want: [bool; 2], awake: [bool; 2]) -> [Ac
     acts
 }
 
-/// DEC-6: the chips DTMF detection wants: on (0 4 3), no APRS slot held (DEC-6.3: the packet tones; Pager mode holds
-/// slot C the same way), the chip receiving for a home slot (`home`), and not the chip SAME wants (its interrupt
-/// flags are SAME's, DEC-19).
-pub fn dtmf_want(on: bool, held: bool, home: [bool; 2], same: Option<u8>) -> [bool; 2] {
-    let w = |n: u8| on && !held && home[n as usize] && same != Some(n);
-    [w(0), w(1)]
-}
-
 /// Who wrote a register group last, in [`Regs`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Writer {
@@ -304,8 +277,6 @@ pub const R30_AF_ONLY: u16 = 0x0200;
 pub const R30_TX_MIC: u16 = 0xC1FE;
 pub const R30_TX_TONES: u16 = 0xC3FA;
 pub const R30_BEEP: u16 = 0x0302;
-/// REG_70 with DTMF detection on: both generators on at 0x45 (stock's).
-pub const R70_DTMF: u16 = 0xC5C5;
 /// REG_30 bit 9: the AF DAC (decision 494: clearing it clicks in the shared amplifier).
 pub const R30_AF_DAC: u16 = 1 << 9;
 
@@ -319,8 +290,6 @@ pub enum Group {
     Tone,
     /// REG_58-5F: the FSK modem.
     Modem,
-    /// REG_09, REG_24: DTMF detection.
-    Dtmf,
 }
 
 impl Group {
@@ -329,7 +298,6 @@ impl Group {
             0x30 => Some(Group::Mode),
             0x70..=0x72 => Some(Group::Tone),
             0x58..=0x5F => Some(Group::Modem),
-            0x09 | 0x24 => Some(Group::Dtmf),
             _ => None,
         }
     }
@@ -345,13 +313,13 @@ pub struct Foul {
 }
 
 /// A model of one BK4829's registers that the table governs: a register file fed every write a chip recipe makes,
-/// read as the chip would be left (mode, generators, modem, DTMF detection), with each group's last writer. The
+/// read as the chip would be left (mode, generators, modem), with each group's last writer. The
 /// caller says who is writing ([`Regs::writer`]) and who owns the chip ([`Regs::owner`]); a write to a group the
 /// writer doesn't hold is kept in [`Regs::foul`] (the first one).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Regs {
     pub r: [u16; 128],
-    pub by: [Writer; 4],
+    pub by: [Writer; 3],
     pub writer: Writer,
     pub owner: Use,
     pub foul: Option<Foul>,
@@ -361,7 +329,7 @@ pub struct Regs {
     /// stale: the firmware sets a decoder up again after every retune or wake ([`Owners::retuned`]).
     pub rx_starts: u32,
     /// Each group's [`Regs::rx_starts`] at its last write.
-    pub at: [u32; 4],
+    pub at: [u32; 3],
     /// SQL-18.10 (decision 494): the receive path holds this chip's audio open for the writes now being made (its
     /// caller sets it at the start of a receive retune, from [`Regs::audio_open`]): none may clear REG_30 bit 9.
     pub guard: bool,
@@ -379,11 +347,11 @@ impl Default for Regs {
 
 impl Regs {
     pub const fn new() -> Self {
-        Regs { r: [0; 128], by: [Writer::Reset; 4], writer: Writer::Rx, owner: Use::None, foul: None, writes: 0, rx_starts: 0, at: [0; 4], guard: false, click: None, dac_offs: 0 }
+        Regs { r: [0; 128], by: [Writer::Reset; 3], writer: Writer::Rx, owner: Use::None, foul: None, writes: 0, rx_starts: 0, at: [0; 3], guard: false, click: None, dac_offs: 0 }
     }
 
-    /// Who may write `g` now: REG_30 the mode's holder ([`Owners::mode`]); the tone generators, the modem and
-    /// DTMF detection only the owner.
+    /// Who may write `g` now: REG_30 the mode's holder ([`Owners::mode`]); the tone generators and the modem
+    /// only the owner.
     pub fn may(&self, g: Group) -> bool {
         match (g, self.writer) {
             (Group::Mode, Writer::Rx) => self.owner != Use::Tx,
@@ -471,18 +439,12 @@ impl Regs {
         self.r[0x58] & 1 != 0
     }
 
-    /// DTMF detection on (REG_24 bit 5).
-    pub fn dtmf(&self) -> bool {
-        self.r[0x24] & 0x20 != 0
-    }
-
     /// Whose set-ups the chip holds now, from the values and their writers: a generator on (its writer), the modem
-    /// on (its writer), DTMF detection on (its writer).
-    pub fn holders(&self) -> [Option<Writer>; 3] {
+    /// on (its writer).
+    pub fn holders(&self) -> [Option<Writer>; 2] {
         [
             self.tones().then_some(self.by(Group::Tone)),
             self.modem().then_some(self.by(Group::Modem)),
-            self.dtmf().then_some(self.by(Group::Dtmf)),
         ]
     }
 }
@@ -490,7 +452,7 @@ impl Regs {
 /// A broken invariant, named for its rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Broken {
-    /// TX-49.5: keyed, a set-up that isn't transmit's is on the keyed chip (a decoder's tone, modem or detector).
+    /// TX-49.5: keyed, a set-up that isn't transmit's is on the keyed chip (a decoder's tone or modem).
     ToneUnderVoice { chip: u8 },
     /// TX-49.2: keyed, the keyed chip isn't transmit's in the table.
     KeyedNotTx { chip: u8 },
@@ -522,7 +484,7 @@ pub fn check(own: &Owners, regs: &[Regs; 2], keyed: Option<u8>) -> Result<(), Br
             if owner != Use::Tx {
                 return Err(Broken::KeyedNotTx { chip: n });
             }
-            if r.dtmf() || r.holders().iter().flatten().any(|&w| w != Writer::Of(Use::Tx)) {
+            if r.holders().iter().flatten().any(|&w| w != Writer::Of(Use::Tx)) {
                 return Err(Broken::ToneUnderVoice { chip: n });
             }
         } else if owner == Use::Tx || r.transmitting() {

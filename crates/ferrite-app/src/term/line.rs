@@ -23,9 +23,10 @@ impl Term {
             if out.room() < 160 {
                 return;
             }
-            out.put(b"\x1b[0m\r\nFerrite ");
+            out.put(b"\x1b[0m\r\nCementite ");
             out.put(version());
-            out.put(" terminal: type a command and Enter (help lists them); Ctrl-C leaves.\r\n".as_bytes());
+            out.put(crate::text::load(txt!(" terminal: type a command and Enter (help lists them); Ctrl-C leaves.")).as_bytes());
+            out.put(b"\r\n");
             self.clear = false;
         }
         if self.dirty == 0 || out.room() < ROW_MAX {

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::vec::Vec;
 
 fn new_app() -> App {
-    let mut app = App::new(crate::tests::set(), crate::tests::alert());
+    let mut app = App::new(crate::tests::set());
     while app.pop_cmd().is_some() {}
     app
 }
@@ -44,7 +44,7 @@ const LINES: &[&str] = &[
     "ch 12 pos none", "ch 12 pos=-33.8688197,151.2092955", "ch 12 power high", "ch 12 tone=D023I", "ch 300 delete", "ch 310 offset=+5",
     "ch 330 priority", "ch 330 skip off", "ch 999 rx=145.495 name=\"Fuzz\" tx=146.52", "get 0 5 1", "get 0 5 5 7", "get 0 6 9", "get", "gps",
     "help", "?", "quick 1", "quick 3 factory", "set 0 1 1 off", "set 0 2 6 1 200 kHz", "set 0 4 2 2 439.9875", "set 0 4 2 3 none",
-    "set 0 5 4 145.495", "set 0 5 5 7 en route", "set 0 5 9 2 WIDE1-1,WIDE2-1,WIDE3-1", "set 0 6 9 45.4215,-75.6972", "set 0 6 9 FN31",
+    "set 0 5 4 1 145.495", "set 0 5 5 7 en route", "set 0 5 4 3 WIDE1-1,WIDE2-1,WIDE3-1", "set 0 6 9 45.4215,-75.6972", "set 0 6 9 FN31",
     "set 0 7 1 night red", "set 0 7 4 1 10 s", "set 0 8 8 5 On", "set 0 9 5 software", "slot", "slot 1", "ui", "ui keys", "ui status",
     "ui radio", "key MENU short", "key 5 long", "key ptt down", "knob 3", "knob -128", "xb", "zone 1 name=\"Air\" dwell=radio pri=none",
     "preset 1", "home", "dump", "sat", "sat add", "sat del 1", "clear", "bk settle", "mem 20000000 100", "gpio", "lcd bl 30",

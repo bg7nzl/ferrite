@@ -29,4 +29,6 @@ jobs:
           BIN=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin
           ELF=target/thumbv7em-none-eabihf/release/ferrite
           $BIN/llvm-size $ELF | tee -a $GITHUB_STEP_SUMMARY
-          ! $BIN/llvm-nm $ELF | grep -q 'core..fmt'
+          # `4core3fmt` is core::fmt in both the v0 and the legacy mangling (length-prefixed).
+          # `core..fmt` never matched it, so this guard passed with core::fmt in the image.
+          ! $BIN/llvm-nm $ELF | grep -qE '4core3fmt|core::fmt'

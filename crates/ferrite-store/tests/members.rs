@@ -4,7 +4,6 @@
 
 use ferrite_app::chan::{channel, ChanWrite, Channel, ChannelStore, ZoneId, MAX_CHANNELS, NO_ZONE, ZONE_CAP};
 use ferrite_app::data::{Data, NoData, Op, ZoneCfg};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
@@ -28,8 +27,7 @@ impl Rng {
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn ch(num: u16, zone: ZoneId) -> Channel {

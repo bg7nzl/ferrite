@@ -75,7 +75,7 @@ fn the_lock_names_its_check() {
     for (cal, text) in [
         (CalState::Blank, "the calibration is blank."),
         (CalState::Invalid, "a calibration value failed its check (Passed)."),
-        (CalState::CrcMismatch, "the calibration changed since Ferrite first read it."),
+        (CalState::CrcMismatch, "the calibration changed since Cementite first read it."),
     ] {
         t.dev.selftest.cal = cal;
         t.app.screen = Screen::Home;
@@ -365,7 +365,7 @@ fn emergency_prompt_counts_down() {
 fn aprs_frequency_prompt() {
     let mut t = T::ready();
     t.app.screen = Screen::Emergency(Emergency { slot: 0, aprs: true });
-    t.app.radio.t0 = t.app.now.wrapping_add(tx::EMERGENCY_MS);
+    t.app.radio.t0 = t.app.now().wrapping_add(tx::EMERGENCY_MS);
     t.draw();
     assert_eq!(t.name(), "APRS frequency");
     t.reads("title=\"APRS\"");

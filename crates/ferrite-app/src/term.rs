@@ -14,13 +14,17 @@
 //! streams lines and then waits for Enter. Not yet: marking or colour (TERM-14, 18).
 
 use crate::chan::ChannelStore;
+#[cfg(any(feature = "line-cmds", all(test, feature = "vt100")))]
 pub(crate) use crate::chfield::parse_mhz;
 use crate::settings::CABLE_PORTS;
 use crate::App;
+#[cfg(any(feature = "vt100", feature = "line-cmds"))]
 use ferrite_core::freq::Freq10;
 use ferrite_core::msg::{Device, LiveAll};
 use ferrite_core::VERSION;
-use ferrite_ui::text::{Buf, Zero};
+use ferrite_ui::text::Buf;
+#[cfg(any(feature = "vt100", feature = "line-cmds"))]
+use ferrite_ui::text::Zero;
 
 /// Text from a template (in slow flash) and its arguments into a buffer, through the terminal's one formatter
 /// ([`cmd::fmt_into`]): no `uwrite!` expansion per call site.
@@ -33,9 +37,16 @@ macro_rules! put {
         use $crate::term::cmd::Fmt as _;
         $o.fill($t, &[$($crate::term::cmd::Arg::from($a)),+])
     }};
+    // A template from the text pack (UPD-22): read when it is filled.
+    ($o:expr, $t:expr, $($a:expr),+ $(,)?) => {{
+        use $crate::term::cmd::Fmt as _;
+        let t = $crate::text::load($t);
+        $o.fill(t.as_str(), &[$($crate::term::cmd::Arg::from($a)),+])
+    }};
 }
 
 pub mod cmd;
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 pub mod debug;
 #[cfg(feature = "vt100")]
 mod pages;
@@ -128,6 +139,7 @@ enum Seq {
 }
 
 /// The console (several lines of answer: a dump, a load, help) instead of the pages.
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Con {
     Off,
@@ -141,6 +153,7 @@ enum Con {
     Done,
 }
 
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Body {
     List(cmd::List, u16),
@@ -151,6 +164,7 @@ enum Body {
     Debug(debug::Job),
 }
 
+#[cfg(any(feature = "vt100", feature = "line-cmds", feature = "bench"))]
 fn cmd_trim(s: &[u8]) -> &[u8] {
     let a = s.iter().position(|c| *c != b' ').unwrap_or(s.len());
     let b = s.iter().rposition(|c| *c != b' ').map_or(a, |k| k + 1);
@@ -182,12 +196,17 @@ pub struct Term {
     /// A whole line waits in the buffer for the next poll to run it (after the store has caught up).
     pending: bool,
     /// `sat add` (SAT-3): the load's lines are a TLE or OMM CSV, and what the paste holds between them.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     sat: Option<cmd::SatPaste>,
     /// A load's line was longer than the buffer; the line before was ended by CR (its LF is no new line).
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     long: bool,
     /// TERM-13.1: bytes of this load line were lost on the way ([`ferrite_core::link::LOST`]): it is refused.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     lost: bool,
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     cr: bool,
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     con: Con,
     cols: u8,
     rows: u8,
@@ -238,10 +257,15 @@ impl Term {
             clast: 0,
             cmd: false,
             pending: false,
+            #[cfg(any(feature = "line-cmds", feature = "bench"))]
             sat: None,
+            #[cfg(any(feature = "line-cmds", feature = "bench"))]
             long: false,
+            #[cfg(any(feature = "line-cmds", feature = "bench"))]
             lost: false,
+            #[cfg(any(feature = "line-cmds", feature = "bench"))]
             cr: false,
+            #[cfg(any(feature = "line-cmds", feature = "bench"))]
             con: Con::Off,
             cols: MIN_COLS,
             rows: MIN_ROWS,
@@ -287,7 +311,30 @@ impl Term {
     /// Rows are still waiting for room in the sink, a line waits to run, or the console is streaming: poll
     /// again soon.
     pub fn busy(&self) -> bool {
-        self.page != Page::Off && (self.dirty != 0 || self.clear || self.bye || self.pending || self.bulk_on() || matches!(self.con, Con::Start(_) | Con::Run(_)))
+        self.page != Page::Off && (self.dirty != 0 || self.clear || self.bye || self.pending || self.bulk_on() || self.streaming())
+    }
+
+    /// The console is streaming its answer (a dump, a load, help): poll again soon.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
+    fn streaming(&self) -> bool {
+        matches!(self.con, Con::Start(_) | Con::Run(_))
+    }
+
+    #[cfg(not(any(feature = "line-cmds", feature = "bench")))]
+    fn streaming(&self) -> bool {
+        false
+    }
+
+    /// The console is not open: the pages' clear runs only when it is off (nothing runs a console in a build
+    /// without the line commands).
+    #[cfg(all(feature = "vt100", any(feature = "line-cmds", feature = "bench")))]
+    fn con_off(&self) -> bool {
+        self.con == Con::Off
+    }
+
+    #[cfg(all(feature = "vt100", not(any(feature = "line-cmds", feature = "bench"))))]
+    fn con_off(&self) -> bool {
+        true
     }
 
     /// It takes another byte now. False while a whole line waits to run (a load waits for the store between
@@ -335,10 +382,10 @@ impl Term {
                         self.redraw();
                         return;
                     }
-                    crate::screens::pin::RemotePin::Wrong => self.say("Wrong PIN".as_bytes(), true),
+                    crate::screens::pin::RemotePin::Wrong => self.say(crate::text::load(txt!("Wrong PIN")).as_bytes(), true),
                     crate::screens::pin::RemotePin::Wait(w) => {
                         let mut b = Buf::<40>::new();
-                        put!(b, "Too many tries: wait {} s", w);
+                        put!(b, txt!("Too many tries: wait {} s"), w);
                         self.say(b.as_bytes(), true);
                     }
                 }
@@ -418,6 +465,7 @@ impl Term {
         if self.pin_gate() {
             return self.pin_byte(app, b);
         }
+        #[cfg(any(feature = "line-cmds", feature = "bench"))]
         if let Con::Run(Body::Load { .. }) = self.con {
             return self.load_byte(b);
         }
@@ -503,6 +551,7 @@ impl Term {
     }
 
     /// A byte of a load (TERM-13): lines, not keys. Ctrl-C stops, Ctrl-D or a line `end` finishes.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     fn load_byte(&mut self, b: u8) {
         let Con::Run(Body::Load { line, ok, bad, .. }) = self.con else { return };
         let end = |t: &mut Term, how: u8| t.con = Con::Run(Body::Load { line, ok, bad, end: how });
@@ -533,6 +582,7 @@ impl Term {
     }
 
     /// Keys on the console: Enter or Esc leaves it when it is done; Esc or Ctrl-C stops a list or dump.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     fn con_key(&mut self, k: K) {
         match (self.con, k) {
             (Con::Done, K::Enter | K::Esc | K::CtrlC) => {
@@ -570,6 +620,7 @@ impl Term {
 
     fn key<S: ChannelStore>(&mut self, app: &mut App, k: K, store: &S, dev: &Device, live: &LiveAll) {
         self.all_dirty();
+        #[cfg(any(feature = "line-cmds", feature = "bench"))]
         if self.con != Con::Off {
             return self.con_key(k);
         }
@@ -598,6 +649,7 @@ impl Term {
 
     /// A debug command's next request for the firmware (TERM-21), once: memory is read by the caller, the
     /// BK4829 and SI4732 requests go to the Radio task. Answer with [`Term::debug_answer`].
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     pub fn debug_req(&mut self) -> Option<ferrite_core::msg::DebugReq> {
         match &mut self.con {
             Con::Run(Body::Debug(j)) => j.request(self.now),
@@ -606,6 +658,7 @@ impl Term {
     }
 
     /// The firmware's answer to the last [`Term::debug_req`]; ignored once the command has been stopped.
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     pub fn debug_answer(&mut self, a: ferrite_core::msg::DebugAns) {
         if let Con::Run(Body::Debug(j)) = &mut self.con {
             j.answer(a);
@@ -628,7 +681,10 @@ impl Term {
                 return;
             }
             out.put(b"\x1b[0m\x1b[2J\x1b[H");
-            out.put("Ferrite terminal closed. Press Enter to open it again.\r\n".as_bytes());
+            // Keep the literal in MCU flash: Console's `is_our_image` and flash.py know a Cementite image by
+            // "Cementite terminal" in the image alone (the text pack is not part of the .btf); do not move it
+            // into the pack. mkbtf.sh checks the packed image for it.
+            out.put("Cementite terminal closed. Press Enter to open it again.\r\n".as_bytes());
             *self = Term { cols: self.cols, rows: self.rows, ..Term::new() };
             return;
         }
@@ -655,6 +711,7 @@ impl Term {
             self.pending = false;
             self.exec(app, store, dev, out);
         }
+        #[cfg(any(feature = "line-cmds", feature = "bench"))]
         if self.con != Con::Off {
             return self.console(app, store, dev, live, out);
         }
@@ -669,37 +726,41 @@ impl Term {
     /// Runs the line in the buffer: a typed command, or a load's next line (its result and the count go out).
     fn exec<S: ChannelStore>(&mut self, app: &mut App, store: &S, dev: &Device, out: &mut impl Sink) {
         let n = self.clen as usize;
-        self.clen = if self.con == Con::Off { self.clen } else { 0 };
-        if let Con::Run(Body::Load { mut line, mut ok, mut bad, end }) = self.con {
-            line += 1;
-            let r = if core::mem::take(&mut self.lost) {
-                self.long = false;
-                Err(cmd::Msg::from("bytes lost on the way: send slower (XON/XOFF, or a delay per line)".as_bytes()))
-            } else if core::mem::take(&mut self.long) {
-                Err(cmd::Msg::from("too long: 255 characters at most".as_bytes()))
-            } else if let Some(p) = self.sat.as_mut() {
-                cmd::sat_line(store, p, &self.cbuf[..n])
-            } else {
-                cmd::run(app, store, dev, &self.cbuf[..n], true)
-            };
-            match r {
-                Ok(cmd::Done::Nothing) => {}
-                Ok(_) => ok += 1,
-                Err(m) => {
-                    bad += 1;
-                    let mut l = cmd::Line::new();
-                    put!(l, "\r\x1b[K  line {}: ", line);
-                    l.push(m.as_bytes());
-                    out.put(l.as_bytes());
-                    out.put(b"\r\n");
+        #[cfg(any(feature = "line-cmds", feature = "bench"))]
+        {
+            self.clen = if self.con == Con::Off { self.clen } else { 0 };
+            if let Con::Run(Body::Load { mut line, mut ok, mut bad, end }) = self.con {
+                line += 1;
+                let r = if core::mem::take(&mut self.lost) {
+                    self.long = false;
+                    Err(cmd::Msg::from("bytes lost on the way: send slower (XON/XOFF, or a delay per line)".as_bytes()))
+                } else if core::mem::take(&mut self.long) {
+                    Err(cmd::Msg::from("too long: 255 characters at most".as_bytes()))
+                } else if let Some(p) = self.sat.as_mut() {
+                    cmd::sat_line(store, p, &self.cbuf[..n])
+                } else {
+                    cmd::run(app, store, dev, &self.cbuf[..n], true)
+                };
+                match r {
+                    Ok(cmd::Done::Nothing) => {}
+                    Ok(_) => ok += 1,
+                    Err(m) => {
+                        bad += 1;
+                        let mut l = cmd::Line::new();
+                        put!(l, "\r\x1b[K  line {}: ", line);
+                        l.push(m.as_bytes());
+                        out.put(l.as_bytes());
+                        out.put(b"\r\n");
+                    }
                 }
+                self.con = Con::Run(Body::Load { line, ok, bad, end });
+                let mut l = Buf::<64>::new();
+                put!(l, "\r\x1b[K  {} lines read: {} applied, {} refused", line, ok, bad);
+                out.put(l.as_bytes());
+                return;
             }
-            self.con = Con::Run(Body::Load { line, ok, bad, end });
-            let mut l = Buf::<64>::new();
-            put!(l, "\r\x1b[K  {} lines read: {} applied, {} refused", line, ok, bad);
-            out.put(l.as_bytes());
-            return;
         }
+        #[cfg(any(feature = "line-cmds", feature = "bench"))]
         let (m, warn) = match cmd::run(app, store, dev, &self.cbuf[..n], false) {
             Ok(cmd::Done::Nothing) => return,
             Ok(cmd::Done::Said(m)) => (m, false),
@@ -713,6 +774,11 @@ impl Term {
                 return self.con = Con::Start(Body::Load { line: 0, ok: 0, bad: 0, end: 0 });
             }
             Err(m) => (m, true),
+        };
+        #[cfg(not(any(feature = "line-cmds", feature = "bench")))]
+        let (m, warn) = {
+            let Err(m) = cmd::run(app, store, dev, &self.cbuf[..n], false) else { return };
+            (m, true)
         };
         if self.vt {
             #[cfg(feature = "vt100")]
@@ -730,6 +796,7 @@ impl Term {
     }
 
     /// The console: a clear screen, then lines while the sink has room; then "Enter returns".
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     fn console<S: ChannelStore>(&mut self, app: &App, store: &S, dev: &Device, live: &LiveAll, out: &mut impl Sink) {
         const LINE_ROOM: usize = 300;
         match self.con {
@@ -793,6 +860,7 @@ impl Term {
         }
     }
 
+    #[cfg(any(feature = "line-cmds", feature = "bench"))]
     fn done(&mut self, out: &mut impl Sink) {
         if self.vt {
             out.put("\r\n  Enter or Esc returns to the menu.".as_bytes());
@@ -810,6 +878,7 @@ impl Term {
 /// Settings the terminal leaves to the radio: they open their own screens there (the PIN, Extend TX's warning)
 /// or the cable may not change them (the region: TERM-7; Dry TX, TX-48: the PC never decides whether a key-up has
 /// power).
+#[cfg(any(feature = "vt100", feature = "line-cmds"))]
 fn blocked(p: &[u8]) -> bool {
     matches!(p, [9, 3] | [9, 3, 1] | [8, 8, 4] | [8, 8, 5] | [9, 4])
 }
@@ -820,6 +889,7 @@ fn version() -> &'static [u8] {
 }
 
 /// "146.52000": MHz with five decimals (10 Hz steps), as the channel list shows it.
+#[cfg(any(feature = "vt100", feature = "line-cmds"))]
 fn mhz5(f: Freq10) -> Buf<12> {
     let mut b = Buf::new();
     put!(b, "{}.{}", f / 100_000, Zero(f % 100_000, 5));
@@ -842,6 +912,7 @@ pub(crate) fn radio_channel(app: &App) -> Option<u16> {
 }
 
 /// The setting highlighted in the radio's menu (TERM-17): the knob changes it there at once (MENU-16).
+#[cfg(any(feature = "vt100", feature = "line-cmds"))]
 pub(crate) fn radio_setting(app: &App) -> Option<([u8; 3], usize)> {
     match app.screen {
         Screen::Group(g) if g.sub == 0 => Some(([g.g, g.row + 1, 0], 2)),

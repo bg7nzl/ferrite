@@ -77,6 +77,31 @@ fn clean_round_trip_at_several_rates() {
 }
 
 #[test]
+fn init_in_place_matches_new() {
+    let mut rng = Rng(11);
+    let frames: Vec<Vec<u8>> = (0..8).map(|i| frame(&mut rng, 8 + i * 7)).collect();
+    let samples = audio(&frames, 24_000, 0.0, 0.0, &mut rng);
+    let cfg = Config::new(24_000);
+
+    let mut from_new = Box::new(Demodulator::<3>::new(cfg));
+    let mut slot = Box::new(core::mem::MaybeUninit::<Demodulator<3>>::uninit());
+    let from_place = unsafe {
+        Demodulator::<3>::init_in_place(slot.as_mut_ptr(), cfg);
+        slot.assume_init_mut()
+    };
+
+    let mut got_new = Vec::new();
+    let mut got_place = Vec::new();
+    for &x in &samples {
+        from_new.push(x, |f| got_new.push(f.to_vec()));
+        from_place.push(x, |f| got_place.push(f.to_vec()));
+        assert_eq!(from_new.busy(), from_place.busy());
+    }
+    assert_eq!(got_new, frames);
+    assert_eq!(got_place, got_new);
+}
+
+#[test]
 fn noise_and_twist() {
     let mut rng = Rng(5);
     let frames: Vec<Vec<u8>> = (0..40).map(|_| frame(&mut rng, 40)).collect();

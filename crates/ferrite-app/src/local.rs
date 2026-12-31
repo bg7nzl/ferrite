@@ -2,9 +2,10 @@
 //! range set at MENU 0 2 5 of where the radio is (the GPS fix, or the fixed position standing in: GPS-3), nearest
 //! first. On by default at 50 km; Off takes it away.
 //!
-//! Nothing is stored: the members are channel numbers in RAM ([`Local`], 112 bytes in the App), found again in one
-//! pass over the channels (a record read each, as the Nearby row does) only when the position has moved about a
-//! kilometre, the channels changed or the range did, never per draw. A channel stays in until it is 10 % past the
+//! Nothing is stored: the members are channel numbers in RAM ([`Local`], 112 bytes in the App), found again by
+//! the App's one resumable channel-slot scanner (a record read each, as the Nearby row does, a bounded slice per
+//! UI pass) only when the position has moved about a kilometre, the channels changed or the range did, never per
+//! draw. A channel stays in until it is 10 % past the
 //! range, so one at the edge doesn't come and go as the fix wanders. Without a position the zone is there but empty
 //! and says so ("no position"), and a scan of it is refused.
 //!
@@ -13,7 +14,7 @@
 //! zones in its picker (CHAN-14). Screens that step through a slot's zone ask the App ([`App::zlen`],
 //! [`App::zat`]) rather than the store, which knows nothing of it.
 
-use crate::chan::{Channel, ChannelStore, ZoneId, MAX_CHANNELS, NO_ZONE};
+use crate::chan::{Channel, ChannelStore, ZoneId, NO_ZONE};
 use crate::data::Pos;
 use crate::App;
 
@@ -29,7 +30,7 @@ pub const RANGES: [&str; 6] = ["Off", "10 km", "20 km", "30 km", "50 km", "80 km
 pub const DEFAULT_RANGE: u8 = 4;
 /// Moved this far in latitude or longitude (1e-7 degree: 0.009°, about 1 km north-south) from where the list was
 /// made: made again.
-const MOVE: i32 = 90_000;
+pub(crate) const MOVE: i32 = 90_000;
 /// CHAN-34.6: the channels quiet this long (ms) before Local is found again for them: a Console write changes them
 /// thousands of times, and each find reads every channel record (seconds at 4,000 on the radio).
 pub const SETTLE_MS: u32 = 2000;
@@ -106,6 +107,7 @@ pub fn on(app: &App) -> bool {
 pub fn tick<S: ChannelStore>(app: &mut App, store: &S) {
     let km = range_km(app);
     if km == 0 {
+        crate::screens::zones::clear_local_scan(app);
         if app.local.state != State::Off {
             app.local = Local::OFF;
             leave(app, store);
@@ -113,6 +115,7 @@ pub fn tick<S: ChannelStore>(app: &mut App, store: &S) {
         return;
     }
     let Some(here) = crate::screens::zones::here(store) else {
+        crate::screens::zones::clear_local_scan(app);
         if app.local.state != State::NoPos {
             app.local = Local { state: State::NoPos, ..Local::OFF };
         }
@@ -122,55 +125,40 @@ pub fn tick<S: ChannelStore>(app: &mut App, store: &S) {
     let ver = store.chan_version();
     let near = (here.lat - l.at.lat).abs() < MOVE && (here.lon - l.at.lon).abs() < MOVE;
     if l.state == State::Ready && l.km == km && l.ver == ver && near {
+        crate::screens::zones::clear_local_scan(app);
         return;
     }
     // CHAN-34.6: only the channels changed: found again once they have been quiet SETTLE_MS
     if l.state == State::Ready && l.km == km && near {
         if l.seen != ver {
-            (app.local.seen, app.local.seen_at) = (ver, app.now);
+            (app.local.seen, app.local.seen_at) = (ver, app.now());
+            crate::screens::zones::clear_local_scan(app);
             return;
         }
-        if app.now.wrapping_sub(l.seen_at) < SETTLE_MS {
+        if app.now().wrapping_sub(l.seen_at) < SETTLE_MS {
             return;
         }
     }
-    app.local = find(store, here, km, ver, &app.local);
-    for s in app.slots.iter_mut().filter(|s| s.zone == LOCAL) {
-        if let Some(c) = s.ch {
-            s.pos = app.local.index(c.num).unwrap_or(s.pos.min(app.local.len().saturating_sub(1)));
-        }
-    }
+    crate::screens::zones::request_local_scan(app, here, km, ver);
 }
 
-/// The channels with a position within `km` of `here` (or within 10 % more for those already in `old`), the
-/// nearest [`LOCAL_MAX`] by (distance, number): one pass over the channels, a record read each.
-#[inline(never)] // one copy: the tick's
-fn find<S: ChannelStore>(store: &S, here: Pos, km: u16, ver: u32, old: &Local) -> Local {
-    ferrite_core::flashstats::add(&ferrite_core::flashstats::LOCAL_FINDS, 1);
-    let range = km as u32 * 1000;
-    let out = range + range / 10;
-    let kept = |num: u16| old.state == State::Ready && old.km == km && old.has(num);
-    let mut l = Local { state: State::Ready, km, at: here, ver, ..Local::OFF };
-    let mut dist = [0u32; LOCAL_MAX];
-    for num in 0..MAX_CHANNELS {
-        // one look at an empty number, one record read for a channel (decision 333: no zone map to skip by)
-        let Some((_, p)) = store.located(num) else { continue };
-        let m = crate::screens::lists::dist_bearing(here, p).0;
-        if m > out || m > range && !kept(num) {
-            continue;
+/// Completes a Local rebuild from the scanner's top-N list (nearest first), updating slots on Local.
+pub(crate) fn apply_local_scan(local: &mut Local, slots: &mut [crate::Slot], here: Pos, km: u16, ver: u32, nums: &[u16]) {
+    let n = nums.len().min(LOCAL_MAX) as u8;
+    local.state = State::Ready;
+    local.km = km;
+    local.at = here;
+    local.ver = ver;
+    local.seen = 0;
+    local.seen_at = 0;
+    local.n = n;
+    local.nums[..n as usize].copy_from_slice(&nums[..n as usize]);
+    local.nums[n as usize..].fill(0);
+    for s in slots.iter_mut().filter(|s| s.zone == LOCAL) {
+        if let Some(c) = s.ch {
+            s.pos = local.index(c.num).unwrap_or(s.pos.min(local.len().saturating_sub(1)));
         }
-        let n = l.n as usize;
-        let i = (0..n).find(|&i| (m, num) < (dist[i], l.nums[i])).unwrap_or(n);
-        if i >= LOCAL_MAX {
-            continue;
-        }
-        for j in (i + 1..=n.min(LOCAL_MAX - 1)).rev() {
-            (dist[j], l.nums[j]) = (dist[j - 1], l.nums[j - 1]);
-        }
-        (dist[i], l.nums[i]) = (m, num);
-        l.n = (n + 1).min(LOCAL_MAX) as u8;
     }
-    l
 }
 
 /// MENU 0 2 5 turned Off: a slot on Local goes to its channel's own zone, on the same channel (nothing retunes).
@@ -215,16 +203,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chan::ChanWrite;
+    use crate::chan::{ChanWrite, MAX_CHANNELS};
     use crate::data::Fix;
     use crate::sample::{Sample, HERE};
     use crate::screens::lists::dist_bearing;
     use std::vec::Vec;
 
+    /// Drives the single scanner to completion after a tick: the production UI loop runs it in slices.
+    fn tick(a: &mut App, s: &Sample) {
+        super::tick(a, s);
+        crate::screens::zones::finish_zones_scan(a, s);
+    }
+
     fn app() -> App {
         let set = std::boxed::Box::leak(std::boxed::Box::new(crate::settings::Settings::DEFAULT));
-        let alert = std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        App::new(set, alert)
+        App::new(set)
     }
 
     /// A position `km` from HERE toward `deg` (flat earth, as dist_bearing measures).
@@ -306,10 +299,12 @@ mod tests {
         s.apply(ChanWrite::PutPos { ch: crate::chan::channel(201, 0, 14_653_000, "New", crate::slot::DEFAULT_CFG), pos: Some(toward(1.0, 0.0)) });
         tick(&mut a, &s);
         assert!(!a.local.has(201), "CHAN-34.6: not while the channels are changing");
-        a.now += SETTLE_MS - 1;
+        let n = a.now().wrapping_add(SETTLE_MS - 1);
+        a.set_now(n);
         tick(&mut a, &s);
         assert!(!a.local.has(201), "CHAN-34.6: not before they're quiet {SETTLE_MS} ms");
-        a.now += 1;
+        let n = a.now().wrapping_add(1);
+        a.set_now(n);
         tick(&mut a, &s);
         assert!(a.local.has(201) && a.local.ver != moved.ver, "a channel written: found again once quiet");
     }
@@ -342,7 +337,8 @@ mod tests {
         // a nearer channel joins: the slot's channel is one further down
         s.apply(ChanWrite::PutPos { ch: crate::chan::channel(202, 0, 14_654_000, "Here", crate::slot::DEFAULT_CFG), pos: Some(HERE) });
         tick(&mut a, &s);
-        a.now += SETTLE_MS; // CHAN-34.6: once the channels are quiet
+        let n = a.now().wrapping_add(SETTLE_MS); // CHAN-34.6: once the channels are quiet
+        a.set_now(n);
         tick(&mut a, &s);
         assert_eq!(a.local.num(0), Some(202));
         assert_eq!((a.slot(0).ch.map(|x| x.num), a.slot(0).pos), (Some(c.num), 2));
@@ -351,5 +347,21 @@ mod tests {
         let sl = a.slot(0);
         assert_eq!((sl.zone, sl.ch.map(|x| x.num)), (c.zone, Some(c.num)));
         assert_eq!(s.zone_at(c.zone, sl.pos).map(|x| x.num), Some(c.num), "its place in that zone");
+    }
+
+    /// The Local rebuild is requested by tick and done by the single scanner in small slices, not in one tick.
+    #[test]
+    fn rebuild_is_sliced() {
+        let s = Sample::new();
+        let mut a = app();
+        super::tick(&mut a, &s);
+        assert!(a.zone_scan_busy(), "tick requests a rebuild");
+        assert_eq!(a.local().state(), State::Off, "old Local stays until the scan publishes");
+        crate::screens::zones::tick_scan(&mut a, &s);
+        assert!(a.zone_scan_busy(), "one slice is not the whole radio");
+        assert_eq!(a.local().state(), State::Off);
+        crate::screens::zones::finish_zones_scan(&mut a, &s);
+        assert!(!a.zone_scan_busy());
+        assert_eq!(a.local().state(), State::Ready);
     }
 }

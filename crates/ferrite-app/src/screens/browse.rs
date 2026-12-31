@@ -18,6 +18,8 @@ use crate::slot::{chan_label, shift_text, tone_text, MODES};
 use crate::{App, Screen, MENU_TIMEOUT_MS};
 use ferrite_core::freq::{mhz, Freq10};
 use ferrite_core::keys::Key;
+use ferrite_ui::assets::UI_12;
+use ferrite_ui::gfx::{BG, SUB};
 use ferrite_ui::panel::Panel;
 use ferrite_ui::text::Buf;
 use ferrite_ui::widgets as w;
@@ -32,8 +34,8 @@ pub const PICKER: u8 = 255;
 const V_BANDS: u8 = 6;
 pub(crate) const V_BROADCAST: u8 = 6;
 const V_RECENT: u8 = 7;
-const V_NEARBY: u8 = 8;
-use super::zones::NearList;
+pub(crate) const V_NEARBY: u8 = 8;
+use super::zones::{near_list_shown, NearList};
 /// The band views' edges (CHAN-14: "2 m, 70 cm, air, marine"; BCR-31: broadcast FM, 76-108 MHz, the bands of every
 /// region, BCR-21).
 const BAND_VIEWS: [(Freq10, Freq10); 5] =
@@ -151,6 +153,20 @@ pub(crate) fn nearby_view(store: &impl ChannelStore, app: &mut App) -> Browse {
     b
 }
 
+/// A Nearby list published by the single scanner: keep the list cursor on a row that exists.
+pub(crate) fn near_list_published(app: &mut App) {
+    let n = app.near_list.n as u16;
+    if let Screen::Browse(b) = &mut app.screen {
+        if b.view == V_NEARBY && b.mode == Mode::List {
+            if b.cur.sel >= n {
+                b.cur.sel = n.saturating_sub(1);
+            }
+            b.cur.top = b.cur.top.min(b.cur.sel);
+            b.cur = b.cur.shown(n, ROWS2, &|_| true);
+        }
+    }
+}
+
 /// BCR-31: the Broadcast view, the saved FM stations, opened by OK on the FM screen.
 pub(crate) fn broadcast_view(store: &impl ChannelStore, hidden: bool) -> Browse {
     opened(store, V_BROADCAST, hidden)
@@ -163,10 +179,10 @@ fn opened(store: &impl ChannelStore, view: u8, hidden: bool) -> Browse {
     b
 }
 
-/// The view `b` shows; Nearby's rows found again first when the fix or the records changed.
-fn view_of<'a, S: ChannelStore>(store: &'a S, b: &Browse, app: &mut App) -> ViewOf<'a, S> {
+/// The view `b` shows; Nearby reads the cached list the single slot scanner publishes.
+fn view_of<'a, S: ChannelStore>(store: &'a S, b: &Browse, app: &App) -> ViewOf<'a, S> {
     let hidden = app.set.show_hidden;
-    let near = if b.view == V_NEARBY { app.near_list.fresh(store, hidden) } else { NearList::NONE };
+    let near = if b.view == V_NEARBY { near_list_shown(app, store) } else { NearList::NONE };
     ViewOf { store, view: b.view, zone: b.zone, hidden, near }
 }
 
@@ -249,18 +265,18 @@ impl View for Browse {
                         let mut h = Buf::<20>::new();
                         let _ = uwrite!(h, "Slot {}", w::LETTERS[app.active as usize] as char);
                         app.go_home();
-                        return app.show_toast(h.as_bytes(), c.name(), false);
+                        return app.show_toast_chan(h.as_bytes(), crate::name_draw::display(&c), false, &c);
                     }
                     5 => {
                         store.data().request(Op::Skip(c.num, !c.skip()));
-                        app.show_toast(c.name(), if c.skip() { b"back in scans" } else { b"skipped in scans" }, false);
+                        app.show_toast_chan(crate::name_draw::display(&c), if c.skip() { b"back in scans" } else { b"skipped in scans" }, false, &c);
                         s.mode = Mode::List;
                     }
                     6 => {
                         // Decision 63: hidden from the lists, unless they show hidden ones.
                         let hide = c.flags & FLAG_HIDDEN == 0;
                         store.data().request(Op::Hide(c.num, hide));
-                        app.show_toast(c.name(), if hide { b"hidden from the lists" } else { b"shown in the lists" }, false);
+                        app.show_toast_chan(crate::name_draw::display(&c), if hide { b"hidden from the lists" } else { b"shown in the lists" }, false, &c);
                         s.mode = Mode::List;
                     }
                     _ => {
@@ -275,7 +291,7 @@ impl View for Browse {
                 if z != c.zone && !store.zone_room(z, c.num) {
                     app.show_toast(b"Zone full", b"256 channels at most", false); // CHAN-35
                 } else if z != c.zone && store.data().request(Op::Move(c.num, z)) {
-                    app.show_toast(c.name(), zone_name(store, z).as_bytes(), false);
+                    app.show_toast_chan(crate::name_draw::display(&c), zone_name(store, z).as_bytes(), false, &c);
                 }
                 s.mode = Mode::List;
                 s.cur.top = s.cur.sel;
@@ -288,7 +304,7 @@ impl View for Browse {
                 if n != c.num && !store.data().request(Op::Renumber(c.num, n)) {
                     return app.show_toast(l.as_bytes(), b"is taken", false);
                 }
-                app.show_toast(c.name(), l.as_bytes(), false);
+                app.show_toast_chan(crate::name_draw::display(&c), l.as_bytes(), false, &c);
                 s.mode = Mode::List;
                 s.cur.top = s.cur.sel;
             }
@@ -349,8 +365,15 @@ impl View for Browse {
         let data = store.data();
         let list = self.mode == Mode::List;
         app.page(lcd, (self.view != PICKER, list));
-        // the fix only moves Nearby's rows: in another view a new fix redrew the list, and a full radio's count with it
-        if !app.gate((self, data.version(), data.fix().map(|f| f.pos).filter(|_| self.view == V_NEARBY))) {
+        // CHANUTF-10: a selected row's scrolling name needs a frame each time; other still lists stay gated.
+        // The flag is decided afresh each frame: read the previous frame's value, clear it, and let this frame's
+        // row2_name set it again if the selected row still scrolls.
+        let scrolling = list && self.view != PICKER && app.bits & crate::SCROLL_ROW != 0;
+        app.bits &= !crate::SCROLL_ROW;
+        // While the selected row scrolls the gate is skipped (its stale R_GATE hash lets the first still frame
+        // through); a scrolling frame in the same millisecond must still run the row loop and keep the flag.
+        // The fix only moves Nearby's rows: in another view a new fix redrew the list, and a full radio's count with it.
+        if !scrolling && !app.gate((self, data.version(), data.fix().map(|f| f.pos).filter(|_| self.view == V_NEARBY), app.zone_scan.stamp)) {
             return;
         }
         if self.view == PICKER {
@@ -368,14 +391,18 @@ impl View for Browse {
         let shown = shown(app, &v) as usize;
         let mut r = Buf::<24>::new();
         match view {
-            V_NEARBY => r.set(b"nearest first"),
-            V_RECENT => r.set(b"newest first"),
+            V_NEARBY => r.set(NEAREST_FIRST),
+            V_RECENT => r.set(NEWEST_FIRST),
             _ => {
                 let _ = uwrite!(r, "{} {}", shown, if shown == 1 { "channel" } else { "channels" });
             }
         }
         app.list_head(lcd, name.as_bytes(), r.as_bytes());
+        let mut sel_row = usize::MAX;
         let rows = self.cur.rows(n, ROWS2, &|i| v.keep(i), |row, i| {
+            if i == self.cur.sel {
+                sel_row = row;
+            }
             let (c, db) = if view == V_NEARBY {
                 match v.nearest(i) {
                     Some((c, db)) => (Some(c), Some(db)),
@@ -413,19 +440,20 @@ impl View for Browse {
                     let _ = uwrite!(sub, " \u{b7} {}", MODES[c.cfg.mode as usize % MODES.len()]);
                 }
                 let r = Row2 {
-                    title: c.name(),
+                    title: if c.name_is_ref() { b"?".as_slice() } else { c.name() },
                     right: right.as_bytes(),
                     arrow: db.map(|d| Some(d.1)),
                     sub: sub.as_bytes(),
                     sub_right: if c.skip() { b"skip" } else { b"" },
                     selected: i == self.cur.sel,
+                    channel: Some(c),
                     ..Row2::default()
                 };
-                app.row2(lcd, row, &r);
+                app.row2_name(lcd, row, &r, store);
             }
         });
         app.rows_end(lcd, rows, ROWS2, ROW2_H);
-        app.list_cue(lcd, self.cur, n, ROWS2, ROW2_H, rows, &|i| v.keep(i));
+        app.list_cue_skip(lcd, self.cur, n, ROWS2, ROW2_H, rows, &|i| v.keep(i), sel_row);
         if rows == 0 {
             let (a, b): (&[u8], &[u8]) = match view {
                 V_NEARBY if data.fix().is_none() => (b"Needs a GPS fix", b"Nearby sorts by distance from it"),
@@ -472,7 +500,7 @@ fn play(app: &mut App, c: Channel) {
         super::entry::tune_vfo(app, app.active, f as Freq10 * 1000);
     }
     app.back();
-    app.show_toast(c.name(), b"", false);
+    app.show_toast_chan(crate::name_draw::display(&c), b"", false, &c);
 }
 
 /// The active slot onto the channel, at its place in its zone.
@@ -567,7 +595,15 @@ fn actions(app: &mut App, lcd: &mut impl Panel, store: &impl ChannelStore, b: Br
     };
     let mut l = Buf::<32>::new();
     chan_label(c.num, &mut l);
-    app.list_head(lcd, c.name(), l.as_bytes());
+    if c.name_is_ref() {
+        if app.dirty(R_TOP, Mix::new().h(&1u8).h(&c.name[..]).h(&l).get()) {
+            let rw = ferrite_ui::gfx::text4_width(l.as_bytes(), &UI_12);
+            super::lists::head(lcd, b"", l.as_bytes());
+            crate::name_draw::print(lcd, 8, super::lists::HEAD_Y, super::lists::HEAD_Y + 20, super::lists::HEAD_Y + 14, 224 - rw - 12, b"", Some(&c.name), b"", store, &UI_12, SUB, BG);
+        }
+    } else {
+        app.list_head(lcd, crate::name_draw::display(&c), l.as_bytes());
+    }
     for (i, (name, _)) in ACTIONS.iter().enumerate() {
         let mut v = Buf::<20>::new();
         match i {
@@ -667,9 +703,14 @@ mod nearby_cost {
         let here = Pos { lat: 450_000_000, lon: -757_000_000 };
         let s = Many { fix: Some(Fix { pos: here, ..crate::sample::Sample::sample_fix().unwrap() }), looks: Cell::new(0) };
         let set = Box::leak(Box::new(crate::settings::Settings::DEFAULT));
-        let mut app = App::new(set, Box::leak(Box::new(crate::screens::alert::AlertInfo::NONE)));
+        let mut app = App::new(set);
         let b = nearby_view(&s, &mut app);
-        let v = view_of(&s, &b, &mut app);
+        app.screen = Screen::Browse(b);
+        assert_eq!(view_of(&s, &b, &app).n(), 0, "the rows are scanned in slices, not in view_of");
+        crate::screens::zones::tick_scan(&mut app, &s);
+        assert!(app.zone_scan_busy(), "the first slice starts the scan, not finishes it");
+        crate::screens::zones::finish_zones_scan(&mut app, &s);
+        let v = view_of(&s, &b, &app);
         assert_eq!(v.n(), NEAR_MAX as u16);
         let mut last = 0;
         for r in 0..10 {

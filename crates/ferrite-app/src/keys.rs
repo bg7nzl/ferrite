@@ -10,6 +10,9 @@
 
 use ferrite_core::keys::Key;
 
+/// The digit keys' names, in order (`ui keys`, the terminal's `key`, HELP-4's hold digits).
+pub(crate) const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
 /// A release before this is a short press; the long press fires at the same moment (KEY-3: no gap).
 pub const SHORT_MS: u32 = LONG_MS;
 pub const LONG_MS: u32 = 700;
@@ -97,9 +100,9 @@ impl KeyTracker {
                 continue;
             }
             if repeats(h.key) {
-                while now.wrapping_sub(h.next) as i32 >= 0 {
+                if now.wrapping_sub(h.next) as i32 >= 0 {
                     h.fired = true;
-                    h.next = h.next.wrapping_add(REPEAT_MS);
+                    h.next = now.wrapping_add(REPEAT_MS);
                     out(KeyEvent { key: h.key, press: Press::Repeat });
                 }
             } else if !h.fired && now.wrapping_sub(h.since) >= LONG_MS {
@@ -213,6 +216,20 @@ mod tests {
         assert_eq!(t.up(Key::Hash, 600), Some(KeyEvent { key: Key::Hash, press: Press::Short }), "600 ms is short");
         t.down(Key::Hash, 1000);
         assert_eq!(run(&mut t, 1000, 1700), [KeyEvent { key: Key::Hash, press: Press::Long }]);
+    }
+
+    #[test]
+    fn late_tick_coalesces_missed_repeats() {
+        let mut t = KeyTracker::new();
+        t.down(Key::Up, 0);
+        let mut v = Vec::new();
+        t.tick(900, |e| v.push(e));
+        assert_eq!(v, [KeyEvent { key: Key::Up, press: Press::Repeat }], "a long stall emits one Repeat, not five");
+        v.clear();
+        t.tick(950, |e| v.push(e));
+        assert!(v.is_empty(), "the next repeat is 100 ms after the emitted one");
+        t.tick(1000, |e| v.push(e));
+        assert_eq!(v, [KeyEvent { key: Key::Up, press: Press::Repeat }]);
     }
 
     #[test]

@@ -7,7 +7,6 @@
 use ferrite_app::aprs::AprsCfg;
 use ferrite_app::chan::{channel, ChanWrite, Channel, ChannelStore, Name, MAX_CHANNELS, NO_ZONE};
 use ferrite_app::data::{Contact, Data, Draft, Dtmf, Event, Fix, MsgState, Op, Pos, RangePreset, Src, Station, Sym, Waypoint, WpSrc, ZoneCfg};
-use ferrite_app::screens::alert::AlertInfo;
 use ferrite_app::settings::Settings;
 use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
@@ -112,8 +111,7 @@ fn station(call: &[u8]) -> Station {
 
 fn app() -> App {
     let set: &'static mut Settings = Box::leak(Box::new(Settings::DEFAULT));
-    let alert: &'static mut AlertInfo = Box::leak(Box::new(AlertInfo::NONE));
-    App::new(set, alert)
+    App::new(set)
 }
 
 fn mount(f: SimFlash) -> Store {
@@ -145,7 +143,6 @@ fn populated() -> SimFlash {
     assert!(s.add_preset(&RangePreset { name: Buf::from(b"2 m"), start: 14_400_000, end: 14_800_000, step: 10, mode: 0, narrow: true, skips: 0, resume: 0 }));
     assert!(s.request(Op::Dtmf(3, Some(Dtmf { len: 4, d: [0x12, 0x34, 0, 0, 0, 0, 0, 0] }))));
     assert!(s.request(Op::DtmfName(3, Buf::from(b"Gate"))));
-    assert!(s.request(Op::PagerName(2, ferrite_app::pager::PagerName::check(42, b"Gate").ok())));
     let mut cfg = AprsCfg { f5k: 28_878, beacon: 3, power: 1, ssid: 9, ..AprsCfg::DEFAULT };
     cfg.comment[..3].copy_from_slice(b"Hi!");
     assert!(s.request(Op::AprsCfg(cfg)));
@@ -169,7 +166,6 @@ struct Snap {
     presets: Vec<RangePreset>,
     dtmf: Vec<Option<Dtmf>>,
     dtmf_names: Vec<Buf<10>>,
-    pager_names: Vec<Option<(u32, Vec<u8>)>>,
     aprs: AprsCfg,
     quick: Vec<Option<Buf<67>>>,
     events: Vec<(u32, bool)>,
@@ -188,7 +184,6 @@ fn snap(s: &Store) -> Snap {
         presets: (0..s.presets()).filter_map(|i| s.preset(i)).collect(),
         dtmf: (0..10).map(|i| s.dtmf(i)).collect(),
         dtmf_names: (0..10).map(|i| s.dtmf_name(i)).collect(),
-        pager_names: (0..ferrite_app::pager::NAMES).map(|i| s.pager_name(i).map(|n| (n.capcode, n.name.as_bytes().to_vec()))).collect(),
         aprs: s.aprs_cfg(),
         quick: (0..ferrite_app::words::QUICK).map(|i| s.quick(i)).collect(),
         events: (0..s.events()).filter_map(|i| s.event(i)).map(|e| (e.id, e.unread)).collect(),
@@ -264,7 +259,6 @@ fn mixed(got: &Snap, before: &Snap, after: &Snap) -> Option<&'static str> {
         (whole(&got.presets, &before.presets, &after.presets), "the presets"),
         (each(&got.dtmf, &before.dtmf, &after.dtmf), "a DTMF memory"),
         (each(&got.dtmf_names, &before.dtmf_names, &after.dtmf_names), "a DTMF name"),
-        (each(&got.pager_names, &before.pager_names, &after.pager_names), "a pager name"),
         (whole(&got.aprs, &before.aprs, &after.aprs) && whole(&got.quick, &before.quick, &after.quick), "the APRS record"),
         (each(&got.events, &before.events, &after.events), "an event"),
         (each(&got.msgs, &before.msgs, &after.msgs), "a message"),
@@ -336,9 +330,6 @@ fn zone_and_preset_changes_with_the_chip_gone() {
     sweep("dtmf", true, &|s| s.request(Op::Dtmf(3, Some(Dtmf { len: 2, d: [0x99, 0, 0, 0, 0, 0, 0, 0] }))));
     sweep("dtmf clear", true, &|s| s.request(Op::Dtmf(3, None)));
     sweep("dtmf name clear", true, &|s| s.request(Op::DtmfName(3, Buf::new())));
-    // DEC-24: a pager name set and cleared
-    sweep("pager name", true, &|s| s.request(Op::PagerName(2, ferrite_app::pager::PagerName::check(1_234_567, b"Fire").ok())));
-    sweep("pager name clear", true, &|s| s.request(Op::PagerName(2, None)));
 }
 
 #[test]

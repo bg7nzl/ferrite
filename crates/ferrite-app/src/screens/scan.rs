@@ -10,6 +10,7 @@
 //! channel scan the rows are the channels' names and OK puts the slot on the channel.
 
 use super::activity::Hit;
+use super::lists::{LIST_Y, ROW1_H};
 use super::shared::*;
 use super::{Cx, Hints, View};
 use crate::chan::{ChannelStore, FLAG_SKIP, ZoneId};
@@ -209,15 +210,18 @@ fn tune_hit(app: &mut App, s: Scan, store: &impl ChannelStore) -> bool {
     true
 }
 
+/// A hit's channel name on a channel scan (SCAN-23.2).
+fn hit_chan(app: &App, slot: u8, f: u32, store: &impl ChannelStore) -> Option<[u8; 16]> {
+    if app.slot(slot).on_channel() {
+        app.scan_chan(slot, f, store).and_then(|(z, p)| app.zat(store, z, p)).map(|c| c.name)
+    } else {
+        None
+    }
+}
+
 /// A hit's channel name on a channel scan (SCAN-23.2); empty on a band scan, or for a channel without one.
 fn hit_chan_name(app: &App, slot: u8, f: u32, store: &impl ChannelStore) -> Buf<16> {
-    let mut b = Buf::new();
-    if app.slot(slot).on_channel() {
-        if let Some(c) = app.scan_chan(slot, f, store).and_then(|(z, p)| app.zat(store, z, p)) {
-            b.set(c.name());
-        }
-    }
-    b
+    hit_chan(app, slot, f, store).map_or_else(Buf::new, |n| Buf::from(crate::name_draw::display_name(&n)))
 }
 
 /// A stop's length (SCAN-23.1): "<1 s", "14 s", "3 min".
@@ -245,8 +249,10 @@ fn list_key(s: Scan, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
             if tune_hit(app, s, store) {
                 if chan {
                     let sl = *app.slot(s.slot);
-                    let name = sl.ch.map_or(Buf::<16>::new(), |c| Buf::from(c.name()));
-                    app.show_toast(b"Channel", name.as_bytes(), false);
+                    match sl.ch {
+                        Some(c) => app.show_toast_chan(b"Channel", crate::name_draw::display(&c), false, &c),
+                        None => app.show_toast(b"Channel", b"", false),
+                    }
                 } else {
                     let fq = w::freq3(app.slot(s.slot).freq());
                     app.show_toast(b"VFO set", fq.as_bytes(), false);
@@ -318,9 +324,9 @@ impl View for Scan {
             // a new stop (SCAN-23): counted, at the front
             app.radio.hits_seen = lv.hits;
             let f = if lv.last_hit != 0 { lv.last_hit } else { lv.freq };
-            app.radio.push_hit(Hit::new(f, app.now, lv.rssi), true);
+            app.radio.push_hit(Hit::new(f, app.now(), lv.rssi), true);
         } else if lv.scanning && lv.squelch_open {
-            app.radio.push_hit(Hit::new(lv.freq, app.now, lv.rssi), false);
+            app.radio.push_hit(Hit::new(lv.freq, app.now(), lv.rssi), false);
         }
     }
 
@@ -372,17 +378,22 @@ impl View for Scan {
             w::freq(lcd, 15, 226, y + 64, lv.freq, &DIG_46, &DIG_28, TEXT, SUB, SURFACE);
         }
         // The channel it stopped on, or the S-meter text.
+        let parked: Option<crate::chan::Channel> = if sl.on_channel() { channel_on(app, cx.store, sl.zone, lv.freq) } else { None };
         let mut name = Buf::<32>::new();
-        if sl.on_channel() {
-            if let Some(c) = channel_on(app, cx.store, sl.zone, lv.freq) {
-                chan_label(c.num, &mut name);
-                name.push(" \u{b7} ".as_bytes());
-                name.push(c.name());
-            }
+        if let Some(c) = &parked {
+            chan_label(c.num, &mut name);
+            name.push(" \u{b7} ".as_bytes());
+            name.push(crate::name_draw::display(c));
         }
+        let pk = parked.as_ref().filter(|c| c.name_is_ref()).map(|c| c.name);
         let st = if lv.squelch_open { w::s_text(lv.rssi) } else { Buf::new() };
-        if app.dirty(4, Mix::new().h(&name).h(&st).get()) {
-            w::field(lcd, 15, 170, y + 70, y + 88, y + 84, name.as_bytes(), const { &w::st(&UI_12, TEXT, SURFACE, Align::Left) });
+        if app.dirty(4, Mix::new().h(&name).h(&st).name(pk.as_ref()).get()) {
+            let nb = name.as_bytes();
+            let (p, n) = match &pk {
+                Some(c) => (&nb[..nb.len() - 1], Some(c)),
+                None => (nb, None),
+            };
+            crate::name_draw::print(lcd, 15, y + 70, y + 88, y + 84, 170, p, n, b"", cx.store, &UI_12, TEXT, SURFACE);
             w::field(lcd, 185, 41, y + 70, y + 88, y + 84, st.as_bytes(), const { &w::st(&UI_12B, GREEN, SURFACE, Align::Right) });
         }
         // SCAN-7: target, resume, position, hits, skips.
@@ -432,13 +443,17 @@ impl View for Scan {
             let mut what = Buf::<32>::new();
             let mut len = Buf::<16>::new();
             let mut sig = Buf::<4>::new();
+            let mut hc: Option<[u8; 16]> = None;
             if hit.what != 0 {
-                ago(hit.age_ms(app.now), &mut a);
+                ago(hit.age_ms(app.now()), &mut a);
                 let name = hit_chan_name(app, s, hit.what, cx.store);
                 if name.is_empty() {
                     what.push(w::freq3(hit.what).as_bytes());
                 } else {
                     what.push(name.as_bytes());
+                    if name.as_bytes() == b"?" {
+                        hc = hit_chan(app, s, hit.what, cx.store).filter(|n| crate::name_draw::is_ref(n));
+                    }
                 }
                 span(hit.len_s(), &mut len);
                 sig = w::s_text(hit.rssi());
@@ -446,9 +461,14 @@ impl View for Scan {
                 what.set(b"None yet");
             }
             let y = 232 + 18 * i as i32;
-            if app.dirty(11 + i, Mix::new().h(&a).h(&what).h(&len).h(&sig).get()) {
+            if app.dirty(11 + i, Mix::new().h(&a).h(&what).h(&len).h(&sig).name(hc.as_ref()).get()) {
                 w::field(lcd, 8, 46, y, y + 18, y + 13, a.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
-                w::field(lcd, 54, 104, y, y + 18, y + 13, w::fit(what.as_bytes(), &UI_12, 104), const { &w::st(&UI_12, TEXT, BG, Align::Left) });
+                let wb = what.as_bytes();
+                let (p, n) = match &hc {
+                    Some(c) => (&b""[..], Some(c)),
+                    None => (wb, None),
+                };
+                crate::name_draw::print(lcd, 54, y, y + 18, y + 13, 104, p, n, b"", cx.store, &UI_12, TEXT, BG);
                 w::field(lcd, 158, 40, y, y + 18, y + 13, len.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Right) });
                 w::field(lcd, 200, 32, y, y + 18, y + 13, sig.as_bytes(), const { &w::st(&UI_12B, GREEN, BG, Align::Right) });
             }
@@ -485,13 +505,16 @@ fn hit_list(s: Scan, app: &mut App, lcd: &mut impl Panel, store: &impl ChannelSt
         let i = (top + k) as usize;
         let h = app.radio.hits.get(i).copied().unwrap_or_default();
         let (mut name, mut v) = (Buf::<16>::new(), Buf::<24>::new());
+        let mut cch: Option<[u8; 16]> = None;
         if h.what != 0 {
             name = hit_chan_name(app, s.slot, h.what, store);
             if name.is_empty() {
                 name.set(w::freq3(h.what).as_bytes());
+            } else if name.as_bytes() == b"?" {
+                cch = hit_chan(app, s.slot, h.what, store).filter(|n| crate::name_draw::is_ref(n));
             }
             let (mut a, mut l) = (Buf::<16>::new(), Buf::<16>::new());
-            ago(h.age_ms(app.now), &mut a);
+            ago(h.age_ms(app.now()), &mut a);
             span(h.len_s(), &mut l);
             let _ = uwrite!(v, "{}x  ", h.n);
             v.push(l.as_bytes());
@@ -500,7 +523,18 @@ fn hit_list(s: Scan, app: &mut App, lcd: &mut impl Panel, store: &impl ChannelSt
         } else if i == 0 {
             name.set(b"None yet");
         }
-        app.row1(lcd, k as usize, name.as_bytes(), v.as_bytes(), false, h.what != 0 && i == s.sel as usize, false);
+        let sel = h.what != 0 && i == s.sel as usize;
+        if let Some(c) = &cch {
+            let vb = v.as_bytes();
+            if app.dirty(R_ROW + k as usize, Mix::new().h(&1u8).name(Some(c)).h(&vb).h(&sel).get()) {
+                let y = LIST_Y + k as i32 * ROW1_H;
+                w::list_row(lcd, y, ROW1_H, &w::Row { num: None, name: b"", value: vb, dot: false, selected: sel, grey: false }, app.cue(), false);
+                let wd = 232 - 8 - 8 - text4_width(vb, &UI_12);
+                crate::name_draw::print(lcd, 8, y, y + ROW1_H, y + ROW1_H / 2 + 5, wd, b"", Some(c), b"", store, &UI_12, if sel { BLUE_FG } else { TEXT }, if sel { BLUE } else { BG });
+            }
+        } else {
+            app.row1(lcd, k as usize, name.as_bytes(), v.as_bytes(), false, sel, false);
+        }
     }
     let help = if app.slot(s.slot).on_channel() { txt!("OK goes to that channel.") } else { txt!("OK tunes the VFO there; hold 9 saves it.") };
     app.help_txt(lcd, 300 - 38, 34, help, b"");
@@ -557,7 +591,7 @@ pub fn ago(ms: u32, b: &mut Buf<16>) {
 /// SCAN-11, KEY-18: \* skips the current hit for this scan, on a hit or in the resume wait after one (the scan
 /// screen, and home on a scanning slot).
 pub(crate) fn skip(app: &mut App, s: u8) {
-    if app.rx_mask & 1 << s != 0 || app.radio.hits[0].what != 0 && app.radio.hits[0].age_ms(app.now) < 6000 {
+    if app.rx_mask & 1 << s != 0 || app.radio.hits[0].what != 0 && app.radio.hits[0].age_ms(app.now()) < 6000 {
         app.out.push(RadioCmd::ScanSkip { slot: s });
         app.show_toast(b"Skipped", b"for this scan", false);
     } else {

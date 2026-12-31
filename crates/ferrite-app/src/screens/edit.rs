@@ -114,7 +114,7 @@ impl View for Edit {
                 None => w::key_line(lcd, 7, 233, 202, "Hold 0", "jumps to the home channel", BG),
             }
         }
-        other_slots(app, lcd, live);
+        other_slots(app, lcd, live, cx.store);
     }
 
     fn hints(self, app: &App) -> Hints {
@@ -129,7 +129,7 @@ impl View for Edit {
 }
 
 /// The other two slots under an editor, one line each (HomeEdit, HomeEditCh).
-pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_core::msg::LiveAll) {
+pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_core::msg::LiveAll, store: &impl ChannelStore) {
     let a = app.active;
     // The other two slots, one line each.
     for (k, s) in [(a + 1) % 3, (a + 2) % 3].into_iter().enumerate() {
@@ -137,26 +137,35 @@ pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_co
         t.push(w::freq3(app.label(s, app.shown_freq(s, live))).as_bytes());
         let sl = &app.slots[s as usize];
         let lv = &live.slots[s as usize];
+        let mut ch: Option<[u8; 16]> = None;
         if lv.scanning {
             let _ = uwrite!(t, " \u{b7} {} \u{b7} {} hits", crate::slot::band_name(lv.freq), lv.hits);
         } else {
             if let Some(c) = sl.ch.filter(|_| sl.on_channel()) {
                 t.push(" \u{b7} ".as_bytes());
-                t.push(c.name());
+                t.push(crate::name_draw::display(&c));
+                if c.name_is_ref() {
+                    ch = Some(c.name);
+                }
             }
             let (st, _) = app.state(s, live);
             t.push(" \u{b7} ".as_bytes());
             t.push(st.as_bytes());
         }
-        if app.dirty(R_LINE + k, Mix::new().h(&s).h(&t).get()) {
+        if app.dirty(R_LINE + k, Mix::new().h(&s).h(&t).name(ch.as_ref()).get()) {
             let y = 268 + k as i32 * 17;
             w::badge(lcd, 7, y, s, false, BG);
             // DISP-31: never into the hint bar's line (y 300): the second line's box reached it, and each scan hit
             // erased it
             let y1 = (y + 16).min(w::HINT_Y);
             w::field(lcd, 21, 4, y - 1, y1, y + 11, b"", const { &w::st(&UI_12, SUB, BG, Align::Left) });
+            let tb = t.as_bytes();
+            let (p, n, s) = match (&ch, tb.iter().position(|&b| b == b'?')) {
+                (Some(c), Some(p)) => (&tb[..p], Some(c), &tb[p + 1..]),
+                _ => (tb, None, &b""[..]),
+            };
             // a long channel name with its state ("443.475 · Club repeater · paused", 224 px) is cut on purpose, with "…"
-            w::field(lcd, 25, 211, y - 1, y1, y + 11, w::fit(t.as_bytes(), &UI_12, 211), const { &w::st(&UI_12, SUB, BG, Align::Left) });
+            crate::name_draw::print(lcd, 25, y - 1, y1, y + 11, 211, p, n, s, store, &UI_12, SUB, BG);
         }
     }
 }

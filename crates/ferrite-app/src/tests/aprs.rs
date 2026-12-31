@@ -17,7 +17,7 @@ struct A {
 
 impl A {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         app.set.backlight = 0;
         while app.pop_cmd().is_some() {}
         let mut a = A { app, s: Sample::new(), t: 1000, live: LiveAll::default() };
@@ -68,6 +68,133 @@ impl A {
         self.app.set_aprs_mode(on);
         self.tick();
     }
+}
+
+/// T2: the unified APRS gate: the UI-published slot reason gates availability, and requesting a non-APRS
+/// screen/mode in the same pass invalidates it immediately without waiting for DSP.
+#[test]
+fn aprs_gate_tracks_slot_reason_and_same_pass_targets() {
+    use ferrite_core::slot::SlotReason;
+    let mut a = A::new();
+    assert!(a.app.aprs_available());
+    assert_eq!(a.app.aprs_reason(), SlotReason::None);
+    a.app.set_aprs_slot_reason(SlotReason::Ftx);
+    assert!(!a.app.aprs_available());
+    assert_eq!(a.app.aprs_reason(), SlotReason::Ftx);
+    a.app.set_aprs_slot_reason(SlotReason::Restoring);
+    assert_eq!(a.app.aprs_reason(), SlotReason::Restoring);
+    a.app.set_aprs_slot_reason(SlotReason::None);
+    assert!(a.app.aprs_available());
+    // T4: an FTX screen only takes the slot when the FTX DSP config actually claims it (Mode::Ftx and not
+    // transmitting); a screen up before the mode runs, or in Low Power Mode, does not make APRS unavailable.
+    a.app.screen = Screen::Ftx(crate::screens::ftx::Ftx::new(crate::ftx::FtxOp::Ft8));
+    assert!(a.app.aprs_available(), "screen up without the FTX DSP claim");
+    a.app.radio.mode = screens::activity::Mode::Ftx;
+    assert_eq!(a.app.aprs_reason(), SlotReason::Ftx);
+    a.app.radio.mode = screens::activity::Mode::Off;
+    a.app.screen = Screen::Home;
+    assert!(a.app.aprs_available());
+    a.app.sstv_enter();
+    assert_eq!(a.app.aprs_reason(), SlotReason::Sstv);
+}
+
+/// T4: `aprs_target_reason` follows the FTX DSP claim (`ftx::dsp_cfg`/`sat_dsp_wanted`), not the screen alone: a
+/// satellite FTX item without its gates, a transmitting ground FTX item, and Low Power Mode all leave the slot free.
+#[test]
+fn aprs_target_reason_follows_ftx_dsp_claim() {
+    use crate::ftx::FtxOp;
+    use crate::screens::ftx::Ftx;
+    use ferrite_core::slot::SlotReason;
+    let mut a = A::new();
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Sat));
+    assert!(!crate::ftx::sat_dsp_wanted(&a.app));
+    assert!(a.app.aprs_available(), "satellite FTX without its DSP gates claims no slot");
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Ft8));
+    a.app.radio.mode = screens::activity::Mode::Ftx;
+    assert_eq!(a.app.aprs_reason(), SlotReason::Ftx);
+    if let Screen::Ftx(s) = a.app.screen {
+        a.app.screen = Screen::Ftx(Ftx { tx: true, ..s });
+    }
+    assert!(a.app.aprs_available(), "transmitting ground FTX releases the decoder slot");
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Ft8));
+    a.app.lpm |= crate::lpm::LPM_ON;
+    a.app.radio.mode = screens::activity::Mode::Off; // Low Power Mode stops the FTX mode (wanted_mode)
+    assert!(a.app.aprs_available(), "FTX in Low Power Mode claims no slot");
+}
+
+/// T6/A4: while APRS is sending (data_keyed holds `Mode::Ftx` back), an open ground FTX screen is still the
+/// APRS abort target, so the safe exit switches straight to FTX. Ordinary entry, Low Power Mode, satellite FTX
+/// without its gates, a transmitting FTX item and a local key-up keep their existing slot-claim behaviour.
+#[test]
+fn ground_ftx_screen_is_the_aprs_target_during_a_data_key_up() {
+    use crate::ftx::FtxOp;
+    use crate::screens::ftx::Ftx;
+    use ferrite_core::slot::SlotReason;
+    let mut a = A::new();
+    // Not sending: opening ground FTX ticks into Mode::Ftx normally.
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Ft8));
+    a.wait(100);
+    assert_eq!(a.app.radio.mode, screens::activity::Mode::Ftx);
+    assert_eq!(a.app.aprs_reason(), SlotReason::Ftx);
+    // APRS sending: data_keyed keeps Mode::Ftx Off in wanted_mode, yet the screen is still the target and its
+    // DSP config claims the slot once the abort lets the mode start.
+    a.app.radio.mode = screens::activity::Mode::Off;
+    a.app.radio.data_keyed = true;
+    a.wait(100);
+    assert_eq!(a.app.radio.mode, screens::activity::Mode::Off, "wanted_mode holds FTX back while keyed");
+    assert!(crate::ftx::ftx_dsp_wanted(&a.app));
+    assert!(a.app.ftx_dsp_cfg(&a.live, &a.s).is_some());
+    assert_eq!(a.app.aprs_reason(), SlotReason::Ftx, "open ground FTX is the APRS abort target");
+    // Transmitting ground FTX releases the decoder slot (not an abort target).
+    if let Screen::Ftx(s) = a.app.screen {
+        a.app.screen = Screen::Ftx(Ftx { tx: true, ..s });
+    }
+    assert!(!crate::ftx::ftx_dsp_wanted(&a.app));
+    assert!(a.app.aprs_available(), "transmitting FTX item claims no slot");
+    // Satellite FTX without usable gates claims no slot even while keyed.
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Sat));
+    assert!(!crate::ftx::sat_dsp_wanted(&a.app));
+    assert!(a.app.aprs_available());
+    // Low Power Mode: ground FTX claims nothing even while keyed.
+    a.app.screen = Screen::Ftx(Ftx::new(FtxOp::Ft8));
+    a.app.lpm |= crate::lpm::LPM_ON;
+    assert!(!crate::ftx::ftx_dsp_wanted(&a.app));
+    assert!(a.app.aprs_available());
+    a.app.lpm &= !crate::lpm::LPM_ON;
+    // A local PTT key-up (not our data key-up) does not make the screen the target either.
+    a.app.radio.data_keyed = false;
+    a.app.radio.keyed = Some(0);
+    assert!(!crate::ftx::ftx_dsp_wanted(&a.app));
+    assert!(a.app.aprs_available());
+}
+
+/// T3: while the slot snapshot says an APRS abort is in progress or failed, no APRS data key-up is started, even
+/// though APRS mode still holds slot C; the gate's reason is visible through `aprs_aborting`, and clears when the
+/// slot is available again.
+#[test]
+fn aprs_send_entry_refuses_while_aborting_or_failed() {
+    use crate::screens::transmit::data_key;
+    use ferrite_core::slot::SlotReason;
+    let mut a = A::new();
+    a.app.radio.tx_built = true;
+    a.app.set_region(Some(Region::Us), false);
+    a.app.set.set_callsign(b"VE7XYZ");
+    a.mode(true);
+    a.cmds();
+    assert!(!a.app.aprs_aborting());
+    assert!(data_key(&mut a.app, APRS_SLOT, 0, b"Beacon"));
+    a.cmds();
+    for reason in [SlotReason::Aborting, SlotReason::AbortFailed, SlotReason::Switching, SlotReason::Sstv] {
+        a.app.set_aprs_slot_reason(reason);
+        assert!(!a.app.aprs_available());
+        assert!(!data_key(&mut a.app, APRS_SLOT, 0, b"Beacon"), "{reason:?}");
+        assert!(a.cmds().is_empty(), "{reason:?}: no key-up command");
+        assert_eq!(a.app.aprs_aborting(), matches!(reason, SlotReason::Aborting | SlotReason::AbortFailed));
+    }
+    a.app.set_aprs_slot_reason(SlotReason::None);
+    assert!(a.app.aprs_available());
+    assert!(!a.app.aprs_aborting());
+    assert!(data_key(&mut a.app, APRS_SLOT, 0, b"Beacon"), "available again");
 }
 
 /// APRS-15, APRS-16: C tunes to the region's APRS frequency at the beacon power and is watched whatever Watch
@@ -251,6 +378,29 @@ fn ptt_on_aprs_slot_composes_and_ptt_sends() {
     a.app.key_up(Key::Ptt(1), a.t + 100, &a.s);
 }
 
+/// APRS-18.1 (ferrite#554): with the keypad locked, PTT on the APRS slot opens nothing (compose couldn't be used or
+/// left until unlocked); the locked toast instead, the screen kept, no voice. Keypad, All keys but PTT and All
+/// alike; unlocked, PTT opens it again.
+#[test]
+fn locked_ptt_on_aprs_slot_opens_nothing() {
+    for lock in [crate::settings::Lock::Keypad, crate::settings::Lock::AllButPtt, crate::settings::Lock::All] {
+        let mut a = A::new();
+        a.mode(true);
+        a.app.active = 2;
+        a.app.open(crate::screens::nav::Dest::AprsHeard);
+        a.app.lock = Some(lock);
+        a.cmds();
+        let before = a.app.screen().name();
+        a.press(Key::Ptt(0), 100);
+        assert_eq!(a.app.screen().name(), before, "{lock:?}: the screen kept");
+        assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. })), "no voice");
+        // Unlocked, PTT opens it again (APRS-18).
+        a.app.lock = None;
+        a.press(Key::Ptt(0), 100);
+        assert_ne!(a.app.screen().name(), before, "{lock:?}: unlocked, PTT opens it");
+    }
+}
+
 /// Beacon mode and power (0 5 6 1, 0 5 6 3, APRS-17.1); a mode paused by the old "Beacon on/off" (decision 375
 /// removed it) reads as off.
 #[test]
@@ -271,7 +421,7 @@ fn beacon_settings() {
     assert!(a.cmds().contains(&RadioCmd::SlotParam { slot: 2, param: Param::Power, value: 2 }));
 }
 
-/// APRS-21: the card says the VHF chip is shared while A or B listens on chip 0 too (active or watched).
+/// APRS-21: the card says the APRS slot's chip is shared while A or B listens on that chip too (active or watched).
 #[test]
 fn aprs_shares_the_vhf_chip() {
     let mut a = A::new();
@@ -336,6 +486,14 @@ fn smart_beacons() {
     assert!(beacon_due(&c, last, 40, fix(here, 60, 180)), "a 90 degree turn after 30 s");
     assert!(!beacon_due(&c, last, 20, fix(here, 60, 180)), "not within 30 s of the last");
     assert!(beacon_due(&c, last, 1800, None), "no fix: the slow rate");
+    // A cached fix after losing sky (>10 s old) doesn't keep its frozen speed or trigger turns.
+    let stale_fast = fix(here, 80, 180).map(|f| Fix { age_s: 20, ..f });
+    assert!(!beacon_due(&c, last, 40, stale_fast), "stale fix: no turn from frozen speed/heading");
+    assert!(!beacon_due(&c, last, 180, stale_fast), "stale fix: not at the fast rate");
+    // Starting straight from a parked beacon doesn't fire a false turn against parked heading noise.
+    let parked = Some(LastBeacon::new(0, fix(here, 0, 0)));
+    assert!(!beacon_due(&c, parked, 40, fix(here, 20, 180)), "parked heading ignored on departure");
+    assert!(beacon_due(&c, parked, 180, fix(here, 20, 180)), "departing reaches the moving rate");
 }
 
 /// The simulator's APRS task: retries on APRS-13's schedule, an ack from a heard station on the second try,
@@ -346,16 +504,16 @@ fn engine_timeline() {
     let draft = |to: &[u8]| Draft { to: Buf::from(to), text: Buf::from(b"Test".as_slice()) };
     s.request(Op::Draft(draft(b"VE3KPW-9")));
     assert!(s.request(Op::Send));
-    let n = s.aprs_tick(0, true, true);
+    let n = s.aprs_tick(0, true, true, s.fix());
     assert_eq!(n.tx, Some("Message"));
     assert_eq!(s.message(0).unwrap().state, MsgState::Pending);
     for t in 1..30 {
-        assert!(s.aprs_tick(t, true, true).tx != Some("Message"), "{t}");
+        assert!(s.aprs_tick(t, true, true, s.fix()).tx != Some("Message"), "{t}");
     }
-    assert_eq!(s.aprs_tick(30, true, true).tx, Some("Message"));
+    assert_eq!(s.aprs_tick(30, true, true, s.fix()).tx, Some("Message"));
     assert_eq!(s.message(0).unwrap().state, MsgState::Retrying(2));
     for t in 31..34 {
-        s.aprs_tick(t, true, true);
+        s.aprs_tick(t, true, true, s.fix());
     }
     assert_eq!(s.message(0).unwrap().state, MsgState::Acked, "a heard station acks the second try");
 
@@ -365,7 +523,7 @@ fn engine_timeline() {
     s.request(Op::Send);
     let mut tries = Vec::new();
     for t in 0..800 {
-        let n = s.aprs_tick(t, true, true);
+        let n = s.aprs_tick(t, true, true, s.fix());
         if n.tx == Some("Message") {
             tries.push(t);
         }
@@ -384,11 +542,11 @@ fn engine_timeline() {
     // A timed beacon waits while the relay is the other way, then goes.
     let s = Sample::new();
     s.request(Op::AprsCfg(AprsCfg { beacon: 2, ..AprsCfg::DEFAULT })); // every 1 min
-    assert_eq!(s.aprs_tick(0, true, false).tx, None);
+    assert_eq!(s.aprs_tick(0, true, false, s.fix()).tx, None);
     assert!(s.beacon().waiting);
     let mut sent = None;
     for t in 1..10 {
-        let n = s.aprs_tick(t, true, true);
+        let n = s.aprs_tick(t, true, true, s.fix());
         if n.tx == Some("Beacon") {
             sent = Some(t);
             break;
@@ -399,7 +557,7 @@ fn engine_timeline() {
     assert_eq!(s.beacon().next_s, Some(60));
     // Off: nothing goes.
     for t in 100..400 {
-        assert_eq!(s.aprs_tick(t, false, true).tx, None);
+        assert_eq!(s.aprs_tick(t, false, true, s.fix()).tx, None);
     }
 }
 
@@ -410,12 +568,12 @@ fn card_text() {
     a.mode(true);
     a.app.set_aprs(AprsCfg { beacon: 2, ..*a.app.aprs_cfg() });
     a.tick();
-    a.s.aprs_tick(0, true, false);
+    a.s.aprs_tick(0, true, false, a.app.beacon_fix(a.s.fix()));
     let mut b = Buf::<28>::new();
     a.app.set_vfo(0, 1_407_400); // A on HF holds the relay
     a.app.beacon_text(&a.s, &mut b);
     assert_eq!(b.as_bytes(), b"Beacon waiting: HF");
-    a.s.aprs_tick(1, true, true);
+    a.s.aprs_tick(1, true, true, a.app.beacon_fix(a.s.fix()));
     a.app.beacon_text(&a.s, &mut b);
     assert!(b.as_bytes().starts_with(b"Beacon in "), "{:?}", core::str::from_utf8(b.as_bytes()));
     let mut l = Buf::<80>::new();
@@ -433,15 +591,15 @@ fn path_digipeater_and_after_voice_settings() {
     use crate::screens::groups::{change, reset};
     let mut a = A::new();
     assert_eq!(&*a.app.aprs_cfg().path(), &[b"WIDE1-1".as_slice(), b"WIDE2-1"]);
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(&*a.app.aprs_cfg().path(), &[b"APRSAT".as_slice()], "APRS-26.1: WIDE1-1,WIDE2-1 then APRSAT");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(&*a.app.aprs_cfg().path(), &[b"ARISS".as_slice()], "then ARISS");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert!(a.app.aprs_cfg().path().is_empty(), "then None");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(&*a.app.aprs_cfg().path(), &[b"WIDE1-1".as_slice()]);
-    reset(&mut a.app, &[5, 9, 1]);
+    reset(&mut a.app, &[5, 4, 2]);
     assert_eq!(a.app.aprs_cfg().path().len(), 2);
     assert!(!a.app.aprs_cfg().digi_on(), "APRS-12: off by default");
     change(&mut a.app, &[5, 7, 1], 1);
@@ -466,12 +624,12 @@ fn fx25_on_transmit_setting() {
     let mut a = A::new();
     assert_eq!(a.app.aprs_cfg().fx25, 16);
     for (d, want) in [(1, 32), (1, 64), (1, 0), (1, 16), (-1, 0)] {
-        change(&mut a.app, &[5, 9, 5], d);
+        change(&mut a.app, &[5, 9, 3], d);
         assert_eq!(a.app.aprs_cfg().fx25, want);
     }
     a.tick();
     assert_eq!(a.s.aprs_cfg().fx25, 0, "written back");
-    reset(&mut a.app, &[5, 9, 5]);
+    reset(&mut a.app, &[5, 9, 3]);
     assert_eq!(a.app.aprs_cfg().fx25, 16);
 }
 
@@ -503,7 +661,7 @@ fn beacon_after_voice_on_release() {
         let mut any = false;
         for _ in 0..3 {
             a.wait(1000);
-            any |= a.s.aprs_tick(a.t / 1000, true, true).tx == Some("Beacon");
+            any |= a.s.aprs_tick(a.t / 1000, true, true, a.app.beacon_fix(a.s.fix())).tx == Some("Beacon");
         }
         any
     };
@@ -580,26 +738,196 @@ fn custom_path() {
     // APRS-26: custom keeps value 3 (a radio set to it before APRSAT and ARISS were added still is); unset, it's skipped
     assert!(!a.app.aprs_cfg().path_ok(PATH_CUSTOM), "no custom path: not a choice");
     a.app.set_aprs(crate::aprs::AprsCfg { path: 2, ..*a.app.aprs_cfg() });
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(a.app.aprs_cfg().path, 4, "WIDE1-1,WIDE2-1 then APRSAT, Custom skipped");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(a.app.aprs_cfg().path, 5, "then ARISS");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(a.app.aprs_cfg().path, 0, "then round to None");
     a.app.set_aprs_custom_path(b"WIDE2-2");
     let c = a.app.aprs_cfg();
     assert_eq!((c.path, &*c.path()), (PATH_CUSTOM, &[b"WIDE2-2".as_slice()][..]));
     assert_eq!(c.path_name(), b"WIDE2-2");
-    change(&mut a.app, &[5, 9, 1], 1);
+    change(&mut a.app, &[5, 4, 2], 1);
     assert_eq!(a.app.aprs_cfg().path, 4, "Custom then APRSAT");
-    change(&mut a.app, &[5, 9, 1], -1);
+    change(&mut a.app, &[5, 4, 2], -1);
     assert_eq!(a.app.aprs_cfg().path, PATH_CUSTOM);
     a.app.set_aprs_custom_path(b"WIDE1-1,WIDE2-2");
     assert_eq!(&*a.app.aprs_cfg().path(), &[b"WIDE1-1".as_slice(), b"WIDE2-2"]);
-    reset(&mut a.app, &[5, 9, 2]);
+    reset(&mut a.app, &[5, 4, 3]);
     let c = a.app.aprs_cfg();
     assert!(c.custom_text().is_empty());
     assert_eq!(c.path, PATH_DEFAULT, "forgetting the path in use goes back to the default");
+}
+
+/// The test satellites: ISS on 145.825 MHz (APRS, up = down, qualified), a 437.825 MHz 70 cm APRS satellite
+/// (qualified too), a 2 m APRS satellite with different up and down links (cross-band), a downlink-only one and a
+/// 2 m voice satellite (neither qualified).
+fn sat_test_list() -> [ferrite_core::sat::Sat; 5] {
+    use ferrite_core::sat::{Kind, Sat, Transponder};
+    let tp = |up: u32, down: u32, kind: Kind| Transponder { up, down, kind, ..Default::default() };
+    let name = |n: &[u8]| {
+        let mut b = [0u8; 16];
+        b[..n.len()].copy_from_slice(n);
+        b
+    };
+    let f = ferrite_core::freq::mhz(145) + 82_500;
+    [
+        Sat { id: 25_544, name: name(b"ISS"), tps: [tp(f, f, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 11_111, name: name(b"UHF-APRS"), tps: [tp(43_782_500, 43_782_500, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 22_222, name: name(b"CROSS"), tps: [tp(f + 50_000, f, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 33_333, name: name(b"DOWN"), tps: [tp(0, f, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 44_444, name: name(b"VOICE"), tps: [tp(f, f, Kind::Voice), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+    ]
+}
+
+fn attach_sat_list(app: &mut App) {
+    let sats: &'static [ferrite_core::sat::Sat] = std::boxed::Box::leak(std::boxed::Box::new(sat_test_list()));
+    let d: &'static mut dyn ferrite_core::sat::data::SatData = std::boxed::Box::leak(std::boxed::Box::new(ferrite_core::sat::data::Live::new(ferrite_core::sat::List(sats))));
+    app.sat_attach(d);
+}
+
+/// 0 5 4 4 cycles Off and the qualified satellites only (ISS and UHF-APRS here), writes the NORAD id and nominal
+/// 145.825 / 437.825 MHz snapshots, and Off/reset clear the binding while keeping the satellite path settings; with
+/// no qualified satellites the knob leaves the binding alone, and an id not in the table reads No satellite and
+/// stays non-default.
+#[test]
+fn sat_name_cycle_and_binding() {
+    use crate::aprs::{PATH_CUSTOM, PATH_SAT_DEFAULT};
+    use crate::screens::groups::{change, reset, wired};
+    let mut a = A::new();
+    attach_sat_list(&mut a.app);
+    assert_eq!(a.app.aprs_cfg().sat_path, PATH_SAT_DEFAULT);
+    let mut b = Buf::<24>::new();
+    let dev = ferrite_core::msg::Device::default();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 4], &mut b), Some(false));
+    assert_eq!(b.as_bytes(), b"Off");
+    assert!(!change(&mut a.app, &[5, 4, 4], 0), "no step, no change");
+    assert!(change(&mut a.app, &[5, 4, 4], 1));
+    let c = a.app.aprs_cfg();
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (25_544, 14_582_500, 14_582_500));
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 4], &mut b), Some(true));
+    assert_eq!(b.as_bytes(), b"ISS");
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4], &mut b), Some(true), "0 5 4 row shows the satellite and its dot");
+    assert_eq!(b.as_bytes(), b"ISS");
+    // ISS and UHF-APRS are qualified: +1 steps to UHF-APRS, then wraps back to Off; the others are never offered.
+    assert!(change(&mut a.app, &[5, 4, 4], 1));
+    let c = a.app.aprs_cfg();
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (11_111, 43_782_500, 43_782_500));
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 4], &mut b), Some(true));
+    assert_eq!(b.as_bytes(), b"UHF-APRS");
+    assert!(change(&mut a.app, &[5, 4, 4], 1));
+    assert_eq!((a.app.aprs_cfg().sat_id, a.app.aprs_cfg().sat_down, a.app.aprs_cfg().sat_up), (0, 0, 0));
+    assert!(change(&mut a.app, &[5, 4, 4], -1));
+    assert_eq!(a.app.aprs_cfg().sat_id, 11_111);
+    // Off keeps Sat path and Sat custom path.
+    a.app.set_aprs_sat_custom_path(b"WIDE2-2");
+    assert_eq!(a.app.aprs_cfg().sat_path, PATH_CUSTOM);
+    assert!(change(&mut a.app, &[5, 4, 4], 1));
+    let c = a.app.aprs_cfg();
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (0, 0, 0));
+    assert_eq!((c.sat_path, c.sat_custom_text()), (PATH_CUSTOM, &b"WIDE2-2"[..]));
+    // reset (#) clears the binding and keeps the satellite path settings too.
+    change(&mut a.app, &[5, 4, 4], -1);
+    assert_eq!(a.app.aprs_cfg().sat_id, 11_111);
+    reset(&mut a.app, &[5, 4, 4]);
+    let c = a.app.aprs_cfg();
+    assert_eq!((c.sat_id, c.sat_down, c.sat_up), (0, 0, 0));
+    assert_eq!((c.sat_path, c.sat_custom_text()), (PATH_CUSTOM, &b"WIDE2-2"[..]));
+    // Unbound: 0 5 4 shows the APRS frequency.
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4], &mut b), Some(true));
+    assert_eq!(b.as_bytes(), crate::slot::mhz3(a.app.aprs_freq()).as_bytes());
+    // No qualified satellites (none attached): the knob doesn't move the binding.
+    let mut a = A::new();
+    assert!(!change(&mut a.app, &[5, 4, 4], 1));
+    assert_eq!(a.app.aprs_cfg().sat_id, 0);
+    let mut c = *a.app.aprs_cfg();
+    (c.sat_id, c.sat_down, c.sat_up) = (25_544, 14_582_500, 14_582_500);
+    a.app.set_aprs(c);
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 4], &mut b), Some(true), "missing id is still non-default");
+    assert_eq!(b.as_bytes(), b"No satellite");
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4], &mut b), Some(true));
+    assert_eq!(b.as_bytes(), b"No satellite");
+    assert!(!change(&mut a.app, &[5, 4, 4], 1), "no qualified satellites: unchanged");
+    assert!(!change(&mut a.app, &[5, 4, 4], -1), "no qualified satellites: unchanged");
+    assert_eq!((a.app.aprs_cfg().sat_id, a.app.aprs_cfg().sat_down, a.app.aprs_cfg().sat_up), (25_544, 14_582_500, 14_582_500));
+}
+
+/// 0 5 4 4 cycles the qualified satellites in table order (skipping the unqualified ones between them).
+#[test]
+fn sat_name_cycle_follows_table_order() {
+    use crate::screens::groups::change;
+    use ferrite_core::sat::{Kind, Sat, Transponder};
+    let tp = |f: u32, kind: Kind| Transponder { up: f, down: f, kind, ..Default::default() };
+    let name = |n: &[u8]| {
+        let mut b = [0u8; 16];
+        b[..n.len()].copy_from_slice(n);
+        b
+    };
+    let f = ferrite_core::freq::mhz(145) + 82_500;
+    let sats = [
+        Sat { id: 30_001, name: name(b"FIRST"), tps: [tp(f, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 30_009, name: name(b"VOICE"), tps: [tp(f, Kind::Voice), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 30_002, name: name(b"SECOND"), tps: [tp(f + 25_000, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+        Sat { id: 30_003, name: name(b"THIRD"), tps: [tp(f + 50_000, Kind::Aprs), Default::default(), Default::default(), Default::default(), Default::default()], ntp: 1, ..Default::default() },
+    ];
+    let sats: &'static [Sat] = std::boxed::Box::leak(std::boxed::Box::new(sats));
+    let mut a = A::new();
+    let d: &'static mut dyn ferrite_core::sat::data::SatData = std::boxed::Box::leak(std::boxed::Box::new(ferrite_core::sat::data::Live::new(ferrite_core::sat::List(sats))));
+    a.app.sat_attach(d);
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        change(&mut a.app, &[5, 4, 4], 1);
+        seen.push(a.app.aprs_cfg().sat_id);
+    }
+    assert_eq!(seen, [30_001, 30_002, 30_003, 0, 30_001], "+1 in table order, Off between ends");
+    for _ in 0..4 {
+        change(&mut a.app, &[5, 4, 4], -1);
+        seen.push(a.app.aprs_cfg().sat_id);
+    }
+    assert_eq!(&seen[5..], &[0, 30_003, 30_002, 30_001], "-1 in table order");
+}
+
+/// 0 5 4 5 Sat path steps PATHS like 0 5 4 2, skips Custom until 0 5 4 6 is set, and resets to ARISS; # on
+/// Sat custom path clears it and returns a Sat path on Custom to the default.
+#[test]
+fn sat_path_and_custom_path() {
+    use crate::aprs::{PATH_CUSTOM, PATH_SAT_DEFAULT};
+    use crate::screens::groups::{change, reset, wired};
+    let mut a = A::new();
+    let dev = ferrite_core::msg::Device::default();
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 5], &mut b), Some(false));
+    assert_eq!(b.as_bytes(), b"ARISS");
+    assert!(!a.app.aprs_cfg().sat_path_ok(PATH_CUSTOM), "Custom not offered before it is typed");
+    assert!(change(&mut a.app, &[5, 4, 5], 1));
+    assert_eq!(a.app.aprs_cfg().sat_path, 0, "ARISS then None");
+    assert!(change(&mut a.app, &[5, 4, 5], -1));
+    assert_eq!(a.app.aprs_cfg().sat_path, PATH_SAT_DEFAULT);
+    assert!(change(&mut a.app, &[5, 4, 5], -1));
+    assert_eq!(a.app.aprs_cfg().sat_path, 4, "ARISS then APRSAT");
+    reset(&mut a.app, &[5, 4, 5]);
+    assert_eq!(a.app.aprs_cfg().sat_path, PATH_SAT_DEFAULT);
+    a.app.set_aprs_sat_custom_path(b"WIDE2-2");
+    let c = a.app.aprs_cfg();
+    assert_eq!((c.sat_path, c.sat_path_name()), (PATH_CUSTOM, &b"WIDE2-2"[..]));
+    change(&mut a.app, &[5, 4, 5], 1);
+    assert_eq!(a.app.aprs_cfg().sat_path, 4, "Custom then APRSAT");
+    change(&mut a.app, &[5, 4, 5], -1);
+    assert_eq!(a.app.aprs_cfg().sat_path, PATH_CUSTOM);
+    let mut b = Buf::<24>::new();
+    assert_eq!(wired(&a.app, &dev, &[5, 4, 6], &mut b), Some(true));
+    assert_eq!(b.as_bytes(), b"WIDE2-2");
+    reset(&mut a.app, &[5, 4, 6]);
+    let c = a.app.aprs_cfg();
+    assert!(c.sat_custom_text().is_empty());
+    assert_eq!(c.sat_path, PATH_SAT_DEFAULT, "forgetting the satellite path in use goes back to the default");
 }
 
 /// SETUP-13 (decision 174): a callsign over 6 characters (VE7TEST) is kept for CW ID, but APRS refuses to send with
@@ -658,7 +986,7 @@ fn a_message_to_you_plays_the_message_sound() {
     a.cmds();
     a.app.notify_message(b"VE7GPL", b"hello");
     assert!(a.cmds().contains(&RadioCmd::Chime { sound: CHIME_DEFAULT, level: 11 }), "APRS-6.2: Max by default");
-    a.app.notify(b"Pager", b"a page", false);
+    a.app.notify(b"APRS", b"a packet");
     assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Chime { .. })), "only messages to you");
     a.app.set_aprs(AprsCfg { sound: 0, ..*a.app.aprs_cfg() });
     a.app.notify_message(b"VE7GPL", b"again");
@@ -896,13 +1224,7 @@ fn aprs_mode_selector_off_tracker_on_kiss() {
     assert_eq!((a.app.set.kiss_port, a.app.set.kiss_via), (1, 1), "0 5 8 moves KISS to the cable");
     change(&mut a.app, &[5, 3], 1);
     a.tick();
-    // DEC-20, APRS-29.3: Pager after KISS, the same switch as 0 4 2 2
-    assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Pager".into(), Some(Holder::Pager), 0));
-    assert!(a.app.set.pocsag_on && !a.app.set.aprs_mode && !a.app.set.tracker);
-    change(&mut a.app, &[5, 3], 1);
-    a.tick();
     assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Off".into(), None, 0));
-    assert!(!a.app.set.pocsag_on, "leaving Pager turns Decode off");
     assert_eq!(a.app.set.kiss_via, 1, "the port is kept");
     // A beacon mode of the user's own stays when leaving Tracker.
     a.app.set_aprs(AprsCfg { beacon: 3, ..*a.app.aprs_cfg() }); // every 2 min
@@ -910,24 +1232,6 @@ fn aprs_mode_selector_off_tracker_on_kiss() {
     assert_eq!(a.app.aprs_cfg().beacon, 3, "already automatic: kept");
     change(&mut a.app, &[5, 3], 1);
     assert_eq!(a.app.aprs_cfg().beacon, 3);
-}
-
-/// MODE-5.1, DEC-20: Pager mode's C blocks home's strip as APRS's does: C active on the single + scope layout, no
-/// sweep (the pager decoder would hear nothing); A active, the strip sweeps and # pauses it, as beside APRS.
-#[test]
-fn pager_slot_blocks_the_strip_like_aprs() {
-    use crate::screens::activity::Mode;
-    let mut a = A::new();
-    a.app.set_pager(true);
-    a.app.set_layout(1);
-    a.app.active = APRS_SLOT;
-    a.wait(700);
-    assert!(a.app.pager_on(), "Pager mode holds C");
-    assert!(a.app.strip_blocked() && !a.app.strip_pausable());
-    assert_ne!(a.app.radio.mode, Mode::Strip, "no sweep around the pager slot");
-    a.app.active = 0;
-    a.wait(700);
-    assert!(!a.app.strip_blocked() && a.app.strip_pausable(), "A active: the strip sweeps, # can pause it");
 }
 
 /// KISS-2, KISS-3, TX-50 (the 0.9.9 report "KISS TX over Bluetooth": counted as sent, never heard): a client's

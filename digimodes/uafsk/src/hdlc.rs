@@ -51,6 +51,27 @@ impl Deframer {
         }
     }
 
+    /// Write a fresh deframer into `dst` without a 330-byte stack temporary.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased for the duration of the call. The previous
+    /// contents, if any, are overwritten and not dropped (`Deframer` has no destructor).
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).buf).cast::<u8>(), 0, MAX_FRAME);
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+            core::ptr::addr_of_mut!((*dst).byte).write(0);
+            core::ptr::addr_of_mut!((*dst).nbits).write(0);
+            core::ptr::addr_of_mut!((*dst).ones).write(0);
+            core::ptr::addr_of_mut!((*dst).in_frame).write(false);
+            core::ptr::addr_of_mut!((*dst).k).write(0);
+            core::ptr::addr_of_mut!((*dst).pend).write((u16::MAX, 0));
+            core::ptr::addr_of_mut!((*dst).low).write([(u16::MAX, 0); MAX_REPAIR]);
+            core::ptr::addr_of_mut!((*dst).repaired).write(false);
+            core::ptr::addr_of_mut!((*dst).bad).write(0);
+        }
+    }
+
     /// Try flipping up to `k` (0 to [`MAX_REPAIR`]) least confident symbols of a frame that fails its FCS.
     pub fn set_repair(&mut self, k: u8) {
         self.k = k.min(MAX_REPAIR as u8);

@@ -216,8 +216,7 @@ mod tests {
 
     fn app() -> App {
         let set: &'static mut crate::settings::Settings = std::boxed::Box::leak(std::boxed::Box::new(crate::settings::Settings::DEFAULT));
-        let alert = std::boxed::Box::leak(std::boxed::Box::new(crate::screens::alert::AlertInfo::NONE));
-        App::new(set, alert)
+        App::new(set)
     }
 
     /// The commands a feed sends.
@@ -274,6 +273,7 @@ mod tests {
         let store = Sample::new();
         let mut app = app();
         crate::local::tick(&mut app, &store);
+        crate::screens::zones::finish_zones_scan(&mut app, &store);
         app.set_channel(0, crate::local::LOCAL, 0, &store);
         let want: std::vec::Vec<u16> = (0..app.local().len()).filter_map(|i| app.local().num(i)).collect();
         assert!(!want.is_empty());

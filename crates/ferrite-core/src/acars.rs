@@ -485,7 +485,7 @@ pub struct Log<const N: usize, const POOL: usize> {
     recent_at: u8,
     /// Moves on with every change (the screens draw again).
     pub version: u32,
-    /// Frames since power-on, those with a bad CRC, and copies dropped.
+    /// Frames since power-on, those with a bad CRC, and copies dropped (ACARS-2.3, ACARS-2.6).
     pub frames: u16,
     pub bad: u16,
     pub dups: u16,
@@ -662,6 +662,9 @@ impl<const N: usize, const POOL: usize> Log<N, POOL> {
         if text.is_empty() && self.repeat(&m) {
             return;
         }
+        if self.copy(&m, text) {
+            return;
+        }
         let at = self.room(text.len(), PARTS);
         self.store(at, text);
         self.put(Msg { at: at as u16, len: text.len() as u16, ..m });
@@ -687,6 +690,46 @@ impl<const N: usize, const POOL: usize> Log<N, POOL> {
         self.msgs[at(0)] = Msg { repeats, at: o.at, len: 0, ..*m };
         self.version = self.version.wrapping_add(1);
         true
+    }
+
+    /// ACARS-2.6 (ferrite#853): a downlink block of which a copy is listed, one of the two with a bad CRC (the same
+    /// aircraft, label and message number, a single block, within [`DUP_S`]): one row, the better copy's (a good CRC,
+    /// else fewer characters with parity wrong), in the listed row's place. True: taken care of.
+    fn copy(&mut self, m: &Msg, text: &[u8]) -> bool {
+        if m.up() || m.msgno == [0; 4] {
+            return false; // (an uplink has no message number to tell its blocks apart)
+        }
+        let find = |l: &Self| {
+            (0..(l.count as usize).min(RECENT)).map(|i| l.row(i)).find(|&k| {
+                let o = &l.msgs[k];
+                (o.reg, o.msgno, o.label, o.up(), o.blocks) == (m.reg, m.msgno, m.label, false, 1)
+                    && (!o.crc_ok() || !m.crc_ok())
+                    && m.at_s.wrapping_sub(o.at_s) < DUP_S
+            })
+        };
+        let Some(k) = find(self) else { return false };
+        self.dups = self.dups.saturating_add(1);
+        let o = self.msgs[k];
+        let better = if m.crc_ok() != o.crc_ok() { m.crc_ok() } else { m.parity < o.parity };
+        if better {
+            let at = self.room(text.len(), PARTS);
+            self.store(at, text);
+            let new = Msg { at: at as u16, len: text.len() as u16, ..*m };
+            // (the room taken may have dropped the old row, the oldest's text written over: then a row of its own)
+            match find(self) {
+                Some(k) => {
+                    self.msgs[k] = new;
+                    self.version = self.version.wrapping_add(1);
+                }
+                None => self.put(new),
+            }
+        }
+        true
+    }
+
+    /// Row `i`'s index in `msgs`, 0 the newest.
+    fn row(&self, i: usize) -> usize {
+        (self.head as usize + N - 1 - i) % N
     }
 
     /// Where `len` bytes of text go in the pool: at the write point, or at its start when they don't fit before the
@@ -1196,6 +1239,53 @@ mod tests {
         let (m, _) = l.get(0).unwrap();
         assert!(!m.crc_ok());
         assert_eq!((l.bad, l.frames), (1, 1));
+    }
+
+    /// ACARS-2.6 (ferrite#853): copies of one block with bad CRCs (a burst whose front ends read it differently)
+    /// make one row, the better copy's: a good CRC over a bad one whichever came first, else fewer characters with
+    /// parity wrong. Another message number, an uplink or a copy after 60 s is a row of its own.
+    #[test]
+    fn bad_copies_make_one_row() {
+        let damaged = |f: &Fields, bits: &[usize]| {
+            let mut b = frame(f);
+            for &i in bits {
+                b[i] ^= 1;
+            }
+            parse(&b).unwrap()
+        };
+        let good = parse(&frame(&DOWN)).unwrap();
+        let (p1, p3) = (damaged(&DOWN, &[30]), damaged(&DOWN, &[30, 31, 32]));
+        assert!(!p1.crc_ok && p1.parity == 1 && p3.parity == 3);
+        // bad, then good: the good one in its place
+        let mut l = L::new();
+        l.push(&p3, 0, 10);
+        l.push(&good, 0, 11);
+        assert_eq!((l.len(), l.dups), (1, 1));
+        assert!(l.get(0).unwrap().0.crc_ok());
+        assert_eq!(l.get(0).unwrap().1, DOWN.text);
+        // good, then bad: kept as it was
+        l.push(&p1, 0, 12);
+        assert_eq!((l.len(), l.dups), (1, 2));
+        assert!(l.get(0).unwrap().0.crc_ok());
+        // bad copies: the one with fewer parity errors, whichever came first
+        for (a, b) in [(&p3, &p1), (&p1, &p3)] {
+            let mut l = L::new();
+            l.push(a, 0, 10);
+            l.push(b, 0, 11);
+            assert_eq!(l.len(), 1);
+            assert_eq!(l.get(0).unwrap().0.parity, 1);
+        }
+        // not copies: another message number, after 60 s, an uplink
+        let mut l = L::new();
+        l.push(&p1, 0, 10);
+        l.push(&damaged(&Fields { msgno: b"M02A", ..DOWN }, &[30]), 0, 11);
+        l.push(&p3, 0, 10 + DUP_S);
+        assert_eq!(l.len(), 3);
+        let up = Fields { block: b'A', msgno: b"", flight: b"", label: *b"C1", text: b"UPLINK", ..DOWN };
+        let mut l = L::new();
+        l.push(&damaged(&up, &[20]), 0, 10);
+        l.push(&damaged(&up, &[20, 21, 22]), 0, 11);
+        assert_eq!(l.len(), 2);
     }
 
     /// ACARS-2.4: an uplink's blocks joined by aircraft, label and mode.

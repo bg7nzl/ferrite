@@ -340,7 +340,7 @@ class FakeFerrite:
         out = [f'screen {sid} {q(sid)} title=""',
                f"state frame=1 ago=0 dark={dark} locked=0 active={'ABC'[self.active]} keyed={keyed} "
                f"remote={int(self.keyed is not None)} mode={'xb' if self.xb else 'off'} fm=0",
-               f"bar lock=0 scan={int(any(self.scan))} watch={self.bar_watch(sid)} inbox=0 alert=0 gps=off bt=0 "
+               f"bar lock=0 scan={int(any(self.scan))} watch={self.bar_watch(sid)} inbox=0 gps=off bt=0 "
                f"battery=80 low=0 cutoff=0 dry={int(self.dry_tx)} clock=- utc=0"]
         if self.toast and now < self.toast[2]:
             out.append(f"toast {q(self.toast[0])} {q(self.toast[1])}")

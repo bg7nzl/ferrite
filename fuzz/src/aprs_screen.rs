@@ -35,7 +35,6 @@ pub struct AprsUi {
     live: LiveAll,
     dev: Device,
     set: *mut ferrite_app::settings::Settings,
-    alert: *mut ferrite_app::screens::alert::AlertInfo,
 }
 
 /// The screens a receive can be drawn under.
@@ -51,18 +50,16 @@ fn mount(f: SimFlash) -> Store {
 }
 
 impl AprsUi {
-    /// APRS mode on (slot C), our callsign set, popups on, the screen light on; `ssid` our SSID (0 5 5 1).
+    /// APRS mode on (slot C), our callsign set, the screen light on; `ssid` our SSID (0 5 5 1).
     pub fn new(flags: u8) -> Self {
         let set = Box::into_raw(Box::new(ferrite_app::settings::Settings::DEFAULT));
-        let alert = Box::into_raw(Box::new(ferrite_app::screens::alert::AlertInfo::NONE));
-        // SAFETY: both live until Drop, after the App that borrows them is gone
-        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }, unsafe { &mut *alert }));
-        let mut u = AprsUi { app: Some(app), store: Some(Box::new(mount(SimFlash::new()))), fb: ferrite_ui::fb::FrameBuffer::new(), t: 1000, live: Default::default(), dev: Default::default(), set, alert };
+        // SAFETY: it lives until Drop, after the App that borrows it is gone
+        let app = Box::new(ferrite_app::App::new(unsafe { &mut *set }));
+        let mut u = AprsUi { app: Some(app), store: Some(Box::new(mount(SimFlash::new()))), fb: ferrite_ui::fb::FrameBuffer::new(), t: 1000, live: Default::default(), dev: Default::default(), set };
         {
             let s = u.app().settings_mut();
             s.set_callsign(ME);
             s.aprs_mode = true;
-            s.popups = flags & 1 != 0;
             s.decode_log = flags & 2 != 0;
             s.backlight = 0;
         }
@@ -95,7 +92,8 @@ impl AprsUi {
         let app = self.app.as_deref_mut().unwrap();
         let store = self.store.as_deref().unwrap();
         let extra = &store.extra;
-        let rx = extra.aprs.receive(f, now_s, me.as_bytes(), &extra.cfg());
+        let aprs = extra.aprs_live().expect("host keeps the inline APRS state");
+        let rx = aprs.receive(f, now_s, me.as_bytes(), &extra.cfg());
         if let Some(s) = Data::station(store, 0).filter(|_| rx.row) {
             store.heard_row(&s);
         }
@@ -137,16 +135,17 @@ impl AprsUi {
         let send = self.app().aprs_sending();
         let store = self.store.as_deref().unwrap();
         let extra = &store.extra;
-        if let Some(to) = extra.aprs.reply_now(now_s) {
+        let aprs = extra.aprs_live().expect("host keeps the inline APRS state");
+        if let Some(to) = aprs.reply_now(now_s) {
             let cfg = extra.cfg();
-            if !me.is_empty() && extra.aprs.room() && store.message_in(false, to.as_bytes(), cfg.reply_text(), 0) {
-                extra.aprs.send(to.as_bytes(), cfg.reply_text());
+            if !me.is_empty() && aprs.room() && store.message_in(false, to.as_bytes(), cfg.reply_text(), 0) {
+                aprs.send(to.as_bytes(), cfg.reply_text());
             }
         }
         let cfg = extra.cfg();
         let mut out = [0u8; FRAME_MAX];
         let fix = self.app.as_deref().unwrap().beacon_fix(store.fix());
-        let t = extra.aprs.tick(now_s, send, true, me.as_bytes(), fix, &cfg, &mut out);
+        let t = aprs.tick(now_s, send, true, me.as_bytes(), fix, &cfg, &mut out);
         for (peer, text, st) in t.states.into_iter().flatten() {
             store.message_state(peer.as_bytes(), text.as_bytes(), st);
         }
@@ -155,7 +154,7 @@ impl AprsUi {
         }
         assert!(t.len <= FRAME_MAX);
         if t.len > 0 && t.what == "Beacon" {
-            extra.aprs.beacon_sent(now_s);
+            aprs.beacon_sent(now_s);
             extra.changed();
         }
         self.storage();
@@ -184,9 +183,10 @@ impl AprsUi {
         let (f, _) = old.into_parts();
         let s = Box::new(mount(f));
         let now_s = self.now_s();
-        s.heard_rows(ferrite_app::aprs::HEARD_MAX as usize, &mut |st, seq| s.extra.aprs.restore(&st, seq, now_s));
+        let aprs = s.extra.aprs_live().expect("host keeps the inline APRS state");
+        s.heard_rows(ferrite_app::aprs::HEARD_MAX as usize, &mut |st, seq| aprs.restore(&st, seq, now_s));
         if let Some(n) = s.last_sent_id() {
-            s.extra.aprs.after_id(n);
+            aprs.after_id(n);
         }
         self.store = Some(s);
         let call = self.app().aprs_call();
@@ -283,7 +283,6 @@ impl Drop for AprsUi {
         // SAFETY: from Box::into_raw in new; the App that borrowed them is dropped
         unsafe {
             drop(Box::from_raw(self.set));
-            drop(Box::from_raw(self.alert));
         }
     }
 }
@@ -292,7 +291,7 @@ fn log_event(freq: ferrite_core::freq::Freq10, name: &[u8], text: &[u8]) -> Even
     Event { part: 0, src: Src::Aprs, ago_s: 0, freq, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) }
 }
 
-/// The whole path. Input: a byte of flags (popups, the decode log, a clock), then operations: a frame (a length
+/// The whole path. Input: a byte of flags (bit 1 the decode log, bit 2 a clock), then operations: a frame (a length
 /// byte, two for a long one, then its bytes), a key (held up to 2.5 s), the knob, time passing (seconds to days),
 /// a screen opened, a draw, a power cycle, the readback alone. A draw after each operation; at the end every page.
 pub fn aprs_screen(data: &[u8]) {

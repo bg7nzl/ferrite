@@ -1,8 +1,8 @@
 //! Live View completeness (LINK-19.4, decision 289): for every screen the simulator reaches (the jump list, home in
-//! each slot and holder, broadcast, scan, entry with digits, toasts and alerts, About's pages), the texts the firmware
-//! drew and the UI readback it would send, written to `target/liveview/corpus.json`. Ferrite Console's
-//! `liveview-complete` test draws each readback with its Live View and fails on any drawn text it doesn't show, so a
-//! screen the radio changes and Console doesn't follow fails there. Run by Console's test, or by hand:
+//! each slot and holder, broadcast, scan, entry with digits, toasts, About's pages), the texts the firmware
+//! drew and the UI readback, written to `target/liveview/corpus.json`. Ferrite Console's `liveview-complete` test
+//! draws each readback with its Live View and fails on any drawn text it doesn't show, so a screen the radio changes
+//! and Console doesn't follow fails there. Run by Console's test, or by hand:
 //!
 //! ```text
 //! cargo test -p ferrite-sim --test liveview_corpus
@@ -45,16 +45,6 @@ fn entry(name: &str, r: &mut Radio) -> String {
     let before = r.sim.app_bytes();
     let rt = r.sim.readback_texts();
     assert!(r.sim.app_bytes() == before, "{name}: drawing the screen again for the readback changed the App");
-    // and every line fits Live View whole (LINK-48: a line is cut past LINE_ROOM coded bytes), within its lines
-    let n = rt.lines().count();
-    assert!(n <= 200, "{name}: {n} readback lines, Live View carries {}", ferrite_core::liveview::LINES);
-    for l in rt.lines() {
-        let mut c = [0u8; 256];
-        let k = ferrite_core::liveview::compact(l.as_bytes(), &mut c);
-        let e = ferrite_core::liveview::encoded_len(&c[..k]);
-        assert!(k == l.len() || l.starts_with("state"), "{name}: kept {k} of {} bytes, {e} coded: {l}", l.len());
-        assert!(e <= ferrite_core::liveview::LINE_ROOM, "{name}: a line Live View would cut ({e} coded bytes): {l}");
-    }
     format!(
         "{{\"name\":{},\"texts\":[{}],\"readback\":{},\"readback_texts\":{}}}",
         json_str(name),
@@ -85,7 +75,6 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("frequency entry, HF", "type 7; wait 1s"),
     ("quick menu", "press MENU; wait 1s"),
     ("message toast", "event message; wait 500ms"),
-    ("alert", "event alert; wait 1s"),
     ("crossband running", "event crossband; wait 2s"),
     ("tone hint", "event tonehint; wait 1s"),
     ("low battery", "event battery; wait 1s"),

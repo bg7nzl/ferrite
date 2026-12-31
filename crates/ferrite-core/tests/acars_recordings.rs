@@ -44,3 +44,27 @@ fn recordings_decode() {
         assert!(good >= want, "{name}: {good} good frames, want {want}");
     }
 }
+
+/// Not a test: the good and bad frames from each WAV in `ACARS_SWEEP` (a folder), for comparing decoder changes on
+/// `tools/acars_synth.py`'s files. `cargo test -p ferrite-core --test acars_recordings sweep -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sweep() {
+    let Ok(dir) = std::env::var("ACARS_SWEEP") else { return };
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    files.sort();
+    let (mut tg, mut tb) = (0, 0);
+    for p in files {
+        let (x, rate) = read_wav(&p).unwrap();
+        let x = resample(&x, rate, 24_000);
+        let mut d = Demod::new(24_000);
+        let (mut good, mut bad) = (0, 0);
+        d.feed(&x, |f| match parse(f) {
+            Ok(fr) if fr.crc_ok => good += 1,
+            _ => bad += 1,
+        });
+        (tg, tb) = (tg + good, tb + bad);
+        eprintln!("SWEEP {:<18} {good:>3} good {bad:>3} bad", p.file_stem().unwrap().to_string_lossy());
+    }
+    eprintln!("SWEEP total {tg} good {tb} bad");
+}

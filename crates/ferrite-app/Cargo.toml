@@ -8,7 +8,14 @@ publish.workspace = true
 description = "Ferrite's UI state machine: keys and the radio's snapshot in, radio commands and screen redraws out; shared by the firmware's UI task and the simulator"
 
 [features]
-default = ["vt100", "line-cmds"]
+default = ["vt100", "line-cmds", "acars", "lz"]
+# LINK-51: the shared link compression block (`Z` frames). The firmware images no longer enable it (Dec 27, 2026);
+# it stays on by default here for the simulator, old firmware, Console and the tests.
+lz = []
+# ACARS (chapter 27b): the messages heard since power-on, kept in the radio's `RadioData` for the ACARS screen. The
+# receive-only user firmware build leaves it off (its DSP and UI task slots go too); the tx user build and the
+# bench build enable it, and the simulator and the tools keep it.
+acars = ["ferrite-core/acars"]
 # The terminal's full-screen VT100 pages (decision 342): templates in a pack (`src/term/pages.vt`, compiled by
 # build.rs) and their interpreter. Without it the cable terminal is a plain command line; the line commands
 # (TERM-12), dump and load stay either way (Console and the tools use them).
@@ -23,9 +30,10 @@ line-cmds = []
 
 [dependencies]
 ufmt.workspace = true
-ferrite-core.workspace = true
+ferrite-core = { workspace = true, default-features = false }
 ferrite-ui.workspace = true
 uaprs.workspace = true # smart beaconing (APRS-24)
+esftx.workspace = true
 
 [dev-dependencies]
 ferrite-ui = { workspace = true, features = ["std", "clipcheck"] }

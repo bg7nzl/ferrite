@@ -135,6 +135,21 @@ impl Collector {
         Collector { block: [0; MAX_BLOCK], nbits: 0, id: 0, tag_errors: 0, full: false }
     }
 
+    /// Write a fresh collector into `dst` without a block-sized stack temporary.
+    ///
+    /// # Safety
+    /// `dst` must be aligned, writable, and unaliased for the duration of the call. The previous
+    /// contents, if any, are overwritten and not dropped (`Collector` has no destructor).
+    pub unsafe fn init_in_place(dst: *mut Self) {
+        unsafe {
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).block).cast::<u8>(), 0, MAX_BLOCK);
+            core::ptr::addr_of_mut!((*dst).nbits).write(0);
+            core::ptr::addr_of_mut!((*dst).id).write(0);
+            core::ptr::addr_of_mut!((*dst).tag_errors).write(0);
+            core::ptr::addr_of_mut!((*dst).full).write(false);
+        }
+    }
+
     /// Collect the block behind `tag` from the next bit on (whatever it held is dropped).
     pub fn start(&mut self, tag: Tag) {
         self.id = tag.mode.id;

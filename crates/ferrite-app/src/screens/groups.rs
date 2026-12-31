@@ -90,6 +90,7 @@ const G2: [Entry; 6] = [
     Entry(concat!("Local zone|50 km|", txtc!("A zone of the channels within this range of you, nearest first. Needs a GPS fix or the fixed position (0 6 9)."))),
     Entry(concat!("FM broadcast||", txtc!("Step, AGC, radio monitor, sleep timer."))),
 ];
+#[cfg(feature = "acars")]
 const G3: [Entry; 8] = [
     Entry(concat!("Band scope|60 bars|", txtc!("Bars, step, speed, trigger, waterfall."))),
     Entry(concat!("Frequency counter||", txtc!("Find a nearby transmitter's frequency."))),
@@ -100,18 +101,24 @@ const G3: [Entry; 8] = [
     Entry(concat!("SSTV||", txtc!("Receive and send pictures."))),
     Entry(concat!("ACARS||", txtc!("Aircraft data messages (on trial)."))),
 ];
-const G4: [Entry; 5] = [
-    Entry(concat!("Event log||", txtc!("Every decode and alert."))),
-    Entry(concat!("POCSAG|439.9875|", txtc!("Pager frequency and capcode filter."))),
-    Entry(concat!("DTMF decode|On|", txtc!("DTMF digits heard, on the slot's card."))),
-    Entry(concat!("Popups|On|", txtc!("A 3 s toast for each decode."))),
-    Entry(concat!("Weather alerts|On|", txtc!("SAME and your location codes."))),
+#[cfg(not(feature = "acars"))]
+const G3: [Entry; 7] = [
+    Entry(concat!("Band scope|60 bars|", txtc!("Bars, step, speed, trigger, waterfall."))),
+    Entry(concat!("Frequency counter||", txtc!("Find a nearby transmitter's frequency."))),
+    Entry(concat!("HF mode||", txtc!("Below 64 MHz. Everything else pauses."))),
+    Entry(concat!("Crossband repeater||", txtc!("Repeat one slot's band on another's."))),
+    Entry(concat!("Tone search||", txtc!("Find the CTCSS or DCS in use."))),
+    Entry(concat!("Satellites||", txtc!("Passes, pointing and Doppler for FM satellites."))),
+    Entry(concat!("SSTV||", txtc!("Receive and send pictures."))),
+];
+const G4: [Entry; 1] = [
+    Entry(concat!("FTX||", txtc!("FTX monitor (PoC)."))),
 ];
 const G5: [Entry; 9] = [
     Entry(concat!("Heard||", txtc!("Stations heard, newest first."))),
     Entry(concat!("Messages||", txtc!("Messages sent to you and by you."))),
-    Entry(concat!("APRS mode|Off|", txtc!("Off, Tracker (beacons only), On, KISS or Pager."))),
-    Entry(concat!("Frequency|144.390|", txtc!("OK types it; # the region's."))),
+    Entry(concat!("APRS mode|Off|", txtc!("Off, Tracker (beacons only), On or KISS."))),
+    Entry(concat!("Freq/path|144.390|", txtc!("Frequency, path and satellite."))),
     Entry(concat!("My station|SSID 9|", txtc!("SSID, symbol, comment, position."))),
     Entry(concat!("Beacon|Off|", txtc!("When to beacon: manual, timed, smart."))),
     Entry(concat!("Digipeat|Off|", txtc!("Relay others' packets."))),
@@ -165,10 +172,10 @@ const G9: [Entry; 9] = [
 /// The nine groups' items (MENU 0 1 to MENU 0 9).
 pub(crate) const GROUP_ITEMS: [&[Entry]; 9] = [&G1, &G2, &G3, &G4, &G5, &G6, &G7, &G8, &G9];
 /// Short names for the status bar (up to 10 characters).
-const SHORT: [&str; 9] = ["Scan", "Channels", "Tools", "Decoders", "APRS", "GPS", "Display", "Transmit", "System"];
+const SHORT: [&str; 9] = ["Scan", "Channels", "Tools", "FTX", "APRS", "GPS", "Display", "Transmit", "System"];
 
 /// The third-level lists, by group and item.
-pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
+pub(crate) const SUBS: [((u8, u8), &[Entry]); 22] = [
     ((1, 6), &[
         Entry(concat!("Pause time|1 min|", txtc!("# on home pauses watch this long."))),
         Entry(concat!("Direction|Up|", txtc!("Scan up or down."))),
@@ -189,17 +196,13 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Waterfall row|On|", txtc!("History under the scope."))),
         Entry(concat!("Open band scope||", txtc!("Sweep around the active slot. Home: hold 1."))),
     ]),
-    ((4, 2), &[
-        Entry(concat!("Pages||", txtc!("Pages heard, newest first."))),
-        Entry(concat!("Decode|Off|", txtc!("Pager mode: takes slot C from APRS."))),
-        Entry(concat!("Frequency|439.9875|", txtc!("The pager channel, any baud; OK types it."))),
-        Entry(concat!("Capcode filter|None|", txtc!("Only this capcode: OK types it, # clears it."))),
-        Entry(concat!("Speed|1200|", txtc!("The channel's baud: ham paging is 1200."))),
-        Entry(concat!("Named only|Off|", txtc!("Only pages from capcodes with a name."))),
-    ]),
-    ((4, 5), &[
-        Entry(concat!("SAME|On|", txtc!("Decode weather alerts."))),
-        Entry(concat!("Location codes|None|", txtc!("Up to 8 FIPS or CLC codes."))),
+    ((5, 4), &[
+        Entry(concat!("Frequency|144.390|", txtc!("OK types it; # the region's."))),
+        Entry(concat!("Path|WIDE1-1,WIDE2-1|", txtc!("The digipeater path; most use WIDE1-1,WIDE2-1."))),
+        Entry(concat!("Custom path|None|", txtc!("Your own path, like WIDE2-2: OK types it."))),
+        Entry(concat!("Sat name|Off|", txtc!("The satellite whose APRS frequency to use; the knob picks one."))),
+        Entry(concat!("Sat path|ARISS|", txtc!("Path used while the satellite is active."))),
+        Entry(concat!("Sat custom path|None|", txtc!("Your own satellite path: OK types it."))),
     ]),
     ((5, 5), &[
         Entry(concat!("SSID|7 Handheld|", txtc!("0-15 after your callsign."))),
@@ -223,8 +226,6 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Wait|0 s|", txtc!("Delay before relaying, 0-5 s."))),
     ]),
     ((5, 9), &[
-        Entry(concat!("Path|WIDE1-1,WIDE2-1|", txtc!("The digipeater path; most use WIDE1-1,WIDE2-1."))),
-        Entry(concat!("Custom path|None|", txtc!("Your own path, like WIDE2-2: OK types it."))),
         Entry(concat!("TX delay|300 ms|", txtc!("Carrier before data."))),
         Entry(concat!("TX level|Mid|", txtc!("Modulation level."))),
         Entry(concat!("FX.25 on TX|16 bytes|", txtc!("Error correction on what you send."))),
@@ -294,7 +295,7 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Shortcuts||", txtc!("What holding each digit on home does."))),
     ]),
     ((9, 2), &[
-        Entry(concat!("Bluetooth|Off|", txtc!("The Bluetooth link to Ferrite Console."))),
+        Entry(concat!("Bluetooth|Off|", txtc!("The Bluetooth link to Cementite Console."))),
         Entry(concat!("Link status||", txtc!("Cable and Bluetooth now."))),
         Entry(concat!("Cable port|Auto|", txtc!("Auto, link or terminal; KISS is 0 5 8."))),
     ]),
@@ -312,7 +313,8 @@ pub(crate) const SUBS: [((u8, u8), &[Entry]); 23] = [
         Entry(concat!("Calibration||", txtc!("The factory calibration, read only."))),
         Entry(concat!("Terminal colour|Off|", txtc!("ANSI colour on the cable terminal."))),
         Entry(concat!("MCU clock|Dynamic|", txtc!("Fast only while needed, or always."))),
-        // TERM-28: the cable log is in bench builds only; last, so the items above keep their numbers.
+        Entry(concat!("Event log||", txtc!("Every decode and alert."))),
+        // TERM-28: Cable log is bench builds only; after Event log, so the items above keep their numbers.
         #[cfg(feature = "bench")]
         Entry(concat!("Cable log|Off|", txtc!("Plain log on the cable at power on."))),
     ]),
@@ -390,7 +392,6 @@ pub(crate) fn items(g: u8, sub: u8) -> &'static [Entry] {
 /// Why an item can't be used here, if it can't (MENU-14).
 pub(crate) fn greyed(app: &App, p: &[u8]) -> Option<&'static str> {
     match p {
-        [4, 5, ..] if !app.set.wx_region() => Some("US/CA only"), // WX-3
         [5, 6, 1] if app.set.kiss_on() => app.kiss_holds_aprs(), // KISS-10 (0 5 3 stays open: it turns KISS off)
         [8, 8, 5] if !app.radio.tx_built => Some("not in this build"), // TX-48
         [8, 8, 5] if app.remote_in => Some("on the radio only"), // TX-48: never the link's (LINK-19)
@@ -448,6 +449,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 pub(crate) struct Setting {
     path: [u8; 3],
+    #[cfg(any(feature = "line-cmds", test))]
     term: bool,
     kind: Kind,
     get: fn(&Settings) -> u8,
@@ -464,13 +466,13 @@ impl Setting {
 /// A `Setting` for a field: `field!(scan_tx: bool, ...)` or `field!(theme: u8, ...)`.
 macro_rules! field {
     ($path:expr, $f:ident: bool, $kind:expr, $tell:ident) => {
-        Setting { path: $path, term: true, kind: $kind, get: |s| s.$f as u8, set: |s, v| s.$f = v != 0, tell: Tell::$tell }
+        Setting { path: $path, #[cfg(any(feature = "line-cmds", test))] term: true, kind: $kind, get: |s| s.$f as u8, set: |s, v| s.$f = v != 0, tell: Tell::$tell }
     };
     ($path:expr, $f:ident: u8, $kind:expr, $tell:ident) => {
-        Setting { path: $path, term: true, kind: $kind, get: |s| s.$f, set: |s, v| s.$f = v, tell: Tell::$tell }
+        Setting { path: $path, #[cfg(any(feature = "line-cmds", test))] term: true, kind: $kind, get: |s| s.$f, set: |s, v| s.$f = v, tell: Tell::$tell }
     };
     ($path:expr, special) => {
-        Setting { path: $path, term: true, kind: Kind::Special, get: |_| 0, set: |_, _| {}, tell: Tell::Nothing }
+        Setting { path: $path, #[cfg(any(feature = "line-cmds", test))] term: true, kind: Kind::Special, get: |_| 0, set: |_, _| {}, tell: Tell::Nothing }
     };
 }
 
@@ -497,7 +499,7 @@ pub(crate) fn all_values() -> std::vec::Vec<([u8; 3], std::vec::Vec<std::string:
 /// that change only on the radio: PIN, region, Extend TX), and for most of them all the menu needs. A new
 /// setting is one row here (and its field, default and place in `persist.rs`).
 #[cfg_attr(target_os = "none", link_section = ".slow_rodata")]
-static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
+static SETTINGS: [Setting; 97 + cfg!(feature = "bench") as usize] = [
     field!([1, 1, 0], special),
     field!([1, 2, 0], special),
     field!([1, 3, 0], scan_prio: u8, Kind::Round(SCAN_PRIOS, prio_text), Nothing),
@@ -516,16 +518,13 @@ static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
     field!([3, 1, 3], special),
     field!([3, 1, 4], scope_trig: u8, Kind::Pick(&SCOPE_TRIGGERS), Nothing),
     field!([3, 1, 5], scope_wf: bool, Kind::Flip(&ON_OFF), Nothing),
-    field!([4, 2, 2], special), // DEC-20: Decode is Pager mode
-    field!([4, 2, 3], special),
-    field!([4, 2, 4], special),
-    field!([4, 2, 5], pocsag_fast: u8, Kind::Pick(&crate::settings::PAGER_SPEEDS), Nothing), // DEC-23
-    field!([4, 2, 6], pocsag_named: bool, Kind::Flip(&ON_OFF), Nothing), // DEC-24.2
-    field!([4, 3, 0], dtmf_rx: bool, Kind::Flip(&ON_OFF), Nothing), // DEC-6
-    field!([4, 4, 0], popups: bool, Kind::Flip(&ON_OFF), Nothing),
-    field!([4, 5, 1], same: bool, Kind::Flip(&ON_OFF), Nothing),
     field!([5, 3, 0], special),
-    field!([5, 4, 0], special), // MENU-31: typed as a frequency
+    field!([5, 4, 1], special), // MENU-31: typed as a frequency
+    field!([5, 4, 2], special), // APRS-26: the path
+    field!([5, 4, 3], special), // APRS-26: the custom path
+    field!([5, 4, 4], special), // satellite binding (0 5 4 4)
+    field!([5, 4, 5], special), // satellite path (0 5 4 5)
+    field!([5, 4, 6], special), // satellite custom path (0 5 4 6)
     field!([5, 5, 1], special), // APRS-30
     field!([5, 5, 2], special), // APRS-47: the symbol
     field!([5, 5, 3], special), // APRS-50: the comment
@@ -541,18 +540,17 @@ static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
     field!([5, 7, 2], special),
     field!([5, 7, 3], special),
     field!([5, 8, 0], special), // KISS-6.1: the port; KISS itself is 0 5 3's
-    field!([5, 9, 1], special),
-    field!([5, 9, 2], special),
-    field!([5, 9, 3], special), // APRS-48: TX delay
-    field!([5, 9, 4], special), // APRS-49: TX level
-    field!([5, 9, 5], special), // APRS-45
-    field!([5, 9, 6], aprs_mute: bool, Kind::Flip(&ON_OFF), AprsMute), // APRS-2
-    field!([5, 9, 7], aprs_share: u8, Kind::Pick(&crate::settings::APRS_SHARE), Nothing), // WATCH-17.3
-    field!([5, 9, 8], decode_log: bool, Kind::Flip(&ON_OFF), Nothing), // APRS-56
-    field!([5, 9, 9], special), // APRS-57: auto reply's page
+    field!([5, 9, 1], special), // APRS-48: TX delay
+    field!([5, 9, 2], special), // APRS-49: TX level
+    field!([5, 9, 3], special), // APRS-45
+    field!([5, 9, 4], aprs_mute: bool, Kind::Flip(&ON_OFF), AprsMute), // APRS-2
+    field!([5, 9, 5], aprs_share: u8, Kind::Pick(&crate::settings::APRS_SHARE), Nothing), // WATCH-17.3
+    field!([5, 9, 6], decode_log: bool, Kind::Flip(&ON_OFF), Nothing), // APRS-56
+    field!([5, 9, 7], special), // APRS-57: auto reply's page
     // GPS-1: Off, Auto, On in menu order (stored 0, 2, 1: the old on/off byte reads as it was, GPS-1.4)
     Setting {
         path: [6, 1, 0],
+        #[cfg(any(feature = "line-cmds", test))]
         term: true,
         kind: Kind::Pick(&crate::settings::GPS_MODES),
         get: |s| crate::settings::GPS_ORDER.iter().position(|&m| m == s.gps).unwrap_or(1) as u8,
@@ -611,7 +609,7 @@ static SETTINGS: [Setting; 102 + cfg!(feature = "bench") as usize] = [
     field!([9, 9, 3], term_colour: bool, Kind::Flip(&ON_OFF), Nothing),
     field!([9, 9, 4], mcu_fixed: bool, Kind::Flip(&["Dynamic", "Fixed"]), Nothing), // PWR-26.5
     #[cfg(feature = "bench")]
-    field!([9, 9, 5], cable_log: bool, Kind::Flip(&ON_OFF), Nothing), // TERM-28: bench builds only
+    field!([9, 9, 6], cable_log: bool, Kind::Flip(&ON_OFF), Nothing), // TERM-28: bench builds only
 ];
 
 fn row(p: &[u8]) -> Option<&'static Setting> {
@@ -619,6 +617,7 @@ fn row(p: &[u8]) -> Option<&'static Setting> {
 }
 
 /// The settings the terminal's `set` takes and `dump` writes, in menu order (TERM-12, TERM-13).
+#[cfg(any(feature = "line-cmds", test))]
 pub(crate) fn settable() -> impl Iterator<Item = &'static [u8]> + Clone {
     SETTINGS.iter().filter(|r| r.term).map(|r| r.path())
 }
@@ -628,6 +627,7 @@ pub(crate) const CW_ID_NO_CALL: &str = "set a callsign first";
 
 /// Why the knob won't step this setting now, in the radio's own words (its toast), when it says so; the terminal's
 /// `set` (and so the link's `CMD`) gives the same reason instead of a bare "one of".
+#[cfg(feature = "line-cmds")]
 pub(crate) fn refusal(app: &App, p: &[u8]) -> Option<&'static str> {
     match p {
         [8, 6, 2] if app.set.callsign.as_bytes().is_empty() => Some(CW_ID_NO_CALL), // VOX-10
@@ -636,6 +636,7 @@ pub(crate) fn refusal(app: &App, p: &[u8]) -> Option<&'static str> {
 }
 
 /// Whether the terminal's `set` takes this path.
+#[cfg(feature = "line-cmds")]
 pub(crate) fn is_settable(p: &[u8]) -> bool {
     row(p).is_some_and(|r| r.term)
 }
@@ -771,15 +772,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             }
             s.fixed_on
         }
-        [4, 5, 2] => {
-            let n = s.same_codes.iter().filter(|&&c| c != 0).count();
-            if n == 0 {
-                b.set(b"None");
-            } else {
-                let _ = ufmt::uwrite!(b, "{} code{}", n, if n == 1 { "" } else { "s" });
-            }
-            n != 0
-        }
         [6, 6] => {
             pick(b, &CLOCKS, s.clock);
             if s.clock_gps {
@@ -876,17 +868,30 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             app.aprs_cfg().text_every != 0
         }
         // The group rows show their setting too (APRS-26).
-        [5, 9, 1] => {
+        [5, 4, 2] => {
             b.set(app.aprs_cfg().path_name());
             app.aprs_cfg().path != crate::aprs::PATH_DEFAULT
         }
-        [5, 9, 2] => {
+        [5, 4, 3] => {
             let c = app.aprs_cfg();
             b.set(if c.custom_text().is_empty() { b"None".as_slice() } else { c.custom_text() });
             !c.custom_text().is_empty()
         }
+        [5, 4, 4] => {
+            app.aprs_sat_text(b);
+            app.aprs_cfg().sat_bound()
+        }
+        [5, 4, 5] => {
+            b.set(app.aprs_cfg().sat_path_name());
+            app.aprs_cfg().sat_path != crate::aprs::PATH_SAT_DEFAULT
+        }
+        [5, 4, 6] => {
+            let c = app.aprs_cfg();
+            b.set(if c.sat_custom_text().is_empty() { b"None".as_slice() } else { c.sat_custom_text() });
+            !c.sat_custom_text().is_empty()
+        }
         // APRS-57: on or off; its settings are on its page
-        [5, 9, 9] => {
+        [5, 9, 7] => {
             let on = app.aprs_cfg().reply_on();
             b.set(if on { b"On" } else { b"Off" });
             on
@@ -904,7 +909,21 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             app.aprs_cfg().digi_wait_s() != 0
         }
         [5, 4] => {
-            b.set(crate::slot::mhz3(app.aprs_freq()).as_bytes());
+            let c = app.aprs_cfg();
+            if c.sat_bound() {
+                app.aprs_sat_text(b);
+            } else {
+                b.set(crate::slot::mhz3(app.aprs_set_freq()).as_bytes());
+            }
+            c.f5k != 0
+                || c.path != crate::aprs::PATH_DEFAULT
+                || !c.custom_text().is_empty()
+                || c.sat_bound()
+                || c.sat_path != crate::aprs::PATH_SAT_DEFAULT
+                || !c.sat_custom_text().is_empty()
+        }
+        [5, 4, 1] => {
+            b.set(crate::slot::mhz3(app.aprs_set_freq()).as_bytes());
             app.aprs_cfg().f5k != 0
         }
         [7, 5, 5] => {
@@ -937,15 +956,15 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
             pick(b, &crate::aprs::MIC_E_NAMES, app.aprs_cfg().mic_e);
             app.aprs_cfg().mic_e != 0
         }
-        [5, 9, 3] => {
+        [5, 9, 1] => {
             let _ = uwrite!(b, "{} ms", app.aprs_cfg().txdelay_10ms() as u16 * 10);
             app.aprs_cfg().txdelay_10ms() != crate::aprs::TXDELAY_DEFAULT
         }
-        [5, 9, 4] => {
+        [5, 9, 2] => {
             pick(b, &crate::aprs::TX_LEVELS, app.aprs_cfg().tx_level);
             app.aprs_cfg().tx_level != 1
         }
-        [5, 9, 5] => {
+        [5, 9, 3] => {
             pick(b, &crate::aprs::FX25_NAMES, app.aprs_cfg().fx25_index());
             app.aprs_cfg().fx25 != crate::aprs::FX25_DEFAULT
         }
@@ -954,7 +973,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
         [8, 2] => return wired(app, dev, &[8, 2, 1], b),
         // MENU-12.1 (ferrite#135): these showed the table's text whatever the setting
         [3, 1] => return wired(app, dev, &[3, 1, 1], b),
-        [4, 5] => return wired(app, dev, &[4, 5, 1], b),
         [7, 1] => return wired(app, dev, &[7, 1, 1], b), // DISP-18.2: the row shows the theme
         [7, 3] => return wired(app, dev, &[7, 3, 1], b),
         [7, 5] => return wired(app, dev, &[7, 5, 1], b),
@@ -973,38 +991,6 @@ pub(crate) fn wired(app: &App, dev: &Device, p: &[u8], b: &mut Buf<24>) -> Optio
                 secs(b, t, "Off");
             }
             s.auto_lock != 0
-        }
-        // 0 4 2 (DEC-4, DEC-18): the row in the group shows the frequency while decoding, else Off.
-        [4, 2] => {
-            if s.pocsag_on {
-                b.set(crate::slot::mhz3(s.pocsag_freq).as_bytes());
-            } else {
-                b.set(b"Off");
-            }
-            s.pocsag_on
-        }
-        [4, 2, 1] => {
-            // DEC-22: the unread pages
-            if app.pages_unread > 0 {
-                let _ = uwrite!(b, "{} new", app.pages_unread);
-            }
-            false
-        }
-        [4, 2, 2] => {
-            pick(b, &ON_OFF, s.pocsag_on as u8);
-            s.pocsag_on
-        }
-        [4, 2, 3] => {
-            b.set(crate::slot::mhz3(s.pocsag_freq).as_bytes());
-            s.pocsag_freq != Settings::DEFAULT.pocsag_freq
-        }
-        [4, 2, 4] => {
-            if s.pocsag_cap == 0 {
-                b.set(b"None");
-            } else {
-                let _ = uwrite!(b, "{}", s.pocsag_cap);
-            }
-            s.pocsag_cap != 0
         }
         [9, 2] => {
             b.set(if dev.bt { b"BT connected".as_slice() } else if s.bt { b"BT on" } else { b"BT off" });
@@ -1117,14 +1103,16 @@ pub(crate) fn change(app: &mut App, p: &[u8], d: i32) -> bool {
         [5, 6, 2] => app.edit_aprs(d, |c, _| c.after_voice = !c.after_voice),
         [5, 6, 4] => app.edit_aprs(d, |c, _| c.telemetry = !c.telemetry),
         [5, 6, 5] => app.edit_aprs(d, |c, d| c.text_every = cycle(c.text_every, d, 4)),
-        [5, 9, 1] => app.edit_aprs(d, |c, d| c.path = c.path_step(d)),
+        [5, 4, 2] => app.edit_aprs(d, |c, d| c.path = c.path_step(d)),
+        [5, 4, 4] => return app.step_aprs_sat(d),
+        [5, 4, 5] => app.edit_aprs(d, |c, d| c.sat_path = c.sat_path_step(d)),
         [5, 7, 1] => app.edit_aprs(d, |c, _| c.digi ^= crate::aprs::DIGI_ON),
         [5, 7, 2] => app.edit_aprs(d, |c, _| c.digi ^= crate::aprs::DIGI_MYCALL),
         [5, 7, 3] => app.edit_aprs(d, |c, d| {
             let w = cycle(c.digi_wait_s(), d, crate::aprs::DIGI_WAIT_MAX as usize + 1);
             c.digi = c.digi & 0x0F | w << 4;
         }),
-        [5, 4] => app.step_aprs_freq(d),
+        [5, 4, 1] => app.step_aprs_freq(d),
         [7, 5, 5] => {
             // APRS-6.1: each choice plays as it is picked
             app.edit_aprs(d, |c, d| c.sound = cycle(c.sound, d, ferrite_core::tonegen::CHIMES.len()));
@@ -1135,19 +1123,13 @@ pub(crate) fn change(app: &mut App, p: &[u8], d: i32) -> bool {
         [5, 5, 6] => app.edit_aprs(d, |c, d| c.ambiguity = (c.ambiguity as i32 + d).clamp(0, 4) as u8),
         // APRS-52: Off, then the seven statuses, stopping at the ends
         [5, 5, 7] => app.edit_aprs(d, |c, d| c.mic_e = (c.mic_e as i32 + d).clamp(0, crate::aprs::MIC_E_NAMES.len() as i32 - 1) as u8),
-        [5, 9, 3] => app.edit_aprs(d, |c, d| {
+        [5, 9, 1] => app.edit_aprs(d, |c, d| {
             c.txdelay = (c.txdelay_10ms() as i32 + d * 5).clamp(crate::aprs::TXDELAY_MIN as i32, crate::aprs::TXDELAY_MAX as i32) as u8;
         }),
-        [5, 9, 4] => app.edit_aprs(d, |c, d| c.tx_level = (c.tx_level as i32 + d).clamp(0, 2) as u8),
-        [5, 9, 5] => app.edit_aprs(d, |c, d| c.fx25 = crate::aprs::FX25_CHECKS[cycle(c.fx25_index(), d, crate::aprs::FX25_CHECKS.len()) as usize]),
+        [5, 9, 2] => app.edit_aprs(d, |c, d| c.tx_level = (c.tx_level as i32 + d).clamp(0, 2) as u8),
+        [5, 9, 3] => app.edit_aprs(d, |c, d| c.fx25 = crate::aprs::FX25_CHECKS[cycle(c.fx25_index(), d, crate::aprs::FX25_CHECKS.len()) as usize]),
         // APRS-57: the knob turns auto reply on and off; OK opens its page
-        [5, 9, 9] => app.edit_aprs(d, |c, _| c.reply ^= 1),
-        // 6.25 kHz steps across the VHF and UHF pager bands.
-        [4, 2, 2] => app.set_pager(!app.set.pocsag_on), // DEC-20
-        [4, 2, 3] => {
-            s.pocsag_freq = (s.pocsag_freq as i64 + d as i64 * 625).clamp(13_600_000, 52_000_000) as ferrite_core::freq::Freq10;
-            app.pager_retune();
-        }
+        [5, 9, 7] => app.edit_aprs(d, |c, _| c.reply ^= 1),
         [7, 4, 2] => *s.brightness_mut() = (s.brightness() as i32 + d).clamp(1, 10) as u8, // DISP-16, DISP-23
         [8, 2] => return change(app, &[8, 2, 1], d),
         // VOX-10: CW ID needs a callsign
@@ -1219,28 +1201,34 @@ pub(crate) fn reset(app: &mut App, p: &[u8]) {
         [5, 6, 2] => app.edit_aprs(0, |c, _| c.after_voice = false),
         [5, 6, 4] => app.edit_aprs(0, |c, _| c.telemetry = false),
         [5, 6, 5] => app.edit_aprs(0, |c, _| c.text_every = 0),
-        [5, 9, 1] => app.edit_aprs(0, |c, _| c.path = crate::aprs::PATH_DEFAULT),
+        [5, 4, 1] => app.edit_aprs(0, |c, _| c.f5k = 0),
+        [5, 4, 2] => app.edit_aprs(0, |c, _| c.path = crate::aprs::PATH_DEFAULT),
+        [5, 4, 4] => app.edit_aprs(0, |c, _| {
+            c.sat_id = 0;
+            c.sat_down = 0;
+            c.sat_up = 0;
+        }),
+        [5, 4, 5] => app.edit_aprs(0, |c, _| c.sat_path = crate::aprs::PATH_SAT_DEFAULT),
+        [5, 4, 6] => app.edit_aprs(0, |c, _| {
+            if c.sat_path == crate::aprs::PATH_CUSTOM {
+                c.sat_path = crate::aprs::PATH_SAT_DEFAULT;
+            }
+            c.sat_custom = [0; crate::aprs::CUSTOM_LEN];
+        }),
         [5, 7, 1] => app.edit_aprs(0, |c, _| c.digi &= !crate::aprs::DIGI_ON),
         [5, 7, 2] => app.edit_aprs(0, |c, _| c.digi &= !crate::aprs::DIGI_MYCALL),
         [5, 7, 3] => app.edit_aprs(0, |c, _| c.digi &= 0x0F),
-        [5, 4] => app.edit_aprs(0, |c, _| c.f5k = 0),
         [7, 5, 5] => app.edit_aprs(0, |c, _| c.sound = ferrite_core::tonegen::CHIME_DEFAULT),
         [5, 5, 2] => app.edit_aprs(0, |c, _| c.symbol = 0),
         [5, 5, 3] => app.set_aprs_comment(b""),
         [5, 5, 6] => app.edit_aprs(0, |c, _| c.ambiguity = 0),
         [5, 5, 7] => app.edit_aprs(0, |c, _| c.mic_e = 0),
-        [5, 9, 3] => app.edit_aprs(0, |c, _| c.txdelay = crate::aprs::TXDELAY_DEFAULT),
-        [5, 9, 4] => app.edit_aprs(0, |c, _| c.tx_level = 1),
-        [5, 9, 5] => app.edit_aprs(0, |c, _| c.fx25 = crate::aprs::FX25_DEFAULT),
-        [5, 9, 9] => app.edit_aprs(0, |c, _| c.reply &= !1), // APRS-57: off, the rest kept
-        [4, 2, 2] => app.set_pager(false),
-        [4, 2, 3] => {
-            s.pocsag_freq = d.pocsag_freq;
-            app.pager_retune();
-        }
-        [4, 2, 4] => s.pocsag_cap = d.pocsag_cap,
+        [5, 9, 1] => app.edit_aprs(0, |c, _| c.txdelay = crate::aprs::TXDELAY_DEFAULT),
+        [5, 9, 2] => app.edit_aprs(0, |c, _| c.tx_level = 1),
+        [5, 9, 3] => app.edit_aprs(0, |c, _| c.fx25 = crate::aprs::FX25_DEFAULT),
+        [5, 9, 7] => app.edit_aprs(0, |c, _| c.reply &= !1), // APRS-57: off, the rest kept
         // # forgets the custom path; a path set to it goes back to the default (APRS-26)
-        [5, 9, 2] => app.edit_aprs(0, |c, _| {
+        [5, 4, 3] => app.edit_aprs(0, |c, _| {
             if c.path == crate::aprs::PATH_CUSTOM {
                 c.path = crate::aprs::PATH_DEFAULT;
             }
@@ -1472,7 +1460,7 @@ impl Group {
                             let _ = uwrite!(v, "{} skipped", n);
                         }
                     },
-                    [4, 1] if app.log_unread > 0 => {
+                    [9, 9, 5] if app.log_unread > 0 => {
                         let _ = uwrite!(v, "{} new", app.log_unread);
                     }
                     [5, 5] => v.set(b"no callsign"),
@@ -1508,7 +1496,13 @@ impl Group {
         for i in 0..self.items().len() {
             let (name, v, dot, grey) = self.row(app, cx.dev, cx.store, i as u8);
             let r = Row { num: Some(i as u8 + 1), name: name.as_bytes(), value: v.as_bytes(), dot, selected: i as u8 == self.row, grey };
-            app.menu_row(lcd, i, 23 + 25 * i as i32, 25, &r);
+            let (p, pl) = self.path(i as u8);
+            if matches!(&p[..pl], [5, 4] | [5, 4, 4]) {
+                let sat = sat_gate(app); // F6
+                app.menu_row_key(lcd, i, 23 + 25 * i as i32, 25, &r, sat);
+            } else {
+                app.menu_row(lcd, i, 23 + 25 * i as i32, 25, &r);
+            }
         }
         let (path, help) = self.help(app);
         app.help_note(lcd, 252, 44, help, path.as_bytes());
@@ -1551,22 +1545,24 @@ pub(crate) fn open_path(app: &mut App, p: &[u8], name: &str, ok: bool) {
             app.text = Buf::from(app.set.pon_text.as_bytes());
             app.open(Dest::Text(super::text::TextFor::PowerOn));
         }
-        // OK types the capcode (DEC-4), the clock (GPS-23) or the custom path (APRS-26); the knob still
-        // changes 0 6 6's format.
-        [4, 2, 4] => {
-            app.text = Buf::new();
-            if app.set.pocsag_cap != 0 {
-                let _ = uwrite!(app.text, "{}", app.set.pocsag_cap);
-            }
-            app.open(Dest::Text(super::text::TextFor::Capcode));
-        }
+        // OK types the clock (GPS-23) or the custom path (APRS-26); the knob still changes 0 6 6's format.
         [6, 6] if ok => {
             app.text = Buf::new();
             app.open(Dest::Text(super::text::TextFor::Clock));
         }
-        [5, 9, 2] => {
+        [5, 4, 3] => {
             app.text = Buf::from(app.aprs_custom_path());
             app.open(Dest::Text(super::text::TextFor::AprsPath));
+        }
+        [5, 4, 6] => {
+            app.text = Buf::from(app.aprs_sat_custom_path());
+            app.open(Dest::Text(super::text::TextFor::SatPath));
+        }
+        // 0 5 4 4: OK steps to the next satellite, never a new page.
+        [5, 4, 4] => {
+            if ok {
+                let _ = change(app, p, 1);
+            }
         }
         // APRS-50: the comment in the message editor (40 characters, multi-tap or predictive)
         [5, 5, 3] => {
@@ -1574,8 +1570,7 @@ pub(crate) fn open_path(app: &mut App, p: &[u8], name: &str, ok: bool) {
             app.open_screen(crate::Screen::Compose(super::msgs::Compose::comment_edit()));
         }
         // MENU-31: a frequency setting opens the frequency entry box; the knob still steps it.
-        [5, 4] => super::entry::open_setting(app, super::entry::FreqSet::Aprs),
-        [4, 2, 3] => super::entry::open_setting(app, super::entry::FreqSet::Pager),
+        [5, 4, 1] => super::entry::open_setting(app, super::entry::FreqSet::Aprs),
         _ => {
             if let Some(d) = nav::menu0(p) {
                 app.open(d);
@@ -1636,5 +1631,23 @@ mod shape_tests {
         for e in GROUP_ITEMS.iter().copied().chain(SUBS.iter().map(|x| x.1)).flatten() {
             assert!(e.0.matches('|').count() == 2 && !e.name().is_empty(), "item {:?}", e.0);
         }
+    }
+
+    /// 0 5 4 is the six-item Freq/path list, and 0 5 9 the seven Advanced items after Path/Custom moved out.
+    #[test]
+    fn freq_path_and_advanced_items() {
+        let names = |g: u8, s: u8| -> std::vec::Vec<&'static str> { items(g, s).iter().map(|e| e.name()).collect() };
+        assert_eq!(items(5, 0)[3].name(), "Freq/path");
+        assert_eq!(
+            names(5, 4),
+            ["Frequency", "Path", "Custom path", "Sat name", "Sat path", "Sat custom path"]
+        );
+        assert_eq!(
+            names(5, 9),
+            ["TX delay", "TX level", "FX.25 on TX", "Mute speaker", "Shared VHF", "Decode log", "Auto reply"]
+        );
+        assert_eq!(crate::screens::nav::menu0(&[5, 4]), Some(Dest::Sub(5, 4)));
+        assert_eq!(crate::screens::nav::menu0(&[5, 9, 7]), Some(Dest::AutoReply));
+        assert_eq!(crate::screens::nav::menu0(&[5, 9, 9]), None);
     }
 }

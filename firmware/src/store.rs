@@ -221,14 +221,59 @@ pub struct Shared(pub &'static Store);
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
-/// Set once the UI task has made the store; the Storage task waits for it.
+/// Allocated in `main` before the stack is painted or tasks run, before the chip is probed.
+static STORE_MEM: OnceLock<Shared> = OnceLock::new();
+/// Set once the UI task has probed the chip and made the store ready; the Storage task waits for it.
 pub static STORE: OnceLock<Shared> = OnceLock::new();
 /// Writes are queued: the Storage task has work.
 pub static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Starts the flash and makes the store (not mounted yet: the caller awaits `mount_async`); the chip's JEDEC ID
-/// and size, or None when it didn't answer (the self-test's SPI flash check).
-#[inline(never)] // SBAR-23: the store is built on this frame's stack before it moves to its static
+/// Builds the store in RAM early in `main` (interrupts masked, empty main stack) so its ~14 KB
+/// construction frame never sits on top of the UI task's frame (ferrite#73). Touches no hardware.
+#[inline(never)]
+pub fn alloc() {
+    let empty = Chip { spi: None, size: 0, active: false, sus: None };
+    let store: &'static Store = cortex_m::singleton!(: Store = FlashStore::new(empty, RadioData::new())).unwrap();
+    // SAFETY: `SLOT` is a static, and these pointers stay valid for the life of the pool.
+    store.bind_pic_rows(crate::tasks::dsp::pic_rows_ptr());
+    // Build the APRS arm's slot state in place, then bind the store's `Data` view to its `AprsLive` at offset 0.
+    crate::tasks::aprs::init_slot_state();
+    store.extra.bind_slot_aprs(crate::tasks::dsp::aprs_state_ptr().cast(), crate::tasks::aprs::slot_restored_epoch);
+    #[cfg(feature = "acars")]
+    {
+        const _: () = assert!(
+            ferrite_app::acars::AcarsLive::slot_log_len()
+                <= ferrite_core::decoders::DecoderPool::acars_log_len()
+        );
+        store.extra.acars.bind_slot_log(crate::tasks::dsp::acars_log_ptr());
+    }
+    let _ = STORE_MEM.init(Shared(store));
+}
+
+/// A received SSTV row is still in the slot ring, queued or being written.
+pub fn pic_rows_busy() -> bool {
+    STORE_MEM.try_get().is_some_and(|s| s.0.pic_rows_busy())
+}
+
+/// The slot's non-FT8 arm currently holds the flash-row ring.
+pub fn set_pic_rows_open(open: bool) {
+    if let Some(s) = STORE_MEM.try_get() {
+        s.0.set_pic_rows_open(open);
+    }
+}
+
+/// Drop the ACARS arm log before DSP reuses that arm's memory (the APRS arm has no separate cache; its state
+/// lives in the arm and is reset by the restore helper).
+pub fn close_slot_caches() {
+    #[cfg(feature = "acars")]
+    if let Some(s) = STORE_MEM.try_get() {
+        s.0.extra.acars.close_slot_log();
+    }
+}
+
+/// Starts the flash and attaches it to the pre-allocated store (not mounted yet: the caller awaits `mount_async`);
+/// the chip's JEDEC ID and size, or None when it didn't answer (the self-test's SPI flash check).
+#[inline(never)]
 pub fn make() -> (Option<(u32, u32)>, &'static Store) {
     // SAFE-1.5: a restart (a fault, a hang, the updater) doesn't reset the chip: a program or erase started before it
     // may still be running, and a busy chip ignores the ID read. Woken, then waited for (busy-polled, as stock waits)
@@ -256,7 +301,8 @@ pub fn make() -> (Option<(u32, u32)>, &'static Store) {
     };
     let size = id.map_or(0, |i| i.1);
     let sus = id.and_then(|i| sus_of((i.0 >> 16) as u8)); // SAFE-1.3
-    let store: &'static Store = cortex_m::singleton!(: Store = FlashStore::new(Chip { spi, size, active: false, sus }, RadioData::new())).unwrap();
+    let store = STORE_MEM.try_get().expect("store::alloc").0;
+    *store.nor() = Chip { spi, size, active: false, sus };
     store.set_deferred(true);
     let _ = STORE.init(Shared(store));
     (id, store)
@@ -279,9 +325,4 @@ pub fn wake(store: &Store) {
 /// ([`ferrite_store::FlashStore::load_settings`]). Once only.
 pub fn settings() -> &'static mut ferrite_app::settings::Settings {
     cortex_m::singleton!(: ferrite_app::settings::Settings = ferrite_app::settings::Settings::DEFAULT).unwrap()
-}
-
-/// The last alert, for the alert screen (WX-5): the App's too, kept outside it. Once only.
-pub fn last_alert() -> &'static mut ferrite_app::screens::alert::AlertInfo {
-    cortex_m::singleton!(: ferrite_app::screens::alert::AlertInfo = ferrite_app::screens::alert::AlertInfo::NONE).unwrap()
 }

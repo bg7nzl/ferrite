@@ -1,4 +1,4 @@
-"""Checks read from the cable log (0 9 9 5, TERM-28) while the keys and readback go over Bluetooth: the cable must
+"""Checks read from the cable log (0 9 9 6, TERM-28) while the keys and readback go over Bluetooth: the cable must
 carry no byte from the PC (the first one ends the log), so these run with
 
     tools/uitest.py --port ble:walkie-talkie --cablelog /dev/cu.usbserial-XXXX --module cablelog
@@ -11,7 +11,7 @@ import time
 
 from .core import test
 
-SET_NORMAL = "$PCAS03,1,0,5,5,1,0,0,0*02"
+SET_NORMAL = "$PCAS03,1,0,0,0,1,0,0,0*02"
 SET_SKY = "$PCAS03,1,0,1,1,1,0,0,0*02"
 NMEA_OFF = "$PCAS03,0,0,0,0,0,0,0,0*02"
 COUNTS = r"gps: (\d+) sentences, (\d+) bytes in 5 s"
@@ -23,9 +23,9 @@ def gps_on(t):
 
 @test("GPS-34.1", needs=("cablelog",), where="radio", pages=())
 def nmea_set_after_power_up(t):
-    """GPS off and on: once the module is heard after the power-up, the cable log shows Ferrite's NMEA set as its
-    bytes ("gps: > $PCAS03,1,0,5,5,1,0,0,0*02<CR><LF> (28 bytes)"), and the 5 s counts fall to about a third
-    (12-18 sentences against about 50)."""
+    """GPS off and on: once the module is heard after the power-up, the cable log shows Ferrite's normal NMEA set
+    as its bytes ("gps: > $PCAS03,1,0,0,0,1,0,0,0*02<CR><LF> (28 bytes)"), and the 5 s counts fall to 8-12 (GGA
+    and RMC only, against about 50)."""
     gps_on(t)
     log = t.cable_log()
     t.set("0 6 1", "Off")
@@ -38,13 +38,14 @@ def nmea_set_after_power_up(t):
     c = log.wait(COUNTS, hit[0] + 5.5, 15)
     t.check(c, "a 5 s count after the set", [ln for _, ln in log.since(hit[0])][-10:])
     n = int(re.search(COUNTS, c[1]).group(1))
-    t.check(n <= 20, "the counts fall to about a third (12-18 a 5 s)", c[1])
+    t.check(8 <= n <= 12, "the counts fall to GGA+RMC only (8-12 a 5 s)", c[1])
 
 
 @test("GPS-34.3", needs=("cablelog",), where="radio", pages=("Gps", "Home"))
 def sky_set_with_the_satellite_pages(t):
     """Opening the GPS position or satellites page sends the sky set ($PCAS03,1,0,1,1,1,0,0,0*02: GSA and GSV
-    every fix); leaving sends the normal one; a waypoint page sends neither."""
+    every fix); leaving sends the normal one ($PCAS03,1,0,0,0,1,0,0,0*02: GGA and RMC only); a waypoint page sends
+    neither."""
     gps_on(t)
     log = t.cable_log()
     t0 = time.time()
@@ -85,7 +86,7 @@ def wake_while_asleep(t):
 @test("TERM-36.3", needs=("cablelog", "bench"), where="radio", pages=())
 def gps_nmea_off_and_on(t):
     """`gps nmea off` sends $PCAS03,0,0,0,0,0,0,0,0*02 (in the log as its 28 bytes) and the 5 s counts fall to 0;
-    `gps nmea on` sends Ferrite's set and the counts come back."""
+    `gps nmea on` sends Ferrite's normal set ($PCAS03,1,0,0,0,1,0,0,0*02) and the counts come back."""
     gps_on(t)
     t.bench()
     log = t.cable_log()

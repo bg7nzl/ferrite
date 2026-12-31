@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::screens::nav::Dest;
-use crate::{ALERT_HZ, KEY_BEEP_HZ, KEY_BEEP_MS};
+use crate::{KEY_BEEP_HZ, KEY_BEEP_MS};
 
 fn beeps(v: &[RadioCmd], hz: u16) -> usize {
     v.iter().filter(|c| matches!(c, RadioCmd::Beep { hz: h, .. } if *h == hz)).count()
@@ -48,26 +48,6 @@ fn snd_3_1_beep_volume_max() {
     let mut b = ferrite_ui::text::Buf::<24>::new();
     crate::screens::groups::wired(&t.app, &Default::default(), &[7, 5, 2], &mut b);
     assert_eq!(b.as_bytes(), b"Max");
-}
-
-/// SND-6, INBOX-4: an alert sounds its tone each second until OK (MENU) silences it; with alert tones off it
-/// shows silently.
-#[test]
-fn alert_tone_until_ok() {
-    let mut t = T::new();
-    t.app.notify(b"NWS", b"Tornado warning", true);
-    t.wait(2500);
-    assert!(beeps(&t.cmds(), ALERT_HZ) >= 2, "a beep each second");
-    t.tap(Key::Menu);
-    t.cmds();
-    t.wait(3000);
-    assert_eq!(beeps(&t.cmds(), ALERT_HZ), 0, "OK silenced it");
-    t.app.go_home();
-    t.app.set.alert_tones = false;
-    t.app.notify(b"NWS", b"Flood warning", true);
-    t.wait(3000);
-    assert_eq!(t.app.screen().name(), "Alert");
-    assert_eq!(beeps(&t.cmds(), ALERT_HZ), 0, "alert tones off: no tone");
 }
 
 /// MENU-22: a change in a settings list offers "* Undo" for 5 s, and * puts the radio-wide setting back, a run

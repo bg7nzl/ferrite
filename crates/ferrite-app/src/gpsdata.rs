@@ -3,7 +3,10 @@
 //! fixed position when there is no fix (GPS-3), the clock from GPS time (GPS-7), and the arrival alarm
 //! (GPS-12). The radio's UI task fills one from the `POSITION` and `SKY` watches; it holds about 160 bytes.
 //! With the power manager (GPS-26) the module sleeps between fixes, so the last fix is kept with its age and is
-//! the position for [`RECENT_MS`] (GPS-25); [`demand`] says who needs the module awake.
+//! the position for [`RECENT_MS`] (GPS-25); [`demand`] says who needs the module awake. GPS-34/FR-13: the
+//! normal NMEA set carries GGA and RMC only, so [`GpsSky`] is filled while a GPS Position or Satellites page
+//! (`demand(...).sky`) is open; otherwise the sky cache is explicitly empty and the fix's used count, altitude,
+//! HDOP and 3D inference still come from GGA.
 
 use crate::data::{Data, Fix, Pos, Sat};
 use crate::settings::TIME_ZONES;
@@ -55,7 +58,7 @@ pub const AUTO_HOLD_S: u16 = 60;
 /// What needs a position now, for Auto (GPS-1.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// (a) APRS mode on with position beacons (any beacon mode, or a beacon after voice) and no fixed position (GPS-3).
+    /// (a) APRS mode on with position beacons (any beacon mode, or a beacon after voice) using GPS (0 5 5 4 GPS, or no fixed position).
     pub aprs: bool,
     /// (b) A GPS screen open: position, satellites, waypoints, go to a waypoint.
     pub screen: bool,
@@ -63,7 +66,8 @@ pub struct Needs {
     pub alarm: bool,
     /// (d) The clock from GPS (0 6 6): one fix after power-on ([`GpsAuto`] drops it once taken).
     pub clock: bool,
-    /// (e) The satellite screens open (or under their options) with no fixed position: passes need one.
+    /// (e) The satellite screens open (or under their options), or the FTX satellite item up (or under an
+    /// alert), with no fixed position: passes need one.
     pub sat: bool,
 }
 
@@ -78,63 +82,91 @@ pub fn needs(app: &crate::App, alarm: bool) -> Needs {
     let set = app.settings();
     let c = app.aprs_cfg();
     Needs {
-        aprs: app.aprs_positions() && (c.mode() != 0 || c.after_voice) && !set.fixed_on,
+        aprs: app.aprs_positions() && (c.mode() != 0 || c.after_voice) && !(set.fixed_on && set.aprs_fixed),
         screen: matches!(app.screen(), crate::Screen::Gps(_)),
         alarm,
         clock: set.clock_gps,
-        sat: app.sat_open() && !set.fixed_on,
+        sat: (app.sat_open() || crate::ftx::sat_link_open(app)) && !set.fixed_on,
     }
 }
 
 /// GPS-1.5: Auto's power, kept by the App: on while something needs a position and for [`AUTO_HOLD_S`] after;
-/// never in Low Power Mode (PWR-24.4); the clock's one fix after power-on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// never in Low Power Mode (PWR-24.4); the clock's one fix after power-on. Packed to 3 bytes for the App's
+/// RAM gate (the u16 is read/written by value).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
 pub struct GpsAuto {
-    powered: bool,
     /// When a need was last seen, in seconds (wrapping: only the minute after it counts; the App's RAM budget).
     need_at: u16,
-    /// The power-on clock fix is taken, or won't be: Low Power Mode came first (GPS-1.5, PWR-24.4).
-    clock_done: bool,
+    bits: u8,
 }
+
+const AUTO_POWERED: u8 = 1;
+/// The power-on clock fix is taken, or won't be: Low Power Mode came first (GPS-1.5, PWR-24.4).
+const AUTO_CLOCK_DONE: u8 = 2;
 
 impl GpsAuto {
     pub const fn new() -> Self {
-        GpsAuto { powered: false, need_at: 0, clock_done: false }
+        GpsAuto { need_at: 0, bits: 0 }
     }
 
-    /// One look: 0 6 1's stored value, Low Power Mode, the needs, whether there is a real fix (not the fixed
-    /// position), and the time. True while Auto has the module powered.
-    pub fn step(&mut self, now: u32, mode: u8, low_power: bool, mut n: Needs, fix: bool) -> bool {
-        // The clock takes one fix after power-on; in Low Power Mode it takes none, and none on leaving.
-        self.clock_done |= fix || low_power;
-        n.clock &= !self.clock_done;
+    fn powered_bit(&self) -> bool {
+        let bits = self.bits;
+        bits & AUTO_POWERED != 0
+    }
+
+    fn clock_done(&self) -> bool {
+        let bits = self.bits;
+        bits & AUTO_CLOCK_DONE != 0
+    }
+
+    /// One look: 0 6 1's stored value, Low Power Mode, the needs, whether a legal RMC established GPS
+    /// clock ownership (never a position fix or `good`), and the time. True while Auto has the module
+    /// powered.
+    pub fn step(&mut self, now: u32, mode: u8, low_power: bool, mut n: Needs, clock_owned: bool) -> bool {
+        // The clock takes one legal RMC after power-on; in Low Power Mode it takes none, and none on
+        // leaving. A position fix without a legal RMC time does not consume it (FR-10).
+        let mut bits = self.bits;
+        if clock_owned || low_power {
+            bits |= AUTO_CLOCK_DONE;
+        }
+        n.clock &= bits & AUTO_CLOCK_DONE == 0;
         let auto = mode == crate::settings::GPS_AUTO && !low_power;
         if auto && n.any() {
-            (self.powered, self.need_at) = (true, (now / 1000) as u16);
-        } else if !auto || ((now / 1000) as u16).wrapping_sub(self.need_at) >= AUTO_HOLD_S {
-            self.powered = false;
+            self.need_at = (now / 1000) as u16;
+            bits |= AUTO_POWERED;
+        } else {
+            let need_at = self.need_at;
+            if !auto || ((now / 1000) as u16).wrapping_sub(need_at) >= AUTO_HOLD_S {
+                bits &= !AUTO_POWERED;
+            }
         }
-        self.powered
+        self.bits = bits;
+        bits & AUTO_POWERED != 0
     }
 
     /// Whether Auto has the module powered (the status-bar icon follows the module, GPS-6).
     pub fn powered(&self) -> bool {
-        self.powered
+        self.powered_bit()
     }
 
     /// Whether the power-on clock fix is still to come.
     pub fn clock_pending(&self) -> bool {
-        !self.clock_done
+        !self.clock_done()
     }
 }
 
 /// GPS-1.5: Auto's look, once a turn of the UI loop (the firmware's and the simulator's): the needs from the App
 /// and the alarm, a real fix from `data`; [`crate::App::gps_cfg`] then says what the GPS task does.
 pub fn auto_step(app: &mut crate::App, data: &dyn Data, alarm: bool, now: u32) {
-    let n = needs(app, alarm);
-    let fix = data.fix().is_some_and(|f| f.age_s != FIXED_AGE && !f.phone); // the radio's own fix (GPS-3.1)
+    let mut n = needs(app, alarm);
+    // GPS-33.1: a Beacon now waiting for a fresh fix powers Auto too (not with the fixed source, which needs no fix)
+    let set = app.settings();
+    n.aprs |= app.aprs_positions() && !(set.fixed_on && set.aprs_fixed) && data.beacon().fix_wait;
+    // FR-10: only a legal RMC time sample establishing GpsOwned completes the power-on clock need.
+    let clock_owned = app.clock_owner() == ferrite_core::utc::ClockOwner::GpsOwned;
     let (mode, lpm) = (app.settings().gps, app.low_power());
-    app.gps_auto.step(now, mode, lpm, n, fix);
+    app.gps_auto.step(now, mode, lpm, n, clock_owned);
 }
 
 /// Who needs the GPS module awake now (GPS-26 to GPS-28), for the GPS task's power manager: GPS on (0 6 1); a GPS
@@ -143,14 +175,17 @@ pub fn auto_step(app: &mut crate::App, data: &dyn Data, alarm: bool, now: u32) {
 /// satellites page is open, the two that show satellites in view (from GSV and GSA).
 pub fn demand(app: &crate::App, data: &dyn Data, alarm: bool, now_ms: u32) -> GpsDemand {
     use crate::screens::gps::Page;
-    let watch = alarm || matches!(app.screen(), crate::Screen::Gps(_));
+    let mut watch = alarm || matches!(app.screen(), crate::Screen::Gps(_));
     let sky = matches!(app.screen(), crate::Screen::Gps(g) if matches!(g.page, Page::Position | Page::Satellites));
     let (mut track, mut beacon_at) = (false, None);
-    if app.aprs_positions() {
+    if app.aprs_positions() && !(app.settings().fixed_on && app.settings().aprs_fixed) {
         let c = data.aprs_cfg();
+        let b = data.beacon();
         track = c.smart();
+        // GPS-33.1: a beacon waiting for a fresh fix keeps the module awake (a wake now, not the next planned one)
+        watch |= b.fix_wait;
         // Due now or overdue (waiting for a fix, the relay or a callsign) holds nothing: the minute wakes bring the fix.
-        beacon_at = data.beacon().next_s.filter(|&s| s > 0).map(|s| now_ms.wrapping_add(s.saturating_mul(1000)));
+        beacon_at = b.next_s.filter(|&s| s > 0).map(|s| now_ms.wrapping_add(s.saturating_mul(1000)));
     }
     GpsDemand { on: app.gps_cfg().on, watch, track, beacon_at, sky }
 }
@@ -170,6 +205,9 @@ pub struct GpsData {
     now: Cell<u32>,
     /// The fixed position (0 6 9), used when there is no fix (GPS-3).
     fixed: Cell<Option<Pos>>,
+    /// GPS-25: the GPS is on or Auto (not Off, not Low Power Mode): the last fix is kept while the module is
+    /// powered down (Auto's sleep, GPS-4's), and dropped only when this goes false.
+    enabled: Cell<bool>,
     /// GPS-3.1: the phone's last position and when it was taken (the [`GpsData::now`] clock).
     phone: Cell<Option<(crate::data::PhonePos, u32)>>,
     ver: Cell<u32>,
@@ -189,18 +227,31 @@ impl GpsData {
             sky: Cell::new(GpsSky { n: 0, sat: [ferrite_core::msg::SkySat { prn: 0, snr: 0, elev: 0, azim_2: 0, flags: 0 }; 16] }),
             now: Cell::new(0),
             fixed: Cell::new(None),
+            enabled: Cell::new(true),
             phone: Cell::new(None),
             ver: Cell::new(0),
         }
     }
 
-    /// A new fix from the GPS task.
+    /// A new fix from the GPS task. The module powered down (`on` false) keeps the last fix (GPS-25: Auto's sleep
+    /// too, ferrite#749; until 0.9.18 Auto's sleep dropped it, and Beacon now had to wake the module for a fix
+    /// seconds old); [`GpsData::set_enabled`] drops it.
     pub fn set_fix(&self, f: GpsFix) {
         if f != self.fix.get() {
             self.fix.set(f);
             if f.has_fix() {
                 self.good.set(Some(f));
-            } else if !f.on {
+            }
+            self.bump();
+        }
+    }
+
+    /// GPS-25: whether the GPS is on or Auto (from the settings, each turn of the UI loop): off (GPS Off, or Low
+    /// Power Mode) drops the last fix.
+    pub fn set_enabled(&self, on: bool) {
+        if on != self.enabled.get() {
+            self.enabled.set(on);
+            if !on {
                 self.good.set(None);
             }
             self.bump();
@@ -254,7 +305,7 @@ impl GpsData {
 
     /// The last fix while it is recent (GPS-25): reported within [`RECENT_MS`].
     fn recent(&self) -> Option<GpsFix> {
-        self.good.get().filter(|f| self.fix.get().on && self.now.get().wrapping_sub(f.at_ms) < RECENT_MS)
+        self.good.get().filter(|f| self.enabled.get() && self.now.get().wrapping_sub(f.at_ms) < RECENT_MS)
     }
 
     /// Whether there is a recent fix (what a tick watches change).
@@ -271,13 +322,6 @@ impl GpsData {
             (true, None) => (GpsState::Searching, f.used),
             (true, Some(g)) => (GpsState::Fix, g.used),
         }
-    }
-
-    /// UTC seconds since 1970 now from GPS time (None until the module has sent a time and date): the report's
-    /// time plus how long ago it came (the last fix's while the module sleeps).
-    pub fn utc_now(&self) -> Option<u32> {
-        let f = Some(self.fix.get()).filter(|f| f.unix != 0).or(self.good.get().filter(|g| g.unix != 0))?;
-        Some(f.unix.wrapping_add(self.now.get().wrapping_sub(f.at_ms) / 1000))
     }
 
     /// The position users take (GPS-3): a recent fix, else the fixed position, else none.
@@ -402,7 +446,8 @@ impl Data for GpsData {
                 hdop_x10: f.hdop10,
                 used: f.used,
                 age_s: age.min(u16::MAX as u32) as u16,
-                utc_s: self.utc_now().map_or(0, |u| u % 86_400),
+                // Legacy position display only: the unified UTC clock is `App::utc_at`, not GpsFix.
+                utc_s: if f.unix != 0 { f.unix % 86_400 } else { 0 },
                 phone: false,
             });
         }
@@ -448,7 +493,7 @@ mod tests {
         g.tick(3000);
         let f = g.fix().unwrap();
         assert_eq!((f.age_s, f.alt_m, f.speed_kmh, f.heading, f.used, f.three_d), (2, 71, 23, 87, 9, true));
-        assert_eq!(f.utc_s, (1_791_383_530 + 2) % 86_400);
+        assert_eq!(f.utc_s, 1_791_383_530 % 86_400, "legacy fix display only; UTC is the UtcClock");
         assert_eq!(g.state(), (GpsState::Fix, 9));
         g.tick(61_000); // the module asleep a minute: the fix stands, a minute old
         assert_eq!(g.fix().unwrap().age_s, 60);
@@ -456,7 +501,6 @@ mod tests {
         g.set_fix(GpsFix { on: true, used: 2, at_ms: 62_000, ..GpsFix::default() }); // awake, no fix yet
         g.tick(62_000);
         assert_eq!(g.fix().unwrap().age_s, 61, "the last fix kept");
-        assert_eq!(g.utc_now(), Some(1_791_383_530 + 61), "the clock from the last fix's time");
         let v = g.version();
         g.tick(181_500); // past RECENT_MS: no longer current, and the screens hear of it
         assert_ne!(g.version(), v);
@@ -466,8 +510,40 @@ mod tests {
         g.tick(182_000);
         assert!(g.fix().is_some());
         g.set_fix(GpsFix::default()); // GPS off
+        g.set_enabled(false);
         assert!(g.fix().is_none());
         assert_eq!(g.state().0, GpsState::Off);
+    }
+
+    /// GPS-25 (ferrite#749, Discord): Auto powering the module down (nothing needs it) keeps the last fix current
+    /// for its 3 minutes, so Beacon now sends it at once rather than waiting to wake the module; the icon goes, as
+    /// GPS-6 has Auto's show only while the module is powered. GPS Off (or Low Power Mode) drops the fix.
+    #[test]
+    fn auto_sleep_keeps_the_fix() {
+        let g = GpsData::new();
+        g.set_fix(fix_at(1000));
+        g.tick(5000);
+        g.set_fix(GpsFix { on: false, at_ms: 5000, ..GpsFix::default() }); // Auto: the module off
+        g.tick(30_000);
+        let f = g.fix().expect("the fix 29 s old, kept");
+        assert_eq!(f.age_s, 29);
+        assert_eq!(g.position(), Some(Pos { lat: f.pos.lat, lon: f.pos.lon }));
+        assert_eq!(g.state().0, GpsState::Off, "GPS-6: Auto's icon only while powered");
+        g.tick(182_000);
+        assert!(g.fix().is_none(), "past 3 minutes: no longer current");
+        g.set_fix(fix_at(190_000));
+        g.tick(191_000);
+        assert!(g.fix().is_some());
+        let v = g.version();
+        g.set_enabled(false);
+        assert!(g.fix().is_none(), "GPS Off / Low Power Mode drops it");
+        assert_ne!(g.version(), v, "and the screens hear of it");
+        assert_eq!(g.state().0, GpsState::Searching, "the icon still follows the module's report (fix.on)");
+        g.set_enabled(true);
+        assert!(g.fix().is_none(), "and it stays dropped");
+        g.set_fix(fix_at(200_000));
+        g.tick(200_000);
+        assert!(g.fix().is_some(), "a new fix is current again");
     }
 
     /// GPS-3.1 (decision 388): the phone's position comes after the radio's own fix and before the fixed position,
@@ -493,12 +569,14 @@ mod tests {
         g.tick(211_000);
         assert!(!g.fix().unwrap().phone, "the radio's own fix wins");
         // the beacon: never the phone's
-        let app = crate::App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = crate::App::new(crate::tests::set());
         let phone_fix = Some(crate::data::Fix { phone: true, ..g.fix().unwrap() });
         assert!(app.beacon_fix(phone_fix).is_none(), "no fixed position: no position to beacon");
         app.set.fixed_on = true;
         app.set.fixed = fixed;
-        assert_eq!(app.beacon_fix(phone_fix).map(|f| (f.pos, f.phone)), Some((fixed, false)), "the fixed position instead");
+        assert!(app.beacon_fix(phone_fix).is_none(), "GPS Auto: the phone never stands in, even with a fixed position");
+        app.settings_mut().gps = crate::settings::GPS_OFF;
+        assert_eq!(app.beacon_fix(phone_fix).map(|f| (f.pos, f.phone)), Some((fixed, false)), "GPS off: the fixed position instead");
     }
 
     /// GPS-3: with no current fix, position users take the fixed position, or none; a current fix wins.
@@ -517,12 +595,9 @@ mod tests {
     }
 
     #[test]
-    fn clock_before_a_fix() {
-        let g = GpsData::new();
-        g.set_fix(GpsFix { on: true, unix: 1_791_383_400, at_ms: 500, ..GpsFix::default() });
-        g.tick(60_500);
-        assert_eq!(g.utc_now(), Some(1_791_383_460));
-        assert_eq!(local_clock(1_791_383_460, crate::settings::TZ_DEFAULT), ((14 * 60 + 31), true));
+    fn local_clock_offsets() {
+        let u = 1_791_383_460u32;
+        assert_eq!(local_clock(u, crate::settings::TZ_DEFAULT), ((14 * 60 + 31), true));
         // UTC-4 (index 9 = -16 quarter hours): 10:31, not UTC
         assert_eq!(TIME_ZONES[9], -16);
         assert_eq!(local_clock(1_791_383_460, 9), ((10 * 60 + 31), false));
@@ -567,7 +642,7 @@ mod tests {
     /// timed beacon (APRS mode on only); GPS-34.3: the position or satellites page asks for GSV every fix.
     #[test]
     fn demand_from_the_app() {
-        struct D(crate::aprs::AprsCfg, Option<u32>);
+        struct D(crate::aprs::AprsCfg, Option<u32>, bool);
         impl Data for D {
             fn version(&self) -> u32 {
                 0
@@ -576,18 +651,28 @@ mod tests {
                 self.0
             }
             fn beacon(&self) -> crate::data::Beacon {
-                crate::data::Beacon { waiting: false, next_s: self.1, ..Default::default() }
+                crate::data::Beacon { waiting: false, next_s: self.1, fix_wait: self.2, ..Default::default() }
             }
         }
-        let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = crate::App::new(crate::tests::set());
         app.settings_mut().gps = crate::settings::GPS_ON; // Auto by default (GPS-1.4)
-        let timed = D(crate::aprs::AprsCfg { beacon: 2 + 3, ..crate::aprs::AprsCfg::DEFAULT }, Some(400)); // 10 minutes
+        let timed = D(crate::aprs::AprsCfg { beacon: 2 + 3, ..crate::aprs::AprsCfg::DEFAULT }, Some(400), false); // 10 minutes
         let d = demand(&app, &timed, false, 1000);
         assert_eq!(d, GpsDemand { on: true, watch: false, track: false, beacon_at: None, sky: false }, "APRS mode off: no beacon");
         app.set_aprs_mode(true);
         assert_eq!(demand(&app, &timed, false, 1000).beacon_at, Some(401_000));
         assert!(demand(&app, &timed, true, 1000).watch, "the arrival alarm");
-        let smart = D(crate::aprs::AprsCfg { beacon: crate::aprs::SMART as u8, ..crate::aprs::AprsCfg::DEFAULT }, None);
+        // GPS-33.1: a beacon waiting for a fresh fix keeps the module awake
+        let waiting = D(crate::aprs::AprsCfg { beacon: 2 + 3, ..crate::aprs::AprsCfg::DEFAULT }, Some(0), true);
+        assert!(demand(&app, &waiting, false, 1000).watch, "a beacon waiting for a fix");
+        assert!(!demand(&app, &timed, false, 1000).watch);
+        // The fixed source waits for no fix: no GPS demand from it
+        app.settings_mut().fixed_on = true;
+        app.settings_mut().aprs_fixed = true;
+        assert!(!demand(&app, &waiting, false, 1000).watch, "source Fixed: no fix wait need");
+        app.settings_mut().aprs_fixed = false;
+        app.settings_mut().fixed_on = false;
+        let smart = D(crate::aprs::AprsCfg { beacon: crate::aprs::SMART as u8, ..crate::aprs::AprsCfg::DEFAULT }, None, false);
         assert!(demand(&app, &smart, false, 0).track);
         app.open(crate::screens::nav::Dest::GpsPosition);
         assert!(demand(&app, &smart, false, 0).watch, "the GPS screen");
@@ -597,7 +682,7 @@ mod tests {
         assert!(demand(&app, &smart, false, 0).sky, "the satellites page");
         app.open(crate::screens::nav::Dest::Waypoints);
         let d = demand(&app, &smart, false, 0);
-        assert!(d.watch && !d.sky, "the waypoints: running, GSV every 5th");
+        assert!(d.watch && !d.sky, "the waypoints: running, the normal set (GSA and GSV off)");
         app.settings_mut().gps = crate::settings::GPS_OFF;
         assert!(!demand(&app, &smart, false, 0).on);
     }
@@ -619,7 +704,7 @@ mod tests {
     }
 
     fn auto_app() -> crate::App {
-        let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = crate::App::new(crate::tests::set());
         app.settings_mut().gps = crate::settings::GPS_AUTO;
         app.settings_mut().clock_gps = false; // the clock's need tested on its own
         app
@@ -649,7 +734,10 @@ mod tests {
         auto_step(&mut app, &F(false), false, 0);
         assert!(app.gps_cfg().on, "Auto powers the module (GPS-1.5)");
         app.settings_mut().fixed_on = true;
-        assert!(!needs(&app, false).aprs, "the fixed position stands in (GPS-3)");
+        assert!(needs(&app, false).aprs, "0 5 5 4 GPS still needs the receiver");
+        app.settings_mut().aprs_fixed = true;
+        assert!(!needs(&app, false).aprs, "0 5 5 4 Fixed: the fixed position stands in (APRS-31)");
+        app.settings_mut().aprs_fixed = false;
         app.settings_mut().fixed_on = false;
         app.set_aprs(crate::aprs::AprsCfg { beacon: 0, ..timed });
         assert!(!needs(&app, false).aprs, "beacons off");
@@ -708,10 +796,42 @@ mod tests {
         assert!(!app.aprs_on() && app.aprs_positions(), "Tracker: APRS mode off, beacons on");
         assert!(needs(&app, false).aprs, "Tracker's beacons need a position");
         app.settings_mut().fixed_on = true;
-        assert!(!needs(&app, false).aprs, "the fixed position stands in (GPS-3)");
+        assert!(needs(&app, false).aprs, "0 5 5 4 GPS still needs the receiver");
+        app.settings_mut().aprs_fixed = true;
+        assert!(!needs(&app, false).aprs, "0 5 5 4 Fixed: the fixed position stands in (APRS-31)");
+        app.settings_mut().aprs_fixed = false;
         app.settings_mut().fixed_on = false;
         app.set_aprs_select(0);
         assert!(!needs(&app, false).aprs, "Off needs nothing");
+    }
+
+    /// GPS-33.1: with beacons Off (no GPS-1.5 need), a Beacon now waiting for a fresh fix powers Auto's module;
+    /// with the fixed source it doesn't (no fix is waited for).
+    #[test]
+    fn auto_powers_for_a_beacon_waiting() {
+        struct W;
+        impl Data for W {
+            fn version(&self) -> u32 {
+                0
+            }
+            fn beacon(&self) -> crate::data::Beacon {
+                crate::data::Beacon { fix_wait: true, ..Default::default() }
+            }
+        }
+        let mut app = auto_app();
+        app.set_aprs(crate::aprs::AprsCfg { beacon: 0, ..crate::aprs::AprsCfg::DEFAULT });
+        app.set_aprs_mode(true);
+        auto_step(&mut app, &F(false), false, 0);
+        assert!(!app.gps_cfg().on, "beacons off: no need");
+        auto_step(&mut app, &W, false, 1_000);
+        assert!(app.gps_cfg().on, "a beacon waiting for a fix");
+        let mut app = auto_app();
+        app.set_aprs(crate::aprs::AprsCfg { beacon: 0, ..crate::aprs::AprsCfg::DEFAULT });
+        app.set_aprs_mode(true);
+        app.settings_mut().fixed_on = true;
+        app.settings_mut().aprs_fixed = true;
+        auto_step(&mut app, &W, false, 0);
+        assert!(!app.gps_cfg().on, "source Fixed waits for no fix");
     }
 
     /// GPS-1.5: when the last need ends the module powers off a minute later, and a screen closed and opened
@@ -748,8 +868,8 @@ mod tests {
         assert!(app.gps_cfg().on, "On: on with nothing needing it (GPS-1.2)");
     }
 
-    /// GPS-1.5 (d): the clock from GPS (0 6 6) takes one fix after power-on, then nothing more for the clock; with
-    /// the clock not from GPS it needs nothing.
+    /// GPS-1.5 (d): the clock from GPS (0 6 6) takes one legal RMC sample after power-on, then nothing more
+    /// for the clock; a position fix alone does not consume it; with the clock not from GPS it needs nothing.
     #[test]
     fn auto_power_on_clock_fix() {
         let mut app = auto_app();
@@ -759,11 +879,16 @@ mod tests {
         assert!(app.gps_cfg().on, "power-on: the clock's fix");
         auto_step(&mut app, &F(false), false, 300_000);
         assert!(app.gps_cfg().on, "still waiting for the fix");
-        auto_step(&mut app, &F(true), false, 310_000);
-        assert!(!app.gps_auto().clock_pending(), "the fix taken");
-        auto_step(&mut app, &F(false), false, 359_000);
+        // A position fix without a legal RMC time sample does not consume the clock need.
+        auto_step(&mut app, &F(true), false, 305_000);
+        assert!(app.gps_auto().clock_pending(), "a position fix alone doesn't consume the clock");
+        // Only a legal RMC establishing GpsOwned does.
+        assert!(app.gps_time_sample(ferrite_core::utc::GpsTimeSample { utc_ms: 1_791_383_530_000, tick: app.now_tick() }));
+        auto_step(&mut app, &F(false), false, 310_000);
+        assert!(!app.gps_auto().clock_pending(), "the legal RMC takes the clock need");
+        auto_step(&mut app, &F(false), false, 364_000);
         assert!(app.gps_cfg().on, "the minute's hold, from the last look that needed it");
-        auto_step(&mut app, &F(false), false, 360_000);
+        auto_step(&mut app, &F(false), false, 365_000);
         assert!(!app.gps_cfg().on, "then nothing more for the clock");
         let mut app = auto_app(); // 0 6 6 not from GPS: no need
         auto_step(&mut app, &F(false), false, 0);
@@ -811,7 +936,7 @@ mod tests {
     #[test]
     fn menu_off_auto_on() {
         use crate::settings::{GPS_AUTO, GPS_OFF, GPS_ON};
-        let mut app = crate::App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = crate::App::new(crate::tests::set());
         app.settings_mut().gps = GPS_OFF;
         let shown = |app: &crate::App| {
             let mut b = ferrite_ui::text::Buf::<24>::new();
@@ -870,6 +995,40 @@ mod tests {
         assert_eq!((s.used, s.beidou, s.azim), (false, true, 340));
         assert!(g.sat(2).is_none());
         assert!(g.raw().on);
+    }
+
+    /// GPS-34/FR-13: clearing the sky cache when the normal set is back leaves the GGA-derived fix (3D, satellites
+    /// used, altitude, HDOP) and the status bar's count untouched; the sky list is explicitly empty until a new
+    /// detail-set sky arrives.
+    #[test]
+    fn normal_set_clears_sky_but_keeps_gga_fix() {
+        use ferrite_core::msg::{GpsSky, SkySat};
+        let g = GpsData::new();
+        g.set_fix(fix_at(1000));
+        let mut sky = GpsSky { n: 2, sat: [SkySat::default(); 16] };
+        sky.sat[0] = SkySat { prn: 5, snr: 40, elev: 60, azim_2: 90, flags: 1 };
+        sky.sat[1] = SkySat { prn: 21, snr: 0, elev: 10, azim_2: 170, flags: 0 };
+        g.set_sky(sky);
+        g.tick(5000);
+        assert_eq!(g.sats(), 2);
+        assert!(g.sat(0).is_some());
+        let f = g.fix().unwrap();
+        assert_eq!((f.three_d, f.used, f.alt_m, f.hdop_x10, f.age_s), (true, 9, 71, 9, 4));
+        // The normal set: the firmware clears the sky watch; GSA/GSV state is gone and doesn't come back.
+        g.set_sky(GpsSky::default());
+        assert_eq!(g.sats(), 0, "explicitly empty, not the old list");
+        assert!(g.sat(0).is_none() && g.sat(1).is_none());
+        assert_eq!(g.state(), (GpsState::Fix, 9), "the status bar uses GGA's sats_used");
+        let f = g.fix().unwrap();
+        assert_eq!((f.three_d, f.used, f.alt_m, f.hdop_x10), (true, 9, 71, 9), "GGA fix untouched");
+        // A later GGA-only 3D-inferred fix (mode 0, used >= 4) is still current with no sky.
+        g.set_fix(GpsFix { fix: 3, used: 7, view: 0, lat: 454_215_833, lon: -756_976_667, alt_dm: 712, hdop10: 9, unix: 1_791_383_530, at_ms: 6000, ..fix_at(6000) });
+        g.tick(7000);
+        assert_eq!((g.fix().unwrap().three_d, g.fix().unwrap().used, g.sats()), (true, 7, 0));
+        // Reopening the detail set fills the sky again.
+        g.set_sky(sky);
+        assert_eq!(g.sats(), 2);
+        assert_eq!(g.sat(0).unwrap().prn, 5);
     }
 
     /// GPS-12, GPS-28: the arrival alarm keeps the module awake only while it watches a waypoint with a radius.

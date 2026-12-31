@@ -12,10 +12,99 @@ use core::cell::Cell;
 use ferrite_core::msg::GpsFix;
 use ferrite_ui::text::Buf;
 
+/// The APRS runtime state the `Data` methods proxy. Host builds keep it inline (existing tests); the radio
+/// binds it to the decoder-slot APRS arm and only hands out a reference while the UI gate says that arm is
+/// open and restored at the current epoch. Not `Deref`: a closed arm never forms a reference into the slot.
+pub struct AprsRef {
+    #[cfg(not(target_arch = "arm"))]
+    inline: AprsLive,
+    #[cfg(target_arch = "arm")]
+    ptr: Cell<*mut AprsLive>,
+    #[cfg(target_arch = "arm")]
+    check: Cell<Option<fn() -> Option<u32>>>,
+    #[cfg(target_arch = "arm")]
+    restored: Cell<Option<u32>>,
+    live: Cell<bool>,
+}
+
+impl AprsRef {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(not(target_arch = "arm"))]
+            inline: AprsLive::new(),
+            #[cfg(target_arch = "arm")]
+            ptr: Cell::new(core::ptr::null_mut()),
+            #[cfg(target_arch = "arm")]
+            check: Cell::new(None),
+            #[cfg(target_arch = "arm")]
+            restored: Cell::new(None),
+            live: Cell::new(!cfg!(target_arch = "arm")),
+        }
+    }
+
+    /// UI pass gate: true only while the APRS arm is open, restored and no non-APRS switch is requested.
+    pub fn set_live(&self, live: bool) {
+        self.live.set(live);
+    }
+
+    /// Radio only: the restored epoch the UI last published (`None`: not restored).
+    #[cfg(target_arch = "arm")]
+    pub fn set_restored(&self, epoch: Option<u32>) {
+        self.restored.set(epoch);
+    }
+
+    #[inline(never)]
+    fn get(&self) -> Option<&AprsLive> {
+        if !self.live.get() {
+            return None;
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            Some(&self.inline)
+        }
+        #[cfg(target_arch = "arm")]
+        {
+            let p = self.ptr.get();
+            if p.is_null() {
+                return None;
+            }
+            // Cross-check against the single slot snapshot: the arm must still be Open + APRS at the restored
+            // epoch. A stale valid flag can never dereference memory another owner has overwritten.
+            let restored = self.restored.get()?;
+            let check = self.check.get()?;
+            if check() != Some(restored) {
+                return None;
+            }
+            // SAFETY: the check above proved the APRS arm is open and restored at this epoch; the UI pass holds
+            // `SLOT_UI` while it dereferences the result.
+            Some(unsafe { &*p })
+        }
+    }
+
+    /// Radio only: bind to the decoder-slot `AprsLive` at offset 0 of the APRS state area and to the slot
+    /// snapshot check.
+    #[cfg(target_arch = "arm")]
+    pub fn bind(&self, ptr: *mut AprsLive, check: fn() -> Option<u32>) {
+        self.ptr.set(ptr);
+        self.check.set(Some(check));
+        self.restored.set(None);
+        self.live.set(false);
+    }
+}
+
 pub struct RadioData {
-    pub aprs: AprsLive,
+    aprs: AprsRef,
     /// ACARS (chapter 27b): the messages heard since power-on.
+    #[cfg(feature = "acars")]
     pub acars: crate::acars::AcarsLive,
+    /// FT8 pure receive: decoded lines since power-on.
+    pub ftx: crate::ftx::FtxLive,
+    /// FT8MAP-2: the map's recent fields, kept across leaving and entering the screen.
+    pub ftx_recent: crate::ftx_recent::RecentFields,
+    /// FT8MAP-13: the map's old cells, so updates repaint only their boxes.
+    pub map_marks: crate::screens::ftx_map::MapMarks,
+    /// The APRS map's session: station snapshot, viewport and paged job.
+    pub aprs_map: crate::screens::aprs_map::MapSession,
     cfg: Cell<AprsCfg>,
     callsign: Cell<Buf<10>>,
     /// The GPS as the screens read it: the UI task feeds it the GPS task's watches.
@@ -24,6 +113,8 @@ pub struct RadioData {
     ver: Cell<u32>,
     /// KISS frames sent and heard since power-on (APRS-17).
     kiss: Cell<(u16, u16)>,
+    /// A restored heard list still wants its ages refreshed once UTC is known (boot and soft restart).
+    aprs_utc_pending: Cell<bool>,
 }
 
 impl Default for RadioData {
@@ -35,15 +126,72 @@ impl Default for RadioData {
 impl RadioData {
     pub const fn new() -> Self {
         RadioData {
-            aprs: AprsLive::new(),
+            aprs: AprsRef::new(),
+            #[cfg(feature = "acars")]
             acars: crate::acars::AcarsLive::new(),
+            ftx: crate::ftx::FtxLive::new(),
+            ftx_recent: crate::ftx_recent::RecentFields::new(),
+            map_marks: crate::screens::ftx_map::MapMarks::new(),
+            aprs_map: crate::screens::aprs_map::MapSession::new(),
             cfg: Cell::new(AprsCfg::DEFAULT),
             callsign: Cell::new(Buf::new()),
             gps: GpsData::new(),
             draft: Cell::new(Draft { to: Buf::new(), text: Buf::new() }),
             ver: Cell::new(0),
             kiss: Cell::new((0, 0)),
+            aprs_utc_pending: Cell::new(false),
         }
+    }
+
+    /// The APRS runtime state, or None while the slot is not ours / not restored. The reference is valid only
+    /// for the current UI pass; callers must not hold it across an await or store it.
+    pub fn aprs_live(&self) -> Option<&AprsLive> {
+        self.aprs.get()
+    }
+
+    /// UI pass gate for the `Data` proxy methods and device-side APRS entries.
+    pub fn set_aprs_live(&self, live: bool) {
+        self.aprs.set_live(live);
+    }
+
+    /// Radio only: bind this store's APRS reference to the slot's `AprsLive` (offset 0 of the APRS state area)
+    /// and its Open/epoch cross-check.
+    #[cfg(target_arch = "arm")]
+    pub fn bind_slot_aprs(&self, ptr: *mut AprsLive, check: fn() -> Option<u32>) {
+        self.aprs.bind(ptr, check);
+    }
+
+    /// Radio only: the UI's restored APRS epoch (used by `AprsRef`'s cross-check).
+    pub fn set_aprs_restored_epoch(&self, epoch: Option<u32>) {
+        #[cfg(target_arch = "arm")]
+        self.aprs.set_restored(epoch);
+        #[cfg(not(target_arch = "arm"))]
+        let _ = epoch;
+    }
+
+    /// Reset the APRS-adjacent RAM views (map selection/empty state, compose draft, KISS counts). Leaves the
+    /// APRS runtime state itself to the slot restore helper.
+    pub fn reset_aprs_views(&self) {
+        self.aprs_map.reset();
+        self.draft.set(Draft::default());
+        self.kiss.set((0, 0));
+    }
+
+    /// A restore happened: the next UTC availability refresh must re-read the heard rows' ages.
+    pub fn mark_aprs_utc_refresh(&self) {
+        self.aprs_utc_pending.set(true);
+    }
+
+    pub fn set_aprs_utc_refresh_pending(&self, pending: bool) {
+        self.aprs_utc_pending.set(pending);
+    }
+
+    pub fn aprs_utc_refresh_pending(&self) -> bool {
+        self.aprs_utc_pending.get()
+    }
+
+    pub fn take_aprs_utc_refresh(&self) -> bool {
+        self.aprs_utc_pending.replace(false)
     }
 
     /// The settings' callsign (SETUP-12), copied by the UI task when it changes.
@@ -91,23 +239,52 @@ impl Data for RadioData {
     }
 
     fn acars(&self) -> Option<&crate::acars::AcarsLive> {
-        Some(&self.acars)
+        #[cfg(feature = "acars")]
+        {
+            Some(&self.acars)
+        }
+        #[cfg(not(feature = "acars"))]
+        {
+            None
+        }
+    }
+
+    fn ftx(&self) -> Option<&crate::ftx::FtxLive> {
+        Some(&self.ftx)
+    }
+
+    fn ftx_recent(&self) -> Option<&crate::ftx_recent::RecentFields> {
+        Some(&self.ftx_recent)
+    }
+
+    fn map_marks(&self) -> Option<&crate::screens::ftx_map::MapMarks> {
+        Some(&self.map_marks)
+    }
+
+    fn aprs_map(&self) -> Option<&crate::screens::aprs_map::MapSession> {
+        Some(&self.aprs_map)
+    }
+
+    fn gps(&self) -> Option<&crate::gpsdata::GpsData> {
+        Some(&self.gps)
     }
 
     fn stations(&self) -> u16 {
-        self.aprs.stations()
+        self.aprs.get().map_or(0, AprsLive::stations)
     }
 
     fn station(&self, i: u16) -> Option<Station> {
-        self.aprs.station(i)
+        self.aprs.get().and_then(|a| a.station(i))
     }
 
     fn row_of(&self, i: u16) -> Option<(u32, u8)> {
-        self.aprs.row_of(i)
+        self.aprs.get().and_then(|a| a.row_of(i))
     }
 
     fn row_stored(&self, call: &Buf<10>, seq: u32) {
-        self.aprs.row_stored(call, seq);
+        if let Some(a) = self.aprs.get() {
+            a.row_stored(call, seq);
+        }
     }
 
     fn callsign(&self) -> Option<Buf<10>> {
@@ -119,19 +296,19 @@ impl Data for RadioData {
     }
 
     fn beacon(&self) -> Beacon {
-        self.aprs.beacon(&self.cfg.get())
+        self.aprs.get().map_or(Beacon::default(), |a| a.beacon(&self.cfg.get()))
     }
 
     fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
-        Some(self.aprs.traffic())
+        self.aprs.get().and_then(AprsLive::traffic)
     }
 
     fn beacons_sent(&self) -> u16 {
-        self.aprs.beacons_sent()
+        self.aprs.get().map_or(0, AprsLive::beacons_sent)
     }
 
     fn beacon_sent(&self, i: u16) -> Option<crate::data::SentBeacon> {
-        self.aprs.sent_beacon(i)
+        self.aprs.get().and_then(|a| a.sent_beacon(i))
     }
 
     fn kiss_counts(&self) -> (u16, u16) {
@@ -139,7 +316,7 @@ impl Data for RadioData {
     }
 
     fn aprs_malformed(&self) -> (u16, &'static str) {
-        self.aprs.malformed()
+        self.aprs.get().map_or((0, ""), AprsLive::malformed)
     }
 
     fn draft(&self) -> Draft {
@@ -147,23 +324,24 @@ impl Data for RadioData {
     }
 
     fn send_room(&self) -> bool {
-        self.aprs.room()
+        self.aprs.get().is_some_and(AprsLive::room)
     }
 
     fn next_msg_id(&self) -> Option<u8> {
-        Some(self.aprs.next_id())
+        self.aprs.get().map(AprsLive::next_id)
     }
 
     fn notices(&self) -> u16 {
-        self.aprs.notices()
+        self.aprs.get().map_or(0, AprsLive::notices)
     }
 
     fn notice(&self, i: u16) -> Option<crate::data::Notice> {
-        self.aprs.notice_at(i)
+        self.aprs.get().and_then(|a| a.notice_at(i))
     }
 
     fn notice_read(&self, i: u16) -> bool {
-        let was = self.aprs.notice_read(i);
+        let Some(a) = self.aprs.get() else { return false };
+        let was = a.notice_read(i);
         self.changed();
         was
     }
@@ -185,28 +363,51 @@ impl Data for RadioData {
     }
 
     fn request(&self, op: Op) -> bool {
+        let Some(a) = self.aprs.get() else {
+            // APRS runtime state is not ours: refuse live-dependent changes without side effects (the store's
+            // pure Flash/config paths handle the rest). Unqueue is a safe no-op for MSG_STOP/MSG_DELETE.
+            return match op {
+                Op::Draft(d) => {
+                    self.draft.set(d);
+                    self.changed();
+                    true
+                }
+                Op::Unqueue(..) => true,
+                Op::AprsCfg(c) => {
+                    self.cfg.set(c);
+                    self.changed();
+                    true
+                }
+                Op::Wipe => {
+                    self.cfg.set(AprsCfg::DEFAULT);
+                    self.changed();
+                    true
+                }
+                _ => false,
+            };
+        };
         match op {
             Op::Draft(d) => self.draft.set(d),
             // The store has saved it (pending); the APRS task tries it (APRS-13).
             Op::Send => {
                 let d = self.draft.get();
-                if !self.aprs.send(d.to.as_bytes(), d.text.as_bytes()) {
+                if !a.send(d.to.as_bytes(), d.text.as_bytes()) {
                     return false; // APRS-13.3: four being tried already
                 }
             }
-            Op::Queue(to, text) if !self.aprs.send(to.as_bytes(), text.as_bytes()) => return false,
+            Op::Queue(to, text) if !a.send(to.as_bytes(), text.as_bytes()) => return false,
             Op::Queue(..) => {}
             Op::Unqueue(to, text) => {
-                self.aprs.unqueue(to.as_bytes(), text.as_bytes());
+                a.unqueue(to.as_bytes(), text.as_bytes());
             }
-            Op::ClearMessages => self.aprs.clear_out(), // APRS-46: deleted messages are tried no more
+            Op::ClearMessages => a.clear_out(), // APRS-46: deleted messages are tried no more
             Op::BeaconNow if !crate::data::ax25_call_ok(self.callsign.get().as_bytes()) => return false, // SETUP-13
-            Op::BeaconNow => self.aprs.beacon_now(),
-            Op::AfterVoice => self.aprs.after_voice(),
-            Op::ClearHeard => self.aprs.clear_heard(),
+            Op::BeaconNow => a.beacon_now(),
+            Op::AfterVoice => a.after_voice(),
+            Op::ClearHeard => a.clear_heard(),
             Op::AprsCfg(c) => self.cfg.set(c),
             Op::Wipe => {
-                self.aprs.clear();
+                a.clear();
                 self.cfg.set(AprsCfg::DEFAULT);
             }
             _ => return false,
@@ -235,6 +436,27 @@ pub fn fix_of(g: &GpsFix, now_ms: u32) -> Option<Fix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::Sym;
+
+    fn st(call: &[u8], ago_s: u32, times: u16) -> Station {
+        Station {
+            call: Buf::from(call),
+            sym: Sym::Home,
+            pos: None,
+            ago_s,
+            via: Buf::new(),
+            course: None,
+            alt_m: None,
+            times,
+            comment: Buf::new(),
+            msg: Buf::new(),
+            msg_min: None,
+            msg_to: Buf::new(),
+            fx25: None,
+            device: None,
+            mic_e: 0,
+        }
+    }
 
     #[test]
     fn gps_to_fix() {
@@ -250,7 +472,7 @@ mod tests {
         assert!(d.request(Op::Draft(Draft { to: Buf::from(b"VE3KPW"), text: Buf::from(b"Hi") })));
         assert!(d.request(Op::Send));
         let mut out = [0u8; crate::aprs_live::FRAME_MAX];
-        let t = d.aprs.tick(0, crate::aprs_live::Sending::All, true, b"VE3XYZ", d.fix(), &d.cfg(), &mut out);
+        let t = d.aprs_live().unwrap().tick(0, crate::aprs_live::Sending::All, true, b"VE3XYZ", d.fix(), &d.cfg(), &mut out);
         assert_eq!(t.what, "Message");
     }
 
@@ -284,6 +506,117 @@ mod tests {
         assert_eq!(d.version(), v, "the same callsign: no change");
     }
 
+    /// T2: when the APRS arm is not open/restored, every `Data` proxy returns a safe empty/default value and
+    /// live-dependent requests refuse without side effects; Draft and Unqueue stay safe (no-op/ordinary).
+    #[test]
+    fn unavailable_aprs_is_safe_and_has_no_side_effects() {
+        let d = RadioData::new();
+        d.set_callsign(b"VE3XYZ");
+        {
+            let a = d.aprs_live().expect("host keeps the inline state");
+            assert!(a.send(b"VE3AA", b"hi"));
+            a.restore(&st(b"VE3AA", 5, 1), 1, 10);
+        }
+        assert_eq!(d.stations(), 1);
+        let v = d.version();
+        d.set_aprs_live(false);
+        assert!(d.aprs_live().is_none());
+        assert_eq!(d.stations(), 0);
+        assert!(d.station(0).is_none());
+        assert_eq!(d.row_of(0), None);
+        d.row_stored(&Buf::from(&b"VE3AA"[..]), 3);
+        assert!(d.traffic().is_none());
+        assert_eq!(d.beacons_sent(), 0);
+        assert!(d.beacon_sent(0).is_none());
+        assert_eq!(d.aprs_malformed(), (0, ""));
+        assert!(!d.send_room());
+        assert_eq!(d.next_msg_id(), None);
+        assert_eq!(d.notices(), 0);
+        assert!(d.notice(0).is_none());
+        assert!(!d.notice_read(0));
+        let beacon_default = d.beacon();
+        assert!(!beacon_default.waiting && beacon_default.next_s.is_none());
+        // Live-dependent requests refuse with no side effect (the AprsLive state stays untouched).
+        assert!(!d.request(Op::Queue(Buf::from(&b"VE3AA"[..]), Buf::from(&b"x"[..]))));
+        assert!(!d.request(Op::BeaconNow));
+        assert!(!d.request(Op::AfterVoice));
+        assert!(!d.request(Op::ClearHeard));
+        assert!(d.request(Op::Draft(Draft { to: Buf::from(&b"VE3AA"[..]), text: Buf::from(&b"y"[..]) })));
+        assert_eq!(d.draft().text.as_bytes(), b"y");
+        assert!(d.request(Op::Unqueue(Buf::from(&b"VE3AA"[..]), Buf::from(&b"x"[..]))), "MSG_STOP's unqueue is a safe no-op");
+        let mut cfg = AprsCfg::DEFAULT;
+        cfg.power = 2;
+        assert!(d.request(Op::AprsCfg(cfg)), "a settings write keeps its config without AprsLive");
+        assert_eq!(d.aprs_cfg(), cfg);
+        assert_eq!(d.version(), v + 2, "only the successful Draft and AprsCfg touched the version");
+        // The live state was not mutated while unavailable: re-enabling proves the heard row is still there.
+        d.set_aprs_live(true);
+        assert_eq!(d.stations(), 1);
+        assert_eq!(d.station(0).unwrap().call.as_bytes(), b"VE3AA");
+        assert!(d.send_room());
+        let mut out = [0u8; crate::aprs_live::FRAME_MAX];
+        let t = d.aprs_live().unwrap().tick(10, crate::aprs_live::Sending::All, true, b"VE3XYZ", d.fix(), &d.cfg(), &mut out);
+        assert_ne!(t.what, "Beacon", "BeaconNow/AfterVoice while unavailable did not queue a beacon");
+    }
+
+    /// T2: the shared restore clears adjacent RAM views (map, draft, KISS counts), marks UTC age refresh,
+    /// restores heard rows and message numbering, and bumps the version for Console re-reads.
+    #[test]
+    fn restore_resets_adjacent_views_and_reports_version_bump() {
+        let d = RadioData::new();
+        d.set_callsign(b"VE3XYZ");
+        let to = Buf::from(&b"VE3KPW"[..]);
+        assert!(d.request(Op::Draft(Draft { to, text: Buf::from(&b"hi"[..]) })));
+        d.kiss_sent();
+        d.kiss_heard();
+        d.aprs_map.enter(&d);
+        let v = d.version();
+        assert!(!d.aprs_utc_refresh_pending());
+        let a = d.aprs_live().unwrap();
+        a.reset();
+        a.restore(&st(b"VE3JLH", 45, 2), 9, 100);
+        let mut out = [0u8; crate::aprs_live::FRAME_MAX];
+        a.tick(100, crate::aprs_live::Sending::Nothing, true, b"VE3XYZ", None, &d.cfg(), &mut out);
+        a.restore_last_sent(Some(20));
+        d.reset_aprs_views();
+        d.mark_aprs_utc_refresh();
+        d.changed();
+        assert_eq!((d.stations(), d.next_msg_id()), (1, Some(21)));
+        assert_eq!(d.station(0).unwrap().ago_s, 45);
+        assert_eq!(d.kiss_counts(), (0, 0));
+        assert_eq!(d.draft().to.as_bytes(), b"", "draft follows the boot semantics after a soft restart");
+        assert_eq!(d.version(), v + 1);
+        assert!(d.aprs_utc_refresh_pending());
+        assert!(d.take_aprs_utc_refresh());
+        assert!(!d.take_aprs_utc_refresh());
+        let probe = d.aprs_map.probe();
+        assert_eq!((probe.selected.1, probe.detail, probe.empty_drawn), (0, false, false));
+    }
+
+    /// T2 review race: the pass clears the live gate before `slot_ui_leave`; while unavailable every proxy is
+    /// safe, and a pending UTC age refresh stays pending (not consumed against a closed arm) until the gate is
+    /// valid again. Then the first UTC-available pass consumes it exactly once.
+    #[test]
+    fn pass_gate_invalidation_and_utc_refresh_pending_are_safe() {
+        let d = RadioData::new();
+        d.set_callsign(b"VE3XYZ");
+        let a = d.aprs_live().unwrap();
+        a.restore(&st(b"VE3JLH", 10, 1), 4, 50);
+        d.set_aprs_live(true);
+        d.mark_aprs_utc_refresh();
+        assert_eq!(d.stations(), 1);
+        // Pass end before slot_ui_leave: clear live; the old epoch/live flag must not hand out the state.
+        d.set_aprs_live(false);
+        assert!(d.aprs_live().is_none());
+        assert_eq!((d.stations(), d.next_msg_id()), (0, None));
+        assert!(d.aprs_utc_refresh_pending(), "stays pending while unavailable");
+        // Next pass gate refresh: live valid again, pending consumed once (UTC became available).
+        d.set_aprs_live(true);
+        assert_eq!(d.stations(), 1);
+        assert!(d.take_aprs_utc_refresh());
+        assert!(!d.aprs_utc_refresh_pending());
+    }
+
     /// APRS-13, APRS-13.3, APRS-46: messages queued (four tried at once at most), one taken back, all cleared; the
     /// heard list, the beacon and the APRS settings through the store's requests; Wipe puts the settings back; a
     /// request that isn't the APRS side's is refused.
@@ -295,7 +628,7 @@ mod tests {
         for i in 0..4u8 {
             assert!(d.request(Op::Queue(to, Buf::from(&[b'a' + i][..]))), "{i}");
         }
-        assert!(!d.aprs.room());
+        assert!(!d.aprs_live().unwrap().room());
         assert!(!d.request(Op::Queue(to, Buf::from(&b"e"[..]))), "APRS-13.3: four being tried already");
         assert!(d.request(Op::Draft(Draft { to: Buf::from(&b"VE3KPW"[..]), text: Buf::from(&b"x"[..]) })));
         assert!(!d.request(Op::Send), "APRS-13.3: the draft waits too");

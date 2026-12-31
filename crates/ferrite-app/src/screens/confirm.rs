@@ -64,29 +64,29 @@ pub fn ask(app: &mut App, ask: Ask) {
     app.screen = Screen::Confirm(Confirm { ask, boot: false, since: 0 });
 }
 
-/// Title, what goes, what stays (PIN-7: what will be cleared and what is kept; the last two in the text pack, UPD-22).
-pub(crate) fn words(ask: Ask) -> (&'static str, Option<Txt>, Txt, &'static str) {
+/// Title, what goes, what stays (PIN-7: what will be cleared and what is kept; the text in the pack, UPD-22).
+pub(crate) fn words(ask: Ask) -> (Txt, Option<Txt>, Txt, &'static str) {
     match ask {
         Ask::Reset { armed } => (
-            if armed { "Hold # for 3 s to reset" } else { "Reset the radio?" },
+            if armed { txt!("Hold # for 3 s to reset") } else { txt!("Reset the radio?") },
             Some(txt!("Every setting and the PIN, channels, zones, range presets, the home channel, messages, the event log, waypoints. Setup runs again.")),
             txt!("Calibration, the SSB patch, the bootloader."),
             "Reset",
         ),
-        Ask::DeleteChannel(_) => ("Delete this channel?", None, txt!("Every other channel, and the zone it was in."), "Delete"),
-        Ask::DeleteZone(_) => ("Delete this zone?", None, txt!("Its channels: they move to no zone and stay in All."), "Delete"),
-        Ask::DeletePreset(_) => ("Delete this range?", Some(txt!("Its skipped frequencies too.")), txt!("Every other range preset, and the channels."), "Delete"),
-        Ask::ClearSkips => ("Clear the skip list?", None, txt!("The channels and frequencies themselves, and the range presets."), "Clear"),
-        Ask::ClearRecent => ("Clear the recent list?", None, txt!("The HF VFOs and your channels."), "Clear"),
-        Ask::ToneTx(_) => ("Set the TX tone too?", None, txt!("The RX tone is already set. BACK leaves TX as it is."), "Set"),
+        Ask::DeleteChannel(_) => (txt!("Delete this channel?"), None, txt!("Every other channel, and the zone it was in."), "Delete"),
+        Ask::DeleteZone(_) => (txt!("Delete this zone?"), None, txt!("Its channels: they move to no zone and stay in All."), "Delete"),
+        Ask::DeletePreset(_) => (txt!("Delete this range?"), Some(txt!("Its skipped frequencies too.")), txt!("Every other range preset, and the channels."), "Delete"),
+        Ask::ClearSkips => (txt!("Clear the skip list?"), None, txt!("The channels and frequencies themselves, and the range presets."), "Clear"),
+        Ask::ClearRecent => (txt!("Clear the recent list?"), None, txt!("The HF VFOs and your channels."), "Clear"),
+        Ask::ToneTx(_) => (txt!("Set the TX tone too?"), None, txt!("The RX tone is already set. BACK leaves TX as it is."), "Set"),
         Ask::AcceptCal => (
-            "Use the calibration as it is?",
-            Some(txt!("Ferrite's record of it. It changed since Ferrite first read it: another firmware may have written it.")),
+            txt!("Use the calibration as it is?"),
+            Some(txt!("Cementite's record of it. It changed since Cementite first read it: another firmware may have written it.")),
             txt!("The calibration, read only. Each value is checked first: it is used only if all of them pass."),
             "Use it",
         ),
         Ask::CopyToVfo => (
-            "Copy to VFO?",
+            txt!("Copy to VFO?"),
             Some(txt!("The VFO's frequency and settings: the channel's take their place.")),
             txt!("The channel, untouched: V/M goes back to it."),
             "Copy",
@@ -207,24 +207,23 @@ impl View for Confirm {
     /// The armed reset counts # held from its key down, not from the long press.
     fn raw(self, app: &mut App, key: Option<Key>, _: Option<u8>, down: bool) {
         if self.ask == (Ask::Reset { armed: true }) && key == Some(Key::Hash) {
-            app.screen = Screen::Confirm(Confirm { since: if down { app.now.max(1) } else { 0 }, ..self });
+            app.screen = Screen::Confirm(Confirm { since: if down { app.now().max(1) } else { 0 }, ..self });
         }
     }
 
     fn tick(self, app: &mut App, _: &ferrite_core::msg::LiveAll) {
-        if self.since != 0 && app.now.wrapping_sub(self.since) >= RESET_HOLD_MS {
+        if self.since != 0 && app.now().wrapping_sub(self.since) >= RESET_HOLD_MS {
             app.screen = Screen::Confirm(Confirm { since: 0, ..self });
-            app.want_reset = true; // done in App::tick, which has the store
+            app.set_want_reset(); // done in App::tick, which has the store
         }
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
-        let (mut title, goes, kept, _) = words(self.ask);
-        if self.since != 0 {
-            title = ["Resetting in 3 s", "Resetting in 2 s", "Resetting in 1 s"][(app.now.wrapping_sub(self.since) / 1000).min(2) as usize];
-        }
+        let (title_t, goes, kept, _) = words(self.ask);
+        let reset_s = (self.since != 0).then(|| (app.now().wrapping_sub(self.since) / 1000).min(2) as usize);
         // What it names: the channel (the one to delete, or the active slot's for the copy), the zone, the tone.
         let mut what = Buf::<40>::new();
+        let mut what_ch: Option<[u8; 16]> = None;
         let chan = match self.ask {
             Ask::DeleteChannel(n) => Some(n),
             Ask::CopyToVfo => app.slot(app.active).ch.filter(|_| app.slot(app.active).on_channel()).map(|c| c.num),
@@ -238,7 +237,10 @@ impl View for Confirm {
                     what.push(l.as_bytes());
                     if let Some(c) = cx.store.get(n) {
                         what.push(" \u{b7} ".as_bytes());
-                        what.push(c.name());
+                        what.push(crate::name_draw::display(&c));
+                        if c.name_is_ref() {
+                            what_ch = Some(c.name);
+                        }
                         // The frequency only when it fits whole: a cut-off number is worse than none.
                         let mut full = what;
                         full.push(" \u{b7} ".as_bytes());
@@ -261,14 +263,28 @@ impl View for Confirm {
             }
             Ask::Reset { .. } | Ask::AcceptCal | Ask::ClearSkips | Ask::ClearRecent => {}
         }
-        if app.dirty(R_TOP, Mix::new().any(&self.ask).h(&what).h(&title).get()) {
+        let title_h = match reset_s {
+            Some(k) => Mix::new().n(1).n(k as u32),
+            None => Mix::new().n(0).n(title_t.0 as u32),
+        };
+        if app.dirty(R_TOP, title_h.any(&self.ask).h(&what).name(what_ch.as_ref()).get()) {
+            let title = crate::text::load(title_t);
+            let title: &[u8] = match reset_s {
+                Some(k) => [b"Resetting in 3 s" as &[u8], b"Resetting in 2 s", b"Resetting in 1 s"][k],
+                None => title.or(b"Confirm"),
+            };
             lcd.fill(0, 21, 240, 279, BG);
             let col = if matches!(self.ask, Ask::ToneTx(_) | Ask::CopyToVfo) { TEXT } else { AMBER };
-            w::field(lcd, 12, 216, 36, 54, 50, title.as_bytes(), &w::st(&UI_12B, col, BG, Align::Left));
+            w::field(lcd, 12, 216, 36, 54, 50, title, &w::st(&UI_12B, col, BG, Align::Left));
             let mut y = 64;
             if !what.is_empty() {
                 lcd.fill_r(8, y, 224, 30, 2, SURFACE);
-                w::field(lcd, 16, 208, y + 6, y + 24, y + 20, what.as_bytes(), const { &w::st(&UI_12B, TEXT, SURFACE, Align::Left) });
+                let wb = what.as_bytes();
+                let (p, n, s) = match (what_ch.as_ref(), wb.iter().position(|&b| b == b'?')) {
+                    (Some(c), Some(p)) => (&wb[..p], Some(c), &wb[p + 1..]),
+                    _ => (wb, None, &b""[..]),
+                };
+                crate::name_draw::print(lcd, 16, y + 6, y + 24, y + 20, 208, p, n, s, cx.store, &UI_12B, TEXT, SURFACE);
                 y += 40;
             }
             if let Some(goes) = goes {
@@ -313,7 +329,7 @@ pub(crate) fn reset_all(app: &mut App, store: &impl ChannelStore) {
     for s in 0..SLOTS as u8 {
         app.send_slot(s);
     }
-    (app.inbox, app.log_unread, app.alert, app.pages_unread) = (0, 0, 0, 0);
+    (app.inbox, app.log_unread) = (0, 0);
     app.reset_aprs();
     app.first_boot();
     app.show_toast(b"Reset done", b"", false);

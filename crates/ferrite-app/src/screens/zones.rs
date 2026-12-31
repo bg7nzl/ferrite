@@ -11,8 +11,10 @@
 //! the nearest one's direction and distance, and a previewed channel with a position shows how far it is. Nothing
 //! switches by itself: the page only informs.
 //!
-//! Cost: a move redraws the two rows that changed and the preview; the preview is one pass over the zone's
-//! channels (the first four drawn, the rest for the bands they span). The Nearby row's nearest channel is found
+//! Cost: a move redraws the two rows that changed and the preview. Channel slot scans are resumable and sliced:
+//! the one scanner in the App ([`ZoneScan`]) reads [`SCAN_SLOTS`] records per UI pass for the Zones preview and
+//! Nearby row, Browse Nearby's list, or Local's rebuild, sharing one top-K scratch; the page draws the partial
+//! result and converges, and key/render never walk every channel slot. The Nearby row's nearest channel is found
 //! again only when the fix moved about 100 m or the channels changed ([`NearCache`], 12 bytes in the App).
 
 use super::lists::*;
@@ -104,9 +106,9 @@ impl NearCache {
 }
 
 /// The Nearby view's rows (CHAN-15): the numbers of the nearest [`NEAR_MAX`] listed channels with a position,
-/// nearest first, and what they were found for ([`near_key`]). Found in one pass when the key changes, never per
-/// draw: the view read its rows again on every redraw, a pass over the channels each, and a full radio (4000
-/// channels with positions) spent seconds a frame (sim/tests/limits.rs). 72 bytes.
+/// nearest first, and what they were found for ([`near_key`]). Found by the single slot scanner when the key
+/// changes, never per draw: the view read its rows again on every redraw, a pass over the channels each, and a
+/// full radio (4000 channels with positions) spent seconds a frame (sim/tests/limits.rs). 72 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct NearList {
     key: u32,
@@ -120,32 +122,11 @@ pub const NEAR_MAX: usize = 32;
 impl NearList {
     pub const NONE: NearList = NearList { key: 0, n: 0, nums: [0; NEAR_MAX] };
 
-    /// The list for the fix and records now, found again only when they changed.
-    pub(crate) fn fresh(&mut self, store: &impl ChannelStore, hidden: bool) -> NearList {
-        let Some(here) = here(store) else { return NearList::NONE };
-        let key = near_key(here, store, hidden);
-        if self.key != key {
-            *self = Self::find(store, here, hidden);
-            self.key = key;
-        }
-        *self
-    }
-
-    #[inline(never)]
-    fn find(store: &impl ChannelStore, here: Pos, hidden: bool) -> NearList {
-        let mut buf = [None; NEAR_MAX];
-        let total = nearest(store, here, hidden, &mut buf);
-        let mut l = NearList { n: total.min(NEAR_MAX as u16) as u8, ..NearList::NONE };
-        for (o, b) in l.nums.iter_mut().zip(buf.iter()) {
-            *o = b.map_or(0, |b| b.num);
-        }
-        l
-    }
 }
 
 /// What the Nearby answer depends on: the fix to about 100 m (0.001 degree), the records, show hidden.
 fn near_key(here: Pos, store: &impl ChannelStore, hidden: bool) -> u32 {
-    Mix::new().h(&(here.lat / 10_000)).h(&(here.lon / 10_000)).h(&(store.data().version())).h(&hidden).get()
+    Mix::new().h(&(here.lat / 10_000)).h(&(here.lon / 10_000)).h(&(store.chan_version())).h(&hidden).get()
 }
 
 /// The place the zones page measures from: the fix, or the fixed position standing in (GPS-3).
@@ -158,54 +139,450 @@ fn listed(c: &Channel, hidden: bool) -> bool {
     hidden || c.flags & FLAG_HIDDEN == 0
 }
 
-/// The `k` nearest listed channels with a position, by (distance, number), into `out`; how many have one. One
-/// pass over the channels, a record read each (CHAN-15, CHAN-29).
-pub(crate) fn nearest(store: &impl ChannelStore, here: Pos, hidden: bool, out: &mut [Option<Near>]) -> u16 {
-    out.iter_mut().for_each(|o| *o = None);
-    let mut n = 0u16;
-    for num in 0..MAX_CHANNELS {
-        // one look at an empty number, one record read for a channel (decision 333: no zone map to skip by)
-        let Some((c, p)) = store.located(num) else { continue };
-        if !listed(&c, hidden) {
-            continue;
-        }
-        n += 1;
-        let (m, deg) = dist_bearing(here, p);
-        let new = Near { num, m, deg };
-        // insert in order; a tie goes to the lower number, which came first
-        if let Some(i) = out.iter().position(|o| o.is_none_or(|o| (m, num) < (o.m, o.num))) {
-            for j in (i + 1..out.len()).rev() {
-                out[j] = out[j - 1];
-            }
-            out[i] = Some(new);
-        }
-    }
-    n
-}
-
-/// The Nearby row (CHAN-29): the nearest listed channel with a position, with a fix; None hides the row. Found
-/// again only when [`near_key`] changed.
-pub(crate) fn nearby(app: &mut App, store: &impl ChannelStore) -> Option<Near> {
-    let here = here(store)?;
-    let key = near_key(here, store, app.set.show_hidden);
-    if app.near.key != key {
-        let mut one = [None];
-        nearest(store, here, app.set.show_hidden, &mut one);
-        let n = one[0].unwrap_or(Near { num: u16::MAX, m: 0, deg: 0 });
-        app.near = NearCache { key, m: n.m, num: n.num, deg: n.deg };
-    }
-    app.near.near()
-}
-
-/// [`nearby`] without the App's cache (the readback, LINK-19): the cached answer when it is current.
+/// The Nearby row without the App's cache (the readback, LINK-19): the cached answer when it is current;
+/// otherwise the single slot scanner run to its end, as the zones page runs it in slices.
 pub(crate) fn nearby_now(app: &App, store: &impl ChannelStore) -> Option<Near> {
     let here = here(store)?;
     if app.near.key == near_key(here, store, app.set.show_hidden) {
         return app.near.near();
     }
-    let mut one = [None];
-    nearest(store, here, app.set.show_hidden, &mut one);
-    one[0]
+    let sc = scan_zone_once(app, store, ScanView::Nearby, 0);
+    let num = *sc.near_rows.first().filter(|_| sc.near_nrows > 0)?;
+    let (_, Some(pos)) = store.channel_pos(num)? else { return None };
+    let (m, deg) = dist_bearing(here, pos);
+    Some(Near { num, m, deg })
+}
+
+/// What the zones page's preview scan is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanView {
+    Zone,
+    Nearby,
+    Local,
+}
+
+/// What the single slot scanner is working on now (one at a time; the buffers below are shared).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanJob {
+    None,
+    Zone,
+    NearbyList,
+    Local,
+}
+
+/// How many channel slots one UI pass scans (about 6 ms at the 0.1 ms short read on the radio).
+const SCAN_SLOTS: u16 = 64;
+
+/// The one resumable channel-slot scanner: Zones preview/Nearby, Browse Nearby and Local all share its slot
+/// walk and its top-K scratch (`top_nums`/`top_dist`), reading a few records at a time from the UI loop.
+#[derive(Clone, Copy)]
+pub struct ZoneScan {
+    // Four-byte fields first, then two- and one-byte fields, so the struct has no interior padding.
+    zone_key: u32,
+    job_key: u32,
+    pub(crate) stamp: u32,
+    local_ver: u32,
+    // Shared top-K scratch: nums + distance in metres, sorted by (distance, number).
+    top_dist: [u32; crate::local::LOCAL_MAX],
+    top_nums: [u16; crate::local::LOCAL_MAX],
+    local_here: Pos,
+    rows: [u16; PV_ROWS],
+    near_rows: [u16; PV_ROWS],
+    zone: ZoneId,
+    next: u16,
+    bits: u16,
+    listed: u16,
+    near_count: u16,
+    /// Shown range (km) of a Local rebuild waiting for the scanner (0: none), with `local_here`/`local_ver`.
+    local_km: u16,
+    nrows: u8,
+    near_nrows: u8,
+    top_n: u8,
+    zone_view: ScanView,
+    zone_done: bool,
+    job: ScanJob,
+}
+
+impl ZoneScan {
+    pub const NONE: ZoneScan = ZoneScan {
+        zone_key: 0,
+        job_key: 0,
+        stamp: 0,
+        local_ver: 0,
+        top_dist: [0; crate::local::LOCAL_MAX],
+        top_nums: [0; crate::local::LOCAL_MAX],
+        local_here: Pos { lat: 0, lon: 0 },
+        rows: [0; PV_ROWS],
+        near_rows: [0; PV_ROWS],
+        zone: 0,
+        next: 0,
+        bits: 0,
+        listed: 0,
+        near_count: 0,
+        local_km: 0,
+        nrows: 0,
+        near_nrows: 0,
+        top_n: 0,
+        zone_view: ScanView::Zone,
+        zone_done: false,
+        job: ScanJob::None,
+    };
+
+    fn finished(&self) -> bool {
+        self.job != ScanJob::None && self.next >= MAX_CHANNELS
+    }
+
+    /// Reads at most `slots` channel records, continuing from `next`; returns true when the result changed.
+    fn step(&mut self, hidden: bool, old: &crate::local::Local, store: &impl ChannelStore, slots: u16) -> bool {
+        if self.job == ScanJob::None || self.next >= MAX_CHANNELS {
+            return false;
+        }
+        let here = here(store);
+        let mut left = slots.max(1);
+        let mut changed = false;
+        while left > 0 && self.next < MAX_CHANNELS {
+            let num = self.next;
+            self.next = self.next.wrapping_add(1);
+            left -= 1;
+            if let Some((c, pos)) = store.channel_pos(num) {
+                match self.job {
+                    ScanJob::Zone => {
+                        if self.zone_view == ScanView::Zone {
+                            let zf = if c.zone < crate::chan::MAX_ZONES { c.zone } else { NO_ZONE };
+                            if zf == self.zone {
+                                self.bits |= band_bit(c.rx);
+                                if listed(&c, hidden) {
+                                    self.listed = self.listed.saturating_add(1);
+                                    if (self.nrows as usize) < PV_ROWS {
+                                        self.rows[self.nrows as usize] = num;
+                                        self.nrows += 1;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let (Some(h), Some(p)) = (here, pos) {
+                            if listed(&c, hidden) {
+                                self.near_count = self.near_count.saturating_add(1);
+                                let m = dist_bearing(h, p).0;
+                                if top_insert(&mut self.top_nums, &mut self.top_dist, &mut self.top_n, NEAR_MAX, num, m) {
+                                    self.near_rows = [0; PV_ROWS];
+                                    let k = (self.top_n as usize).min(PV_ROWS);
+                                    self.near_rows[..k].copy_from_slice(&self.top_nums[..k]);
+                                    self.near_nrows = k as u8;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    ScanJob::NearbyList => {
+                        if let (Some(h), Some(p)) = (here, pos) {
+                            if listed(&c, hidden) {
+                                let m = dist_bearing(h, p).0;
+                                if top_insert(&mut self.top_nums, &mut self.top_dist, &mut self.top_n, NEAR_MAX, num, m) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    ScanJob::Local => {
+                        if self.local_km != 0 {
+                            if let Some(p) = pos {
+                                let m = dist_bearing(self.local_here, p).0;
+                                let range = self.local_km as u32 * 1000;
+                                let out = range + range / 10;
+                                let kept = old.state() == crate::local::State::Ready && old.km() == self.local_km && old.has(num);
+                                if m <= out && (m <= range || kept) {
+                                    if top_insert(&mut self.top_nums, &mut self.top_dist, &mut self.top_n, crate::local::LOCAL_MAX, num, m) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ScanJob::None => {}
+                }
+            }
+        }
+        if changed {
+            self.stamp = self.stamp.wrapping_add(1);
+        }
+        changed
+    }
+}
+
+/// Inserts `(m, num)` into the sorted top-`cap` scratch; returns true when it entered the list.
+fn top_insert(nums: &mut [u16; crate::local::LOCAL_MAX], dist: &mut [u32; crate::local::LOCAL_MAX], n: &mut u8, cap: usize, num: u16, m: u32) -> bool {
+    if cap == 0 {
+        return false;
+    }
+    let k = (*n as usize).min(cap);
+    let pos = (0..k).find(|&i| (m, num) < (dist[i], nums[i])).unwrap_or(k);
+    if pos >= cap {
+        return false;
+    }
+    let new_n = (k + 1).min(cap);
+    let mut j = new_n;
+    while j > pos + 1 {
+        j -= 1;
+        dist[j] = dist[j - 1];
+        nums[j] = nums[j - 1];
+    }
+    dist[pos] = m;
+    nums[pos] = num;
+    *n = new_n as u8;
+    true
+}
+
+fn scan_view(s: Zones, store: &impl ChannelStore) -> (ScanView, ZoneId) {
+    if s.on_nearby() {
+        (ScanView::Nearby, 0)
+    } else {
+        let z = zid(store, s.cur.sel);
+        if z == LOCAL {
+            (ScanView::Local, LOCAL)
+        } else {
+            (ScanView::Zone, z)
+        }
+    }
+}
+
+fn scan_key(app: &App, store: &impl ChannelStore, view: ScanView, zone: ZoneId) -> (u32, u32) {
+    let hidden = app.set.show_hidden;
+    let here = here(store);
+    let nk = here.map_or(0, |h| near_key(h, store, hidden));
+    let mut m = Mix::new().n(view as u32).n(zone as u32).n(hidden as u32).n(store.chan_version());
+    if let Some(h) = here {
+        m = m.h(&(h.lat / 10_000)).h(&(h.lon / 10_000));
+    }
+    (m.get(), nk)
+}
+
+fn local_key(here: Pos, km: u16, ver: u32) -> u32 {
+    Mix::new().n(3).h(&here.lat).h(&here.lon).n(km as u32).n(ver).get()
+}
+
+fn reset_zone_summary(sc: &mut ZoneScan) {
+    sc.zone_done = false;
+    sc.bits = 0;
+    sc.listed = 0;
+    sc.rows = [0; PV_ROWS];
+    sc.nrows = 0;
+    sc.near_rows = [0; PV_ROWS];
+    sc.near_nrows = 0;
+    sc.near_count = 0;
+}
+
+/// Makes the Zones preview request current; clears the old summary when the view/zone/key changed.
+fn ensure_zone_key(app: &mut App, store: &impl ChannelStore, view: ScanView, zone: ZoneId) -> u32 {
+    let (key, _) = scan_key(app, store, view, zone);
+    let sc = &mut app.zone_scan;
+    if sc.zone_key == key && sc.zone_view == view && sc.zone == zone {
+        return key;
+    }
+    if sc.job == ScanJob::Zone {
+        sc.job = ScanJob::None;
+        sc.next = 0;
+    }
+    sc.zone_key = key;
+    sc.zone_view = view;
+    sc.zone = zone;
+    reset_zone_summary(sc);
+    sc.stamp = sc.stamp.wrapping_add(1);
+    key
+}
+
+fn publish_near(
+    near: &mut NearCache,
+    near_list: &mut NearList,
+    store: &impl ChannelStore,
+    key: u32,
+    top_nums: &[u16; crate::local::LOCAL_MAX],
+    top_dist: &[u32; crate::local::LOCAL_MAX],
+    top_n: u8,
+) {
+    let Some(here) = here(store) else { return };
+    let k = (top_n as usize).min(NEAR_MAX);
+    let mut nums = [0u16; NEAR_MAX];
+    nums[..k].copy_from_slice(&top_nums[..k]);
+    *near_list = NearList { key, n: k as u8, nums };
+    let (m, num, deg) = if k > 0 {
+        let num = top_nums[0];
+        let m = top_dist[0];
+        let deg = store.located(num).map_or(0, |(_, p)| dist_bearing(here, p).1);
+        (m, num, deg)
+    } else {
+        (0, u16::MAX, 0)
+    };
+    *near = NearCache { key, m, num, deg };
+}
+
+/// The Nearby row from the cache (cheap: no scan); the resumable scan refreshes the cache.
+pub(crate) fn near_shown(app: &App, store: &impl ChannelStore) -> Option<Near> {
+    here(store)?;
+    app.near.near()
+}
+
+/// The Browse Nearby list from the cache; the resumable scan refreshes it.
+pub(crate) fn near_list_shown(app: &App, store: &impl ChannelStore) -> NearList {
+    if here(store).is_none() {
+        return NearList::NONE;
+    }
+    app.near_list
+}
+
+/// local::tick asks for a rebuild; the single scanner does the channel reads in slices.
+pub(crate) fn request_local_scan(app: &mut App, here: Pos, km: u16, ver: u32) {
+    let sc = &mut app.zone_scan;
+    if sc.local_km == km
+        && sc.local_ver == ver
+        && (here.lat - sc.local_here.lat).abs() < crate::local::MOVE
+        && (here.lon - sc.local_here.lon).abs() < crate::local::MOVE
+    {
+        return;
+    }
+    sc.local_here = here;
+    sc.local_km = km;
+    sc.local_ver = ver;
+    sc.stamp = sc.stamp.wrapping_add(1);
+}
+
+/// No Local rebuild is wanted any more (Off, no position): drop the pending request.
+pub(crate) fn clear_local_scan(app: &mut App) {
+    let sc = &mut app.zone_scan;
+    if sc.local_km != 0 {
+        sc.local_km = 0;
+        sc.stamp = sc.stamp.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct JobReq {
+    job: ScanJob,
+    key: u32,
+}
+
+/// Advances the single channel-slot scanner by one small slice (called from the App tick).
+pub(crate) fn tick_scan(app: &mut App, store: &impl ChannelStore) {
+    let mut req: Option<JobReq> = None;
+    let mut zone_view = ScanView::Zone;
+    let mut zone_id = 0;
+    if let Screen::Zones(s) = app.screen {
+        if s.edit().is_none() {
+            let near = near_shown(app, store);
+            let s = s.settled(near.is_some());
+            let (view, zone) = scan_view(s, store);
+            let key = ensure_zone_key(app, store, view, zone);
+            zone_view = view;
+            zone_id = zone;
+            let need = match view {
+                ScanView::Local => {
+                    let nk = here(store).map_or(0, |h| near_key(h, store, app.set.show_hidden));
+                    nk != 0 && app.near.key != nk
+                }
+                _ => !(app.zone_scan.zone_key == key && app.zone_scan.zone_done),
+            };
+            if need {
+                req = Some(JobReq { job: ScanJob::Zone, key });
+            }
+        }
+    }
+    if req.is_none() {
+        if let Screen::Browse(b) = app.screen {
+            if b.view == super::browse::V_NEARBY {
+                if let Some(h) = here(store) {
+                    let nk = near_key(h, store, app.set.show_hidden);
+                    if app.near_list.key != nk {
+                        req = Some(JobReq { job: ScanJob::NearbyList, key: nk });
+                    }
+                }
+            }
+        }
+    }
+    if req.is_none() {
+        let sc = &app.zone_scan;
+        if sc.local_km != 0 {
+            req = Some(JobReq { job: ScanJob::Local, key: local_key(sc.local_here, sc.local_km, sc.local_ver) });
+        }
+    }
+
+    let hidden = app.set.show_hidden;
+    let mut published_near = false;
+    let App { zone_scan: sc, local, slots, near, near_list, .. } = app;
+    let active = sc.job != ScanJob::None && req.is_some_and(|r| r.job == sc.job && r.key == sc.job_key);
+    if !active {
+        if sc.job != ScanJob::None {
+            if sc.job == ScanJob::Zone {
+                reset_zone_summary(sc);
+            }
+            sc.job = ScanJob::None;
+            sc.next = 0;
+        }
+        if let Some(r) = req {
+            sc.job = r.job;
+            sc.job_key = r.key;
+            sc.next = 0;
+            sc.top_n = 0;
+            if r.job == ScanJob::Zone {
+                sc.zone_key = r.key;
+                sc.zone_view = zone_view;
+                sc.zone = zone_id;
+                reset_zone_summary(sc);
+            }
+            sc.stamp = sc.stamp.wrapping_add(1);
+        }
+    }
+    if sc.job != ScanJob::None {
+        sc.step(hidden, local, store, SCAN_SLOTS);
+        if sc.finished() {
+            let nk = here(store).map_or(0, |h| near_key(h, store, hidden));
+            match sc.job {
+                ScanJob::Zone => {
+                    sc.zone_done = true;
+                    if nk != 0 {
+                        publish_near(near, near_list, store, nk, &sc.top_nums, &sc.top_dist, sc.top_n);
+                        published_near = true;
+                    }
+                }
+                ScanJob::NearbyList => {
+                    if nk != 0 {
+                        publish_near(near, near_list, store, nk, &sc.top_nums, &sc.top_dist, sc.top_n);
+                        published_near = true;
+                    }
+                }
+                ScanJob::Local => {
+                    if sc.local_km != 0 {
+                        let (here, km, ver) = (sc.local_here, sc.local_km, sc.local_ver);
+                        ferrite_core::flashstats::add(&ferrite_core::flashstats::LOCAL_FINDS, 1);
+                        crate::local::apply_local_scan(local, slots, here, km, ver, &sc.top_nums[..sc.top_n as usize]);
+                        sc.local_km = 0;
+                    }
+                }
+                ScanJob::None => {}
+            }
+            sc.job = ScanJob::None;
+            sc.stamp = sc.stamp.wrapping_add(1);
+        }
+    }
+    if published_near {
+        super::browse::near_list_published(app);
+    }
+}
+
+/// True while the single scanner has work (the UI task wakes promptly).
+pub(crate) fn scanning(app: &App) -> bool {
+    app.zone_scan.job != ScanJob::None || app.zone_scan.local_km != 0
+}
+
+/// Tests: drive the single scanner to completion before checking the drawn page.
+#[cfg(test)]
+pub(crate) fn finish_zones_scan(app: &mut App, store: &impl ChannelStore) {
+    for _ in 0..400 {
+        tick_scan(app, store);
+        if app.zone_scan.job == ScanJob::None && app.zone_scan.local_km == 0 {
+            break;
+        }
+    }
 }
 
 // ---- the list's rows ----
@@ -250,7 +627,7 @@ impl ZoneRow {
             name: store.zone_label(z, NO_ZONE_NAME, b""),
             // only the active slot's: B and C on a zone say nothing here (decision 155)
             chips: [(s.on_channel() && s.zone == z).then_some(Chip::Slot(app.active)), c.scan_all.then_some(Chip::Scan), (!c.shown).then_some(Chip::Hidden)],
-            count: store.zone_len(z),
+            count: store.known_zone_len(z).unwrap_or(0),
         }
     }
 
@@ -337,6 +714,7 @@ fn nearby_row(lcd: &mut impl Panel, y: i32, place: &[u8], selected: bool, cue: w
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct PvRow {
     pub name: crate::chan::Name,
+    pub chan: Option<Channel>,
     pub place: Buf<12>,
     pub freq: Buf<16>,
 }
@@ -349,6 +727,7 @@ pub(crate) struct Preview {
     pub state: Buf<24>,
     pub rows: [Option<PvRow>; PV_ROWS],
     pub foot: Buf<40>,
+    pub foot_chan: Option<Channel>,
 }
 
 impl Preview {
@@ -402,7 +781,11 @@ fn caps(s: &[u8]) -> crate::chan::Name {
 
 /// A previewed row for channel `c`: its place from `here` when both it and the fix have a position.
 fn pv_row(app: &App, store: &impl ChannelStore, c: &Channel, here: Option<Pos>, near: Option<Near>) -> PvRow {
-    let mut r = PvRow { name: crate::chan::Name::from(c.name()), ..PvRow::default() };
+    let mut r = PvRow {
+        name: crate::chan::Name::from(if c.name_is_ref() { &b"?"[..] } else { c.name() }),
+        chan: c.name_is_ref().then_some(*c),
+        ..PvRow::default()
+    };
     if r.name.is_empty() {
         let mut l = Buf::<32>::new();
         chan_label(c.num, &mut l);
@@ -423,36 +806,72 @@ fn pv_row(app: &App, store: &impl ChannelStore, c: &Channel, here: Option<Pos>, 
 /// ones drawn, every one counted for "+N more" and the bands. Header right: "scan on", else the bands; footer: "+N
 /// more", then "★ NAME" for the first priority channel while in scan (the star, not the word "priority", so a full
 /// name fits 240 px without scrolling: decision 157), or "scan off".
+/// The synchronous form for tests and the readback: drives the same resumable scan to its end.
 pub(crate) fn preview_zone(app: &App, store: &impl ChannelStore, z: ZoneId) -> Preview {
     if z == LOCAL {
         return preview_local(app, store);
     }
-    let hidden = app.set.show_hidden;
+    let sc = scan_zone_once(app, store, ScanView::Zone, z);
+    preview_zone_scan(app, store, &sc)
+}
+
+fn scan_zone_once(app: &App, store: &impl ChannelStore, view: ScanView, zone: ZoneId) -> ZoneScan {
+    let (key, _) = scan_key(app, store, view, zone);
+    let mut sc = ZoneScan {
+        zone_key: key,
+        job_key: key,
+        stamp: 0,
+        local_ver: 0,
+        top_dist: [0; crate::local::LOCAL_MAX],
+        top_nums: [0; crate::local::LOCAL_MAX],
+        local_here: Pos { lat: 0, lon: 0 },
+        rows: [0; PV_ROWS],
+        near_rows: [0; PV_ROWS],
+        zone,
+        next: 0,
+        bits: 0,
+        listed: 0,
+        near_count: 0,
+        local_km: 0,
+        nrows: 0,
+        near_nrows: 0,
+        top_n: 0,
+        zone_view: view,
+        zone_done: false,
+        job: ScanJob::Zone,
+    };
+    if view == ScanView::Nearby && here(store).is_none() {
+        sc.next = MAX_CHANNELS;
+        sc.zone_done = true;
+        return sc;
+    }
+    while !sc.finished() {
+        sc.step(app.set.show_hidden, &app.local, store, MAX_CHANNELS);
+    }
+    sc.zone_done = true;
+    sc
+}
+
+fn preview_zone_scan(app: &App, store: &impl ChannelStore, sc: &ZoneScan) -> Preview {
+    let z = sc.zone;
     let here = here(store);
     let cfg = if z == NO_ZONE { DEFAULT } else { store.data().zone_cfg(z) }; // CHAN-37: no settings of its own
     let mut p = Preview { head: caps(store.zone_label(z, NO_ZONE_NAME, b"").as_bytes()), ..Preview::default() };
-    let (mut bits, mut listed_n, mut filled) = (0u16, 0u16, 0usize);
-    // the zone's own channels in order (decision 333: a slot's list, or paged through flash)
-    for i in 0..store.zone_len(z) {
-        let Some(c) = store.zone_at(z, i) else { continue };
-        bits |= band_bit(c.rx);
-        if !listed(&c, hidden) {
-            continue;
-        }
-        listed_n += 1;
-        if filled < PV_ROWS {
-            p.rows[filled] = Some(pv_row(app, store, &c, here, None));
-            filled += 1;
+    for i in 0..sc.nrows as usize {
+        if let Some(c) = store.get(sc.rows[i]) {
+            p.rows[i] = Some(pv_row(app, store, &c, here, None));
         }
     }
     if cfg.scan_all {
         p.state.set(b"scan on");
-    } else if bits == 0 {
-        p.state.set(b"empty");
+    } else if sc.bits == 0 {
+        if sc.zone_done || sc.job != ScanJob::Zone {
+            p.state.set(b"empty");
+        }
     } else {
-        bands_text(bits, &mut p.state);
+        bands_text(sc.bits, &mut p.state);
     }
-    let more = listed_n.saturating_sub(filled as u16);
+    let more = sc.listed.saturating_sub(sc.nrows as u16);
     if more > 0 {
         let _ = uwrite!(p.foot, "+{} more", more);
     }
@@ -460,6 +879,9 @@ pub(crate) fn preview_zone(app: &App, store: &impl ChannelStore, z: ZoneId) -> P
         None // CHAN-37: it can't join "scan all"; SIDE2 still scans it
     } else if cfg.scan_all {
         cfg.pri[0].and_then(|n| store.get(n)).map(|c| {
+            if c.name_is_ref() {
+                p.foot_chan = Some(c);
+            }
             let mut t = Buf::<24>::from("\u{2605} ".as_bytes());
             t.push(pv_row(app, store, &c, None, None).name.as_bytes());
             t
@@ -503,23 +925,35 @@ fn preview_local(app: &App, store: &impl ChannelStore) -> Preview {
     } else if filled == 0 {
         let _ = uwrite!(p.foot, "No channel with a position within {} km", km);
     } else {
-        p.foot.set(b"nearest first");
+        p.foot.set(NEAREST_FIRST);
     }
     p
 }
 
 /// The preview of Nearby (CHAN-29): the four nearest channels with a position, "+N more" for the rest.
 pub(crate) fn preview_nearby(app: &App, store: &impl ChannelStore) -> Preview {
-    let mut p = Preview { head: crate::chan::Name::from(b"NEARBY".as_slice()), state: Buf::from(b"nearest first".as_slice()), ..Preview::default() };
-    let Some(here) = here(store) else { return p };
-    let mut best = [None; PV_ROWS];
-    let n = nearest(store, here, app.set.show_hidden, &mut best);
-    for (slot, b) in p.rows.iter_mut().zip(best) {
-        *slot = b.and_then(|b| store.get(b.num).map(|c| pv_row(app, store, &c, None, Some(b))));
+    let p = Preview { head: crate::chan::Name::from(b"NEARBY".as_slice()), state: Buf::from(NEAREST_FIRST), ..Preview::default() };
+    if here(store).is_none() {
+        return p;
     }
-    let shown = p.rows.iter().flatten().count() as u16;
-    if n > shown {
-        let _ = uwrite!(p.foot, "+{} more", n - shown);
+    let sc = scan_zone_once(app, store, ScanView::Nearby, 0);
+    preview_nearby_scan(app, store, &sc)
+}
+
+fn preview_nearby_scan(app: &App, store: &impl ChannelStore, sc: &ZoneScan) -> Preview {
+    let mut p = Preview { head: crate::chan::Name::from(b"NEARBY".as_slice()), state: Buf::from(NEAREST_FIRST), ..Preview::default() };
+    let Some(here) = here(store) else { return p };
+    let mut shown = 0;
+    for i in 0..(sc.near_nrows as usize).min(PV_ROWS) {
+        let num = sc.near_rows[i];
+        if let Some((c, Some(pos))) = store.channel_pos(num) {
+            let (m, deg) = dist_bearing(here, pos);
+            p.rows[i] = Some(pv_row(app, store, &c, Some(here), Some(Near { num, m, deg })));
+            shown += 1;
+        }
+    }
+    if sc.near_count > shown {
+        let _ = uwrite!(p.foot, "+{} more", sc.near_count - shown);
     }
     p
 }
@@ -533,13 +967,18 @@ pub(crate) fn pv_columns(r: &PvRow, dist_col: bool) -> (&[u8], i32, i32) {
     (w::fit(r.name.as_bytes(), &UI_12, dx - GAP - 8), dx, 232 - fw)
 }
 
-fn pv_row_draw(lcd: &mut impl Panel, y: i32, r: Option<&PvRow>, dist_col: bool) {
+fn pv_row_draw(lcd: &mut impl Panel, y: i32, r: Option<&PvRow>, dist_col: bool, store: &impl ChannelStore) {
     ferrite_ui::canvas::banded(lcd, 0, y, 240, PV_ROW_H, SURFACE, |b| {
         b.fill(0, y, 240, PV_ROW_H, SURFACE);
         let Some(r) = r else { return };
         let base = y + 13;
         let (name, dx, fx) = pv_columns(r, dist_col);
-        b.text4_rows(8, base, name, &UI_12, TEXT, SURFACE, y, y + PV_ROW_H);
+        match r.chan {
+            Some(c) => crate::name_draw::print(b, 8, y, y + PV_ROW_H, base, dx - GAP - 8, b"", Some(&c.name), b"", store, &UI_12, TEXT, SURFACE),
+            None => {
+                b.text4_rows(8, base, name, &UI_12, TEXT, SURFACE, y, y + PV_ROW_H);
+            }
+        }
         if dist_col && !r.place.is_empty() {
             let place = w::fit(r.place.as_bytes(), &UI_12, fx - GAP - dx);
             b.text4_rows(dx, base, place, &UI_12, GREEN, SURFACE, y, y + PV_ROW_H);
@@ -550,7 +989,7 @@ fn pv_row_draw(lcd: &mut impl Panel, y: i32, r: Option<&PvRow>, dist_col: bool) 
 
 impl App {
     /// The preview panel (CHAN-27): each part redrawn when it changed.
-    fn preview(&mut self, lcd: &mut impl Panel, p: &Preview) {
+    fn preview(&mut self, lcd: &mut impl Panel, p: &Preview, store: &impl ChannelStore) {
         if self.dirty(R_PV, Mix::new().h(&p.head).h(&p.state).get()) {
             // A filled band (decision 178): the list (BG) above it and the channels (SURFACE) under it can't be
             // mistaken for each other; a DIM rule on its top edge ends the list.
@@ -566,14 +1005,22 @@ impl App {
         let dist = p.dist_col();
         for (i, r) in p.rows.iter().enumerate() {
             if self.dirty(R_PV + 1 + i, Mix::new().any(&r).h(&dist).get()) {
-                pv_row_draw(lcd, PV_Y + PV_HEAD_H + i as i32 * PV_ROW_H, r.as_ref(), dist);
+                pv_row_draw(lcd, PV_Y + PV_HEAD_H + i as i32 * PV_ROW_H, r.as_ref(), dist, store);
             }
         }
         let fy = PV_Y + PV_HEAD_H + PV_ROWS as i32 * PV_ROW_H;
-        if self.dirty(R_PV + 1 + PV_ROWS, Mix::new().h(&p.foot).get()) {
+        if self.dirty(R_PV + 1 + PV_ROWS, Mix::new().h(&p.foot).any(&p.foot_chan).get()) {
             ferrite_ui::canvas::banded(lcd, 0, fy, 240, w::HINT_Y - fy, SURFACE, |b| {
                 b.fill(0, fy, 240, w::HINT_Y - fy, SURFACE);
-                b.text4_rows(8, fy + 14, w::fit(p.foot.as_bytes(), &UI_12, 224), &UI_12, DIM, SURFACE, fy, w::HINT_Y);
+                let f = p.foot.as_bytes();
+                match p.foot_chan {
+                    Some(c) if f.last() == Some(&b'?') => {
+                        crate::name_draw::print(b, 8, fy, w::HINT_Y, fy + 14, 224, &f[..f.len() - 1], Some(&c.name), b"", store, &UI_12, DIM, SURFACE);
+                    }
+                    _ => {
+                        b.text4_rows(8, fy + 14, w::fit(f, &UI_12, 224), &UI_12, DIM, SURFACE, fy, w::HINT_Y);
+                    }
+                }
             });
         }
     }
@@ -643,6 +1090,11 @@ pub(crate) fn zid(store: &impl ChannelStore, i: u16) -> ZoneId {
     }
 }
 
+fn pri_chan(store: &impl ChannelStore, z: ZoneId, c: &ZoneCfg, row: usize) -> Option<Channel> {
+    let n = c.pri[row.checked_sub(6)?]?;
+    (0..store.zone_len(z)).filter_map(|i| store.zone_at(z, i)).find(|ch| ch.num == n)
+}
+
 fn value(store: &impl ChannelStore, z: ZoneId, c: &ZoneCfg, row: usize, b: &mut Buf<24>) {
     let on = |v: bool| if v { "On" } else { "Off" };
     b.clear();
@@ -664,11 +1116,11 @@ fn value(store: &impl ChannelStore, z: ZoneId, c: &ZoneCfg, row: usize, b: &mut 
             255 => uwrite!(b, "Radio's"),
             s => uwrite!(b, "{} s", s),
         },
-        _ => match c.pri[row - 6].and_then(|n| (0..store.zone_len(z)).filter_map(|i| store.zone_at(z, i)).find(|ch| ch.num == n)) {
+        _ => match pri_chan(store, z, c, row) {
             // the channel's name (the number and name together didn't fit beside "Priority 1" at 14 px); the
             // number when it has none
-            Some(ch) if !ch.name().is_empty() => {
-                b.push(ch.name());
+            Some(ch) if ch.name_is_ref() || !ch.name().is_empty() => {
+                b.push(if ch.name_is_ref() { &b"?"[..] } else { ch.name() });
                 Ok(())
             }
             Some(ch) => {
@@ -758,7 +1210,7 @@ impl View for Zones {
 
     fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
         use Press::*;
-        let near = self.edit().is_none() && nearby(app, store).is_some();
+        let near = self.edit().is_none() && near_shown(app, store).is_some();
         let mut s = self.settled(near);
         let z = if s.edit().is_some() { s.cur.sel }  else { zid(store, s.cur.sel) };
         let d = store.data();
@@ -829,7 +1281,7 @@ impl View for Zones {
             }
             Some(_) => {}
             None => {
-                let near = nearby(app, store).is_some();
+                let near = near_shown(app, store).is_some();
                 let mut s = self.settled(near);
                 for _ in 0..d.unsigned_abs().min(255) {
                     s = s.step(near, app, store, d.signum());
@@ -848,28 +1300,32 @@ impl View for Zones {
         let s = app.slot(app.active);
         let at = (app.active, s.on_channel().then_some(s.zone));
         let fix = here(store).map(|p| (p.lat / 10_000, p.lon / 10_000));
-        if !app.gate((self, data.version(), fix, at, app.set.units, app.set.show_hidden, app.local)) {
+        if !app.gate((self, data.version(), fix, at, app.set.units, app.set.show_hidden, app.local, app.zone_scan.stamp)) {
             return;
         }
         let z = self.cur.sel;
         if let Some(row) = self.edit() {
             let c = data.zone_cfg(z);
             let mut r = Buf::<16>::new();
-            let _ = uwrite!(r, "{} channels", store.zone_len(z));
+            let _ = uwrite!(r, "{} channels", store.known_zone_len(z).unwrap_or(0));
             app.list_head(lcd, store.zone_name(z).unwrap_or_default().as_bytes(), r.as_bytes());
             for (i, (label, _)) in ROWS.iter().enumerate() {
                 let mut v = Buf::<24>::new();
                 value(store, z, &c, i, &mut v);
                 let mut dv = Buf::<24>::new();
                 value(store, z, &DEFAULT, i, &mut dv);
-                app.row1(lcd, i, label.as_bytes(), v.as_bytes(), i > 0 && v != dv, i as u8 == row, false);
+                let dot = i > 0 && v != dv;
+                match pri_chan(store, z, &c, i).filter(|ch| ch.name_is_ref()) {
+                    Some(ch) => app.row1_value_chan(lcd, i, label.as_bytes(), &ch, store, dot, i as u8 == row, false),
+                    None => app.row1(lcd, i, label.as_bytes(), v.as_bytes(), dot, i as u8 == row, false),
+                }
             }
             let mut p = Buf::<16>::new();
             let _ = uwrite!(p, "MENU 0 2 3");
             app.help_txt(lcd, 300 - 38, 34, ROWS[row as usize].1, p.as_bytes());
             return;
         }
-        let near = nearby(app, store);
+        let near = near_shown(app, store);
         let s = self.settled(near.is_some());
         let (n, local) = list_n(app, store);
         let k = keep(store, local);
@@ -906,13 +1362,17 @@ impl View for Zones {
             app.drawn.hash[R_NOTE] = 0;
         }
         let p = if s.on_nearby() {
-            preview_nearby(app, store)
+            ensure_zone_key(app, store, ScanView::Nearby, 0);
+            preview_nearby_scan(app, store, &app.zone_scan)
         } else if rows > 0 {
-            preview_zone(app, store, zid(store, cur.sel))
+            let zs = zid(store, cur.sel);
+            let (view, zone) = if zs == LOCAL { (ScanView::Local, LOCAL) } else { (ScanView::Zone, zs) };
+            ensure_zone_key(app, store, view, zone);
+            if zs == LOCAL { preview_local(app, store) } else { preview_zone_scan(app, store, &app.zone_scan) }
         } else {
             Preview::default()
         };
-        app.preview(lcd, &p);
+        app.preview(lcd, &p, store);
     }
 
     fn hints(self, _: &App) -> Hints {

@@ -41,7 +41,7 @@ enum Ask {
 /// The eight pages: heading, text, what they ask (SETUP-2).
 const PAGES: [(&str, crate::text::Txt, Ask); 8] = [
     (
-        "Welcome to Ferrite",
+        "Welcome to Cementite",
         txt!("A few questions, one per page. Each has a default, so OK on every page gives a working radio. OK goes on, BACK goes back, # skips the rest (where you type, # changes the letters)."),
         Ask::Nothing,
     ),
@@ -50,10 +50,10 @@ const PAGES: [(&str, crate::text::Txt, Ask); 8] = [
         txt!("For APRS, CW ID and the power-on message. May be left empty (MENU 0 8 6 1)."),
         Ask::Callsign,
     ),
-    ("Region", txt!("Where you may transmit, and defaults like weather alerts."), Ask::Region),
+    ("Region", txt!("Where you may transmit, and defaults like the weather channels."), Ask::Region),
     (
         "Owner card",
-        txt!("Optional. Boot screen (MENU 0 7 3 3) can show it; later, edit it in Ferrite Console."),
+        txt!("Optional. Boot screen (MENU 0 7 3 3) can show it; later, edit it in Cementite Console."),
         Ask::Owner,
     ),
     ("Time", txt!("Time zone, clock and units. The GPS sets the time once it has a fix."), Ask::Time),
@@ -67,7 +67,7 @@ const PAGES: [(&str, crate::text::Txt, Ask); 8] = [
 ];
 const LAST: u8 = PAGES.len() as u8 - 1;
 
-/// The region page's choices: all eight regions on one screen, none chosen until OK on one (decided Oct 6, 2026;
+/// The region page's choices: all nine regions on one screen, none chosen until OK on one (decided Oct 6, 2026;
 /// the mock-up's "Other ..." row is gone). Extend TX is the row after them.
 const REGION_ROWS: u8 = REGION_LIST.len() as u8;
 /// Battery Save levels and their trade-off (chapter 33's table).
@@ -166,7 +166,7 @@ impl Setup {
     /// A digit on a text page: types it (digits mode) or cycles the key's letters (KEY-12).
     fn tap(self, app: &mut App, d: u8) {
         let owner = self.ask() == Ask::Owner;
-        let now = (app.now / 16) as u8;
+        let now = (app.now() / 16) as u8;
         let again = self.tap_key == d + 1 && now.wrapping_sub(self.tap_at) as u32 * 16 < TAP_MS;
         let mut set: &[u8] = TAPS[d as usize];
         if !owner {
@@ -383,7 +383,7 @@ impl View for Setup {
                     let note = if region == r { "chosen" } else { "" };
                     let focused = row == i;
                     if app.dirty(R_ROW + i as usize, Mix::new().h(&focused).h(&(region == r)).get()) {
-                        choice(lcd, 94 + 19 * i as i32, 17, name.as_bytes(), note.as_bytes(), focused); // 17: odd, DISP-20
+                        choice(lcd, 94 + 17 * i as i32, 15, name.as_bytes(), note.as_bytes(), focused); // 15: odd, DISP-20; nine fit
                     }
                 }
                 if app.dirty(R_ROW + REGION_ROWS as usize, Mix::new().h(&ext).h(&(row == REGION_ROWS)).get()) {
@@ -517,7 +517,7 @@ fn summary_note(app: &App) -> Buf<160> {
     if app.set.callsign.is_empty() {
         note.push(crate::text::load(txt!("No callsign: automatic transmissions stay off. ")).as_bytes());
     }
-    note.push(crate::text::load(txt!("Add channels with hold 9 on a VFO, or load them with Ferrite Console. Run setup again: MENU 0 9 7 1.")).as_bytes());
+    note.push(crate::text::load(txt!("Add channels with hold 9 on a VFO, or load them with Cementite Console. Run setup again: MENU 0 9 7 1.")).as_bytes());
     note
 }
 
@@ -578,7 +578,7 @@ impl Setup {
 /// A choice in a rounded box: name at the left, a note at the right; the chosen one blue-edged (SetupRegion).
 fn choice(lcd: &mut impl Panel, y: i32, h: i32, name: &[u8], note: &[u8], sel: bool) {
     let (bg, edge) = if sel { (FOCUS, BLUE) } else { (BG, LINE) };
-    ferrite_ui::canvas::banded(lcd, 0, y - 2, 240, h + 4, BG, |lcd| {
+    ferrite_ui::canvas::banded(lcd, 0, y - 1, 240, h + 2, BG, |lcd| {
         lcd.fill_r(10, y, 220, h, 1, bg);
         lcd.frame_r(10, y, 220, h, 1, edge);
         let base = y + h / 2 + 5;

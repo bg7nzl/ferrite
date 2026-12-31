@@ -12,14 +12,14 @@ use ferrite_core::linkz::{LzDec, LzEnc, DOWN, UP};
 /// A `Z` frame's type (| 0x80 for an answer).
 pub const Z: u8 = 0x7D;
 
-/// The shared block: the windows, the counts, the frames being put together, and which session owns it.
+/// The shared block: the windows, the counts, the frames being put together, and whether the one session owns it.
 pub struct Zip {
     enc: LzEnc<DOWN>,
     dec: LzDec<UP>,
     down_n: u8,
     up_n: u8,
-    /// The port whose session owns it (LINK-51: first come, first served).
-    pub owner: Option<usize>,
+    /// Whether the link session owns it (LINK-51: the first session to ask gives it back when it ends or switches).
+    pub owner: bool,
     out: [u8; MAX_WIRE],
     out_n: usize,
     inb: [u8; MAX_WIRE],
@@ -34,7 +34,7 @@ impl Default for Zip {
 
 impl Zip {
     pub const fn new() -> Self {
-        Zip { enc: LzEnc::new(), dec: LzDec::new(), down_n: 0, up_n: 0, owner: None, out: [0; MAX_WIRE], out_n: 0, inb: [0; MAX_WIRE], in_n: 0 }
+        Zip { enc: LzEnc::new(), dec: LzDec::new(), down_n: 0, up_n: 0, owner: false, out: [0; MAX_WIRE], out_n: 0, inb: [0; MAX_WIRE], in_n: 0 }
     }
 
     /// Both windows and counts start over (a `HELLO` answer, a new owner, a release).
@@ -44,8 +44,9 @@ impl Zip {
         (self.down_n, self.up_n, self.out_n, self.in_n) = (0, 0, 0, 0);
     }
 
-    /// One received byte from the owning port; `feed` gets the frames to hand on (plain), each with its closing 0.
-    pub fn take(&mut self, b: u8, feed: &mut impl FnMut(u8)) {
+    /// One received byte from the owning port; `feed` gets the frames to hand on (plain), each with its closing
+    /// 0 and the outer frame's receive tick T2 (`None` on the bytes between).
+    pub fn take(&mut self, b: u8, frame_t2: Option<u64>, feed: &mut impl FnMut(u8, Option<u64>)) {
         if b != 0 {
             if self.in_n < self.inb.len() {
                 self.inb[self.in_n] = b;
@@ -58,15 +59,15 @@ impl Zip {
         let n = core::mem::take(&mut self.in_n);
         if n == 0 || n == usize::MAX {
             if n == 0 {
-                feed(0); // a sync
+                feed(0, frame_t2); // a sync
             }
             return;
         }
         let mut raw = [0u8; MAX_WIRE];
         raw[..n].copy_from_slice(&self.inb[..n]);
         let Ok(f) = wire::parse(&mut self.inb[..n]) else {
-            raw[..n].iter().for_each(|&c| feed(c)); // the session answers `bad frame`
-            feed(0);
+            raw[..n].iter().for_each(|&c| feed(c, None)); // the session answers `bad frame`
+            feed(0, frame_t2);
             return;
         };
         let (ty, seq) = (f.ty, f.seq);
@@ -89,7 +90,9 @@ impl Zip {
         self.up_n = self.up_n.wrapping_add(1);
         let mut w = [0u8; MAX_WIRE];
         if let Some(k) = wire::build(ty, seq, &plain[..len], &mut w) {
-            w[..k].iter().for_each(|&c| feed(c));
+            let k = k - 1; // without the delimiter: add it with the outer frame's T2
+            w[..k].iter().for_each(|&c| feed(c, None));
+            feed(0, frame_t2);
         }
     }
 

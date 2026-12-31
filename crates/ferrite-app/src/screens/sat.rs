@@ -143,7 +143,7 @@ fn khz(d: i32, b: &mut Buf<12>) {
 /// The downlink's S-meter (0-9, 6 dB a unit from -127 dBm) and whether its squelch is open, from the snapshot.
 fn s_level(live: &LiveAll) -> (i16, bool) {
     let (rssi, open) = match live.mode {
-        ModeLive::Sat { rssi, open } => (rssi, open),
+        ModeLive::Sat { rssi, open, .. } => (rssi, open),
         _ => (-127, false),
     };
     (((rssi + 127) / 6).clamp(0, 9), open)
@@ -182,7 +182,7 @@ impl App {
             self.sat.awake_until = 0;
             return false;
         };
-        let Some(now) = self.sat_now() else { return false };
+        let Some(now) = self.sat_pred_now() else { return false };
         let near = |p: &Pass| now.saturating_add(AWAKE_S) >= p.aos && now <= p.los().saturating_add(AWAKE_S);
         let d = self.sat_data();
         let p = if s.page() == LIST {
@@ -204,7 +204,7 @@ impl App {
     /// The satellite screen's pass, kept current: the selected pass from the list, refreshed from the source
     /// (its rise refined), and the same satellite's next pass once it has set.
     fn sat_follow(&mut self, s: SatScr) {
-        let now = self.sat_now().unwrap_or(0);
+        let now = self.sat_pred_now().unwrap_or(0);
         let d = self.sat_data();
         let mut best = (0..d.passes()).filter_map(|i| d.pass(i)).find(|p| p.sat == s.sat && p.aos.abs_diff(s.aos) < 120);
         if best.is_none_or(|p| p.los() + 30 < now) {
@@ -406,23 +406,8 @@ impl View for SatScr {
                 }
             }
         }
+        app.sat_keyed_tick(live);
         let keyed = app.radio.keyed == Some(SAT_SLOT);
-        if keyed {
-            // the Radio task refused (calibration, read-back, battery under load)
-            // TX-50: a refusal after this key-up; unkeyed all the same, in case it keyed
-            if let Some(r) = live.tx.refused.filter(|_| live.tx.slot == SAT_SLOT && live.tx.refusals != app.radio.refusals_at_key) {
-                app.out.push(ferrite_core::msg::RadioCmd::Transmit { slot: SAT_SLOT, on: false });
-                app.radio.keyed = None;
-                super::transmit::refuse(app, SAT_SLOT, r);
-                return;
-            }
-            // TX-30: unkey at the timeout; PTT must come up before the next transmission
-            if app.now.wrapping_sub(app.radio.t0) >= app.settings().tx_timeout_s() * 1000 {
-                app.ptt_released();
-                app.show_toast(b"TX timeout", b"release PTT", false);
-                app.timeout_beep = app.now.wrapping_add(400).max(1);
-            }
-        }
         if let Screen::Sat(s) = &mut app.screen {
             if (s.page & TX != 0) != keyed {
                 s.page = if keyed { s.page | TX } else { s.page & !TX };
@@ -466,7 +451,7 @@ impl View for SatScr {
             Hints::new(&[("PTT", "Release"), ("*", if app.sat_data().prefs(self.sat).hd { "HD" } else { "FD" }), (ARROWS_LR, "Trim")])
         } else if self.page() == POINT {
             Hints::new(&[("PTT", "Talk"), ("0", "Plot"), ("BACK", "Back")])
-        } else if app.sat.cur.zip(app.sat_now()).is_some_and(|(p, n)| p.up(n)) {
+        } else if app.sat.cur.zip(app.sat_pred_now()).is_some_and(|(p, n)| p.up(n)) {
             Hints::new(&[("PTT", "Talk"), (ARROWS_LR, "Trim"), ("1-5", "Mode")])
         } else {
             let on = app.sat_data().alarm().zip(app.sat.cur).is_some_and(|(a, p)| a.sat == p.sat && a.aos.abs_diff(p.aos) < 120);
@@ -496,7 +481,7 @@ fn set_prefs(app: &mut App, sat: u8, pr: ferrite_core::sat::data::Prefs) {
     if let Some(d) = app.sat_data_mut() {
         d.set_prefs(sat, pr);
     }
-    if let Some(now) = app.sat_now() {
+    if let Some(now) = app.utc_ms_now().map(|ms| (ms / 1000) as u32) {
         app.sat_retune(now, true);
     }
 }
@@ -509,7 +494,7 @@ pub(crate) fn opt_value(app: &App, sat: u8, i: u8, b: &mut Buf<16>) {
         2 => b.set([&b"Low"[..], b"Mid", b"High"][pr.power.min(2) as usize]),
         3 => b.set(if pr.hd { b"Half" } else { b"Full" }),
         4 => {
-            let kind = app.sat_data().sat(sat).and_then(|s| s.tp(pr.tp).map(|t| t.kind.name())).unwrap_or("none");
+            let kind = app.sat_data().sat(sat).map(|s| crate::sat::tp_label(&s, &pr)).unwrap_or("none");
             let _ = uwrite!(b, "{} {}", pr.tp + 1, kind);
         }
         5 => {
@@ -627,7 +612,7 @@ fn deg_ring(lcd: &mut impl Panel, x: i32, y: i32, r: i32, c: u16) {
 
 fn list(app: &mut App, lcd: &mut impl Panel, s: SatScr) {
     let (state, nsats) = (app.sat_data().state(), app.sat_data().sats());
-    let now = app.sat_now().unwrap_or(0);
+    let now = app.sat_pred_now().unwrap_or(0);
     let n = shown(app, s.filter).count();
     // the head line: what is predicted (SAT-6) and the elements' age (SAT-9: the oldest)
     let mut l = Buf::<32>::new();
@@ -661,7 +646,7 @@ fn list(app: &mut App, lcd: &mut impl Panel, s: SatScr) {
         w::field(lcd, 8, 224 - rw - 6, 22, 40, 34, l.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
     }
     let msg: Option<(&[u8], &[u8])> = match state {
-        State::NoSats => Some((b"No satellites", b"Load them from Ferrite Console")),
+        State::NoSats => Some((b"No satellites", b"Load them from Cementite Console")),
         State::NoClock => Some((b"No clock yet", b"GPS time, or set it at 0 6 6")),
         State::NoPosition => Some((b"No position", b"A GPS fix, or the fixed one (0 6 9)")),
         _ if n == 0 && state == State::Busy => Some((b"Predicting\x2e\x2e\x2e", b"")),
@@ -845,6 +830,11 @@ fn plot(app: &mut App, lcd: &mut impl Panel, p: &Pass, now: u32, g: (i32, i32, i
     });
 }
 
+/// SAT-5's pass-page time qualifier: only GPS-owned time is precise; manual and unset use "time ±1 min".
+pub(crate) fn time_uncertain(app: &App) -> bool {
+    !app.clock_is_gps()
+}
+
 #[inline(never)]
 fn pass_page(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
     let Some((p, sat, t, pr)) = app.sat_cur() else {
@@ -853,7 +843,7 @@ fn pass_page(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
         }
         return;
     };
-    let now = app.sat_now().unwrap_or(0);
+    let now = app.sat_pred_now().unwrap_or(0);
     let l = app.sat_data().look(p.sat, now).unwrap_or_default();
     let keyed = s.page & TX != 0;
     let up = p.up(now);
@@ -891,8 +881,8 @@ fn pass_page(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
         lines[0].set(b"Pass over");
         (b"Set", 0, SUB)
     };
-    if !app.sat.by_gps {
-        lines[3].set(b"time \xc2\xb11 min"); // SAT-5
+    if time_uncertain(app) {
+        lines[3].set(b"time \xc2\xb11 min"); // SAT-5: manual/unset time, never shown as GPS-owned
     }
     if app.dirty(2, Mix::new().b(head).n(secs).b(lines[0].as_bytes()).b(lines[1].as_bytes()).b(lines[2].as_bytes()).b(lines[3].as_bytes()).get()) {
         ferrite_ui::canvas::banded(lcd, 128, 24, 112, 122, BG, |lcd| {
@@ -957,7 +947,7 @@ fn pass_page(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
     }
     // the transponder, arming tone, trim, duplex and the elements' age (SAT-9, SAT-10, SAT-11)
     let mut info = Buf::<48>::new();
-    info.set(t.kind.name().as_bytes());
+    info.set(crate::sat::tp_label(&sat, &pr).as_bytes());
     if t.arm != 0 && !up {
         let mut a = Buf::<12>::new();
         tone(t.arm, &mut a);
@@ -1040,7 +1030,7 @@ fn timeline(app: &mut App, lcd: &mut impl Panel, p: &Pass, now: u32, y: i32) {
 /// full duplex, or muted in half duplex.
 #[inline(never)]
 fn keyed_page(app: &mut App, lcd: &mut impl Panel, p: &Pass, sat: &ferrite_core::sat::Sat, t: &ferrite_core::sat::Transponder, pr: &ferrite_core::sat::data::Prefs, now: u32, l: &Look, (down, upl): (Freq10, Freq10), live: &LiveAll) {
-    let secs = app.now.wrapping_sub(app.radio.t0) / 1000;
+    let secs = app.now().wrapping_sub(app.radio.t0) / 1000;
     let mut tt = Buf::<8>::new();
     crate::screens::activity::mmss(secs, &mut tt);
     if app.dirty(9, Mix::new().b(tt.as_bytes()).n(pr.power as u32).get()) {
@@ -1076,7 +1066,7 @@ fn keyed_page(app: &mut App, lcd: &mut impl Panel, p: &Pass, sat: &ferrite_core:
     sh.set(k.as_bytes());
     if t.tone != 0 {
         let mut tn = Buf::<12>::new();
-        tone(if app.now.wrapping_sub(app.sat.arm_until) > u32::MAX / 2 { t.arm } else { t.tone }, &mut tn);
+        tone(if app.now().wrapping_sub(app.sat.arm_until) > u32::MAX / 2 { t.arm } else { t.tone }, &mut tn);
         sh.push(b" \xc2\xb7 ");
         sh.push(tn.as_bytes());
     }
@@ -1155,7 +1145,7 @@ fn point(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
         }
         return;
     };
-    let now = app.sat_now().unwrap_or(0);
+    let now = app.sat_pred_now().unwrap_or(0);
     // before the rise: where it rises
     let at = if now < p.aos { p.aos } else { now };
     let l = app.sat_data().look(p.sat, at).unwrap_or_default();
@@ -1276,7 +1266,7 @@ pub(crate) fn shown_list(app: &App, s: &SatScr) -> Shown {
 /// alarm's bell and lead.
 pub(crate) fn row_text(app: &App, s: &SatScr, i: usize, name: &mut Buf<16>, value: &mut Buf<32>) -> bool {
     let Some(p) = nth(app, *s, i) else { return false };
-    let now = app.sat_now().unwrap_or(0);
+    let now = app.sat_pred_now().unwrap_or(0);
     *name = name_of(app, p.sat);
     let mut t = Buf::<8>::new();
     if p.up(now) {
@@ -1295,7 +1285,7 @@ pub(crate) fn row_text(app: &App, s: &SatScr, i: usize, name: &mut Buf<16>, valu
 /// The pass page's frequencies as shown (SAT-8): the downlink and uplink corrected now (at the rise before it).
 pub(crate) fn pass_freqs(app: &App) -> Option<(Freq10, Freq10)> {
     let (p, _, t, pr) = app.sat_cur()?;
-    let now = app.sat_now()?;
+    let now = app.sat_pred_now()?;
     let at = if p.up(now) || now > p.los() { now } else { p.aos };
     let l = app.sat_data().look(p.sat, at)?;
     Some(crate::sat::corrected(&t, &l, &pr))

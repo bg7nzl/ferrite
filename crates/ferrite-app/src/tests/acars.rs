@@ -17,7 +17,7 @@ struct A {
 
 impl A {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         app.set.backlight = 0;
         while app.pop_cmd().is_some() {}
         let mut a = A { app, s: Sample::new(), t: 1000, live: LiveAll::default() };
@@ -584,4 +584,76 @@ fn acars_3_1_slot_named_and_warned_outside_the_airband() {
     a.wait(100);
     a.render();
     assert!(!a.line().contains("warn="), "in the airband: no warning: {}", a.line());
+}
+
+/// APRS-3.2's fix for the ACARS list (ferrite#574, Discord report on 0.9.12): opened empty, messages then heard one
+/// by one. The first ones clear "No messages yet" (it stayed under them), and the list, drawn a change at a time,
+/// is what it draws from scratch.
+#[test]
+fn acars_list_clears_the_empty_note() {
+    let mut app = App::new(crate::tests::set());
+    app.set.backlight = 0;
+    let s = Sample::blank();
+    let live = LiveAll::default();
+    let dev = Device::default();
+    app.tick(1000, &live, &s);
+    app.open(crate::screens::nav::Dest::Acars);
+    let mut fb = FrameBuffer::new();
+    app.render(&mut fb, &live, &dev, &s);
+    for n in 1..4 {
+        crate::acars::sample::feed(&s.acars, n, crate::acars::FREQS[0], 0);
+        app.tick(1000 + n as u32 * 100, &live, &s);
+        app.render(&mut fb, &live, &dev, &s);
+        let mut fresh = FrameBuffer::new();
+        app.drawn.screen = None;
+        app.drawn.sbar = None;
+        app.render(&mut fresh, &live, &dev, &s);
+        let diff = (0..fb.px.len()).filter(|&i| fb.px[i] != fresh.px[i]).count();
+        assert_eq!(diff, 0, "{n} heard: as drawn from scratch");
+    }
+}
+
+/// ACARS-4.2, DISP-31: `*` filtering a list that scrolled down to one that fits forgets the scroll cue with the
+/// page's clear, so clearing it cannot cut the last 3 px off the rows just drawn. The list drawn a change at a
+/// time is what it draws from scratch.
+#[test]
+fn acars_star_filter_forgets_the_scroll_cue() {
+    use ferrite_core::acars::{encode, Fields, NAK};
+    let mut a = A::new();
+    a.app.open(crate::screens::nav::Dest::Acars);
+    // Three newer link tests (no text) take the sample's ten messages to 13 rows, so the list scrolls
+    let mut b = [0u8; 300];
+    for (i, reg) in [b"C-QA001".as_slice(), b"C-QA002", b"C-QA003"].into_iter().enumerate() {
+        let f = Fields { mode: b'2', reg, ack: NAK, label: *b"Q0", block: b'1', ..Default::default() };
+        let n = encode(&f, &mut b);
+        assert!(n > 0);
+        a.app.acars_heard(&a.s, &b[..n - 1]);
+        a.t += 10 * (i as u32 + 1);
+        a.app.tick(a.t, &a.live, &a.s);
+    }
+    let dev = Device { clock_min: Some(19 * 60 + 6), gps: GpsState::Fix, battery_pct: 80, ..Default::default() };
+    let mut fb = FrameBuffer::new();
+    a.app.render(&mut fb, &a.live, &dev, &a.s);
+    assert_eq!(a.s.data().acars().unwrap().len(), 13);
+    assert!(a.app.drawn.hash[crate::screens::shared::R_SCROLL] & 1 != 0, "13 rows: the scroll cue is on");
+    a.tap(Key::Star);
+    assert!(a.app.set.acars_text);
+    // Incremental draw into the framebuffer the scrolling list left
+    a.app.render(&mut fb, &a.live, &dev, &a.s);
+    let log = a.s.data().acars().unwrap();
+    let shown = (0..log.len())
+        .filter(|&i| log.get(i, &mut [0u8; 1]).is_some_and(|(m, _)| m.has_text() && !m.is_data()))
+        .count();
+    assert!((1..=10).contains(&shown), "{shown} shown under *: the list fits");
+    let sel = a.acars().cur.sel;
+    let (m, _) = log.get(sel, &mut [0u8; 1]).unwrap();
+    assert!(m.has_text() && !m.is_data(), "the selected row is a shown message");
+    assert_eq!(a.app.drawn.hash[crate::screens::shared::R_SCROLL] & 1, 0, "the list fits: the cue is gone");
+    // The same screen drawn from scratch: every pixel matches
+    let mut fresh = FrameBuffer::new();
+    a.app.drawn.screen = None;
+    a.app.drawn.sbar = None;
+    a.app.render(&mut fresh, &a.live, &dev, &a.s);
+    let diff = (0..fb.px.len()).filter(|&i| fb.px[i] != fresh.px[i]).count();
+    assert_eq!(diff, 0, "* on a scrolling list: as drawn from scratch");
 }

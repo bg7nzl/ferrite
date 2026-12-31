@@ -67,19 +67,19 @@ impl<const N: usize> Text<N> {
 }
 
 /// Regions (0 9 4).
-pub const REGION_LIST: [&str; 8] =
-    ["United States", "Canada", "United Kingdom", "Europe", "Australia", "New Zealand", "Japan", "Other"];
+pub const REGION_LIST: [&str; 9] =
+    ["United States", "Canada", "United Kingdom", "Europe", "Australia", "New Zealand", "Japan", "Other", "China"];
 
 /// The regions as the lists show them: Canada first, then by name, Other last (Alex, Nov 9, 2026). Each entry is
 /// the stored value (1 + its index in [`REGION_LIST`]), so the order changes nothing saved.
-pub const REGION_ORDER: [u8; 8] = [2, 5, 4, 7, 6, 3, 1, 8];
+pub const REGION_ORDER: [u8; 9] = [2, 5, 9, 4, 7, 6, 3, 1, 8];
 
 /// The stored region shown at `row` of the lists ([`REGION_ORDER`]).
 pub fn region_at(row: u8) -> u8 {
     REGION_ORDER[row as usize % REGION_ORDER.len()]
 }
 
-/// The list row of a stored region (1-8); 0 for one not set.
+/// The list row of a stored region (1-9); 0 for one not set.
 pub fn region_row(region: u8) -> u8 {
     REGION_ORDER.iter().position(|&r| r == region).unwrap_or(0) as u8
 }
@@ -120,11 +120,7 @@ pub const CABLE_PORTS: [&str; 3] = ["Auto", "Link", "Terminal"]; // KISS on the 
 pub const KISS_PORTS: [&str; 3] = ["Off", "Cable", "Bluetooth"];
 /// 0 5 3's values (APRS-29.2): what slot C does for APRS. Off, Tracker (beacons only), On (APRS mode), KISS (a TNC
 /// for an app, on 0 5 8's port).
-/// 0 4 2 5 (DEC-23): the speeds the chip's modem receives.
-pub const PAGER_SPEEDS: [&str; 2] = ["1200", "2400"];
-pub const APRS_MODES: [&str; 5] = ["Off", "Tracker", "On", "KISS", "Pager"];
-/// DEC-20: 0 5 3's values as Pager's toast names what it turned off.
-pub const APRS_WAS: [&str; 5] = ["", "Tracker", "APRS", "KISS", ""];
+pub const APRS_MODES: [&str; 4] = ["Off", "Tracker", "On", "KISS"];
 /// 0 5 8's values (KISS-6.1): the KISS port, by `kiss_port`'s numbers (1 cable, 2 Bluetooth).
 pub const KISS_VIA: [&str; 2] = ["Cable", "Bluetooth"];
 /// 0 5 9 7 (WATCH-17.3, decision 295): who wins a chip shared with the APRS slot. 0, the default, APRS first.
@@ -180,18 +176,18 @@ pub struct Settings {
     pub cable_port: u8,
     /// 0 5 8: the KISS TNC's port, an index into [`KISS_PORTS`] (KISS-6).
     pub kiss_port: u8,
-    /// 0 4 5 1 (US and Canada only).
-    pub same: bool,
-    /// 0 4 2 (DEC-4, DEC-18): the pager decoder on or off, its frequency, and the one capcode it keeps (0: every
-    /// capcode).
-    pub pocsag_on: bool,
-    pub pocsag_freq: Freq10,
-    pub pocsag_cap: u32,
-    /// 0 4 2 5 (DEC-23): the pager speed, an index into [`PAGER_SPEEDS`] (1200, DAPNET's, or 2400).
-    pub pocsag_fast: u8,
-    /// 0 4 4 (DEC-7): a toast for each decoder hit (pages and the other decoders); off, they only go to the
-    /// event log and the inbox count.
-    pub popups: bool,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_same: bool,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_pager_on: bool,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_pager_freq: Freq10,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_pager_cap: u32,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_pager_fast: u8,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_popups: bool,
     /// 0 7 5 1-3 (SND-3, SND-6): key beep, beep volume (1-5, relative to voice: the knob scales both) and alert
     /// tones.
     pub key_beep: bool,
@@ -240,8 +236,8 @@ pub struct Settings {
     pub fixed_on: bool,
     pub fixed: crate::data::Pos,
     pub fixed_alt: i16,
-    /// 0 4 5 2: SAME location codes, six digits each (FIPS in the US, CLC in Canada); 0 = an empty place (WX-10).
-    pub same_codes: [u32; SAME_CODES],
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_same_codes: [u32; 8],
     /// Band scope (0 3 1): bars (an index into [`SCOPE_BAR_COUNTS`]), step (into the tuning step list), dwell
     /// per point in 0.1 ms (1-40), trigger action ([`SCOPE_TRIGGERS`]), the trigger line (0 none, 1-9: hold a
     /// digit on the scope), the waterfall row, and the scope's mode (FM, NFM, AM: \* on the scope).
@@ -284,7 +280,7 @@ pub struct Settings {
     pub show_hidden: bool,
     /// 0 9 3 2: channel-only mode (PIN-5): no V/M, MENU 0 or editing; hold # leaves it.
     pub chan_only: bool,
-    /// Cable log (0 9 9 5, TERM-28): the plain log on the cable in the normal build, until a byte arrives. Its
+    /// Cable log (0 9 9 6, TERM-28): the plain log on the cable in the normal build, until a byte arrives. Its
     /// bit was Follow's (0 1 6 2 then, dropped in decision 81), so the saved flag bits after it keep their places.
     pub cable_log: bool,
     /// 0 5 5 4: APRS beacons send the fixed position even with a GPS fix (APRS-31; the bit was Follow return's,
@@ -356,16 +352,17 @@ pub struct Settings {
     /// ACARS-4.2 (on trial): the ACARS list shows only messages with text (* on the list). A bit of its own after
     /// scan_tx's: an older record reads all shown.
     pub acars_text: bool,
-    /// 0 4 2 6 Named only (DEC-24.2, decision 514): the pager keeps only the named capcodes' pages (DEC-24). A bit of
-    /// its own after acars_text's: an older record reads Off.
-    pub pocsag_named: bool,
+    /// A bit of its own after acars_text's; an older record reads Off.
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_pager_named: bool,
     /// 0.9.4's 0 9 5 (`sq_chip`, true = the chip), kept in its stored place so the fields after it stay put; read
     /// and ignored.
     pub sq_chip_old: bool,
     /// 0 5 9 6: C starts muted in APRS mode (APRS-2, APRS-15.2); \* on C in APRS mode flips it.
     pub aprs_mute: bool,
     /// 0 4 3 DTMF decode (DEC-6): the digits heard on a slot's card.
-    pub dtmf_rx: bool,
+    // retired: kept in place for the record layout; nothing reads it
+    pub spare_dtmf_rx: bool,
     /// 0 5 9 7 (WATCH-17.3, decision 295): [`APRS_SHARE`]: 0 APRS first (APRS mode's C takes long turns on a chip
     /// it shares, the other slots short looks), 1 A·B first (WATCH-17.2's turns; decision 313 renamed Voice first).
     pub aprs_share: u8,
@@ -387,9 +384,70 @@ pub struct Settings {
     /// older record reads 0, Terminal.
     pub theme_color: u8,
     /// 0 7 3 4 (VFO-18.3): on the airband with the 8.33 kHz step, show and type the frequency itself (118.008 33)
-    /// instead of the ICAO channel name (118.010, VFO-18.2). Stored at the record's end: an older record reads
-    /// false, the names.
+    /// instead of the ICAO channel name (118.010, VFO-18.2). Stored after the colour: an older record reads
+    /// false, the names. The FT8 tail follows it.
     pub air_freq: bool,
+    /// FT8 manual grid override (4 or 6 chars; empty falls back to GPS/fixed or gridless).
+    pub ftx_grid: Text<6>,
+    /// FT8 TX base audio offset (Hz, 100..=2600, default 1500).
+    pub ftx_tx_hz: u16,
+    /// FT8 Hold TX offset: `false` (default, matching `ft8d`) follows reply audio Hz; `true` keeps `ftx_tx_hz`.
+    pub ftx_hold_tx: bool,
+    /// FT8 TX power (TX-9): 0 Low, 1 Mid, 2 High. Default Low, the level FT8 keyed at before this choice.
+    /// Stored at the record's end: an older record reads 0.
+    pub ftx_power: u8,
+    /// The FTX protocol the screen opens on: 0 FT8 (the default), 1 FT4. Stored after [`Self::ftx_power`]: an
+    /// older record reads 0, FT8, the protocol the screen opened on before this choice.
+    pub ftx_proto: u8,
+    /// T3-01: the FTX QSO mode ([`QsoMode`]): 0 Stateless, 1 State (the default). Stored after [`Self::ftx_proto`].
+    pub ftx_qso_mode: u8,
+    /// RS-44 uplink incremental tuning, in steps of 0.1 kHz (`-100..=100`, −10.0..=+10.0 kHz). Positive raises
+    /// the uplink carrier; the downlink dial is unchanged. Default 0. Stored after [`Self::ftx_qso_mode`]: an
+    /// older record reads 0.
+    pub ftx_rs44_xit: i16,
+    /// How the FTX transmit path puts a frame's tones on the air: 0 FSK (the default; the carrier itself steps to
+    /// each tone), 1 GFSK-1, 2 GFSK-2 (one fixed carrier, the tones a Gaussian-smoothed offset from it). Stored
+    /// after [`Self::ftx_rs44_xit`]: an older record reads 0.
+    pub ftx_shape: u8,
+    /// The last FTX dial item: 0 opens on the protocol's default; bit 7 is the protocol (0 FT8, 1 FT4) and bits
+    /// 0..6 are 1 + its band index ([`crate::ftx::encode_band`]). Stored after [`Self::ftx_shape`]: an older
+    /// record reads 0.
+    pub ftx_band: u8,
+    /// Where FTX contacts take place ([`ferrite_core::ftx_qso::FtxProp`]): 0 terrestrial (the default), 1
+    /// satellite. Stored after [`Self::ftx_band`]: an older record reads 0, terrestrial (an old FT4 satellite
+    /// band byte is migrated by [`Self::ftx_upgrade`]).
+    pub ftx_prop: u8,
+    /// The NORAD id of the FTX satellite, 0 none (the default). Stored after [`Self::ftx_prop`]: an older record
+    /// reads 0, none.
+    pub ftx_sat_name: u32,
+}
+
+/// T3-01: how the FTX screen answers a QSO, stored as [`Settings::ftx_qso_mode`]. Stateless builds each reply
+/// from the just-heard line alone ([`ferrite_core::ftx_qso::StatelessEngine`]); State keeps the QSO in an engine
+/// (T3-02). State is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsoMode {
+    Stateless = 0,
+    State = 1,
+}
+
+impl QsoMode {
+    /// The stored byte as a mode; anything but 0 is State, the default, so a damaged value cannot change it.
+    pub const fn from_byte(b: u8) -> Self {
+        if b == 0 {
+            Self::Stateless
+        } else {
+            Self::State
+        }
+    }
+
+    /// The settings row's value. The FTX settings list appends ` (Exp)` for Stateless; this name does not.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stateless => "Stateless",
+            Self::State => "State",
+        }
+    }
 }
 
 /// 0 7 9's choices, seconds (0 never; MENU-28) and names. 30 s by default.
@@ -480,9 +538,6 @@ pub const SCOPE_TRIGGERS: [&str; 3] = ["Off", "Monitor", "Log"];
 
 /// 0 6 3's values.
 pub const COORD_FORMATS: [&str; 4] = ["Decimal", "DDM", "DMS", "Grid square"];
-/// Up to 8 SAME location codes (WX-10).
-pub const SAME_CODES: usize = 8;
-
 impl Settings {
     /// KISS-6: the cable carries raw KISS (0 5 8 on Cable).
     pub fn kiss_on_cable(&self) -> bool {
@@ -516,8 +571,6 @@ impl Settings {
             3
         } else if self.aprs_mode {
             2
-        } else if self.pocsag_on {
-            4 // DEC-20
         } else if self.tracker {
             1
         } else {
@@ -548,12 +601,12 @@ impl Settings {
         bt: false,
         cable_port: 0,
         kiss_port: 0,
-        same: true,
-        pocsag_on: false,
-        pocsag_freq: 43_998_750,
-        pocsag_cap: 0,
-        pocsag_fast: 0,
-        popups: true,
+        spare_same: true,
+        spare_pager_on: false,
+        spare_pager_freq: 43_998_750,
+        spare_pager_cap: 0,
+        spare_pager_fast: 0,
+        spare_popups: true,
         key_beep: true,
         beep_vol: 2,
         alert_tones: true,
@@ -580,7 +633,7 @@ impl Settings {
         fixed_on: false,
         fixed: crate::data::Pos { lat: 0, lon: 0 },
         fixed_alt: 0,
-        same_codes: [0; SAME_CODES],
+        spare_same_codes: [0; 8],
         scope_bars: 1,
         scope_step: 11, // 25 kHz
         scope_dwell: 100, // 10 ms a point, stock's (V0.27 0x08023808: one 10 ms tick between tune and RSSI)
@@ -632,10 +685,10 @@ impl Settings {
         mic_v2: true,
         acars_freq: 0,
         acars_text: false,
-        pocsag_named: false,
+        spare_pager_named: false,
         sq_chip_old: false,
         aprs_mute: true,
-        dtmf_rx: true,
+        spare_dtmf_rx: true,
         aprs_share: 0,
         local: crate::local::DEFAULT_RANGE,
         sat_min_el: SAT_MIN_EL_START,
@@ -645,6 +698,17 @@ impl Settings {
         resume_tool: 0,
         theme_color: 0,
         air_freq: false,
+        ftx_grid: Text::EMPTY,
+        ftx_tx_hz: 1500,
+        ftx_hold_tx: false,
+        ftx_power: 0,
+        ftx_proto: 0,
+        ftx_qso_mode: QsoMode::State as u8, // T3-01: State is the default (the user's choice)
+        ftx_rs44_xit: 0,
+        ftx_shape: 0,
+        ftx_band: 0,
+        ftx_prop: 0,
+        ftx_sat_name: 0,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
@@ -659,6 +723,20 @@ impl Settings {
                 self.mic_gain = Self::DEFAULT.mic_gain;
             }
             self.mic_v2 = true;
+        }
+    }
+
+    /// FTX propagation migration: before [`Self::ftx_prop`] and [`Self::ftx_sat_name`] existed, the FT4 satellite
+    /// dial item was stored in [`Self::ftx_band`] as `0x8B` (FT4 tag and item 11, the RS-44 satellite). A record
+    /// still carrying it becomes RS-44 satellite: [`Self::ftx_prop`] 1, [`Self::ftx_sat_name`] 44_909,
+    /// [`Self::ftx_proto`] 1 and [`Self::ftx_band`] 0 (the FT4 default dial); anything else is left alone. Run
+    /// before [`Self::sanitize`].
+    pub fn ftx_upgrade(&mut self) {
+        if self.ftx_prop == 0 && self.ftx_sat_name == 0 && self.ftx_band == 0x8B {
+            self.ftx_prop = ferrite_core::ftx_qso::FtxProp::Satellite.byte();
+            self.ftx_sat_name = 44_909;
+            self.ftx_proto = 1;
+            self.ftx_band = 0;
         }
     }
 
@@ -700,6 +778,15 @@ impl Settings {
         if self.local as usize >= crate::local::RANGES.len() {
             self.local = Self::DEFAULT.local; // CHAN-34
         }
+        if !self.ftx_grid.is_empty() && ferrite_core::ftx_qso::parse_grid4(self.ftx_grid.as_bytes()).is_none() {
+            self.ftx_grid = Text::EMPTY;
+        }
+        if self.ftx_tx_hz < ferrite_core::ftx_qso::TX_DELTA_MIN_HZ || self.ftx_tx_hz > ferrite_core::ftx_qso::TX_DELTA_MAX_HZ {
+            self.ftx_tx_hz = Self::DEFAULT.ftx_tx_hz;
+        }
+        if self.ftx_power > 2 {
+            self.ftx_power = Self::DEFAULT.ftx_power;
+        }
         if self.sat_min_el as usize >= SAT_MIN_EL.len() {
             self.sat_min_el = SAT_MIN_EL_START; // SAT-22
         }
@@ -709,6 +796,25 @@ impl Settings {
         if self.theme_color as usize >= COLORS.len() {
             self.theme_color = Self::DEFAULT.theme_color; // DISP-18.2
         }
+        if self.ftx_proto > 1 {
+            self.ftx_proto = Self::DEFAULT.ftx_proto; // 0 FT8 or 1 FT4; a damaged record opens on FT8
+        }
+        if self.ftx_qso_mode > 1 {
+            self.ftx_qso_mode = Self::DEFAULT.ftx_qso_mode; // T3-01: 0 Stateless or 1 State; a damaged record is State
+        }
+        if !(-100..=100).contains(&self.ftx_rs44_xit) {
+            self.ftx_rs44_xit = Self::DEFAULT.ftx_rs44_xit; // RS44 XIT: ±10.0 kHz; a damaged record is 0
+        }
+        if self.ftx_shape > 2 {
+            self.ftx_shape = Self::DEFAULT.ftx_shape; // 0 FSK, 1 GFSK-1 or 2 GFSK-2; a damaged record is FSK
+        }
+        if self.ftx_prop > 1 {
+            self.ftx_prop = Self::DEFAULT.ftx_prop; // 0 terrestrial or 1 satellite; a damaged record is terrestrial
+        }
+        if self.ftx_prop == 1 {
+            self.ftx_proto = 1; // a satellite contact is always FT4 on the air, whatever the record said
+        }
+        self.ftx_band = crate::ftx::sanitize_band(self.ftx_band); // stale or damaged band opens on the default
     }
 
     /// TX-30: 0 8 1's timeout in seconds, 30-600.
@@ -750,7 +856,7 @@ impl Settings {
     /// The region's name, or "Not set".
     pub fn region_name(&self) -> &'static str {
         match self.region {
-            1..=8 => REGION_LIST[self.region as usize - 1],
+            1..=9 => REGION_LIST[self.region as usize - 1],
             _ => "Not set",
         }
     }
@@ -767,16 +873,6 @@ impl Settings {
 
     pub fn set_region(&mut self, r: Option<Region>) {
         self.region = r.and_then(|r| Region::ALL.iter().position(|&x| x == r)).map_or(0, |i| i as u8 + 1);
-    }
-
-    /// Weather radio and SAME exist only in the US and Canada (WX-3).
-    pub fn wx_region(&self) -> bool {
-        self.region().is_some_and(|r| r.has_weather())
-    }
-
-    /// Weather radio may open: in the US and Canada, and until a region is set (WX-1).
-    pub fn wx_allowed(&self) -> bool {
-        self.region().is_none_or(|r| r.has_weather())
     }
 
     /// The callsign, capitals (SETUP-12).
@@ -811,11 +907,6 @@ impl Settings {
         (self.boot_card && any).then(|| Owner { name: name.as_bytes(), phone: phone.as_bytes(), email: email.as_bytes() })
     }
 
-    /// SAME alerts are on: the setting, in a region that has them.
-    pub fn same_on(&self) -> bool {
-        self.same && self.wx_region()
-    }
-
     /// "UTC-8", "UTC+5:30", "UTC".
     pub fn tz_text(&self, b: &mut Buf<16>) {
         tz_text(TIME_ZONES[self.tz as usize % TIME_ZONES.len()], b);
@@ -830,5 +921,47 @@ pub fn tz_text(q: i8, b: &mut Buf<16>) {
         if !a.is_multiple_of(4) {
             let _ = uwrite!(b, ":{}", (a % 4) * 15);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision 542: China is the ninth region, stored as 9 after Other and listed between Australia and Europe.
+    #[test]
+    fn region_names_and_order() {
+        assert_eq!(REGION_LIST.len(), 9);
+        assert_eq!(REGION_LIST[8], "China");
+        assert_eq!(REGION_ORDER, [2, 5, 9, 4, 7, 6, 3, 1, 8]);
+        assert_eq!(region_at(2), 9);
+        assert_eq!(region_row(9), 2);
+        for r in 1..=9u8 {
+            let mut s = Settings::DEFAULT;
+            s.region = r;
+            assert_eq!(s.region_name(), REGION_LIST[r as usize - 1]);
+        }
+        assert_eq!(Settings::DEFAULT.region_name(), "Not set");
+        let mut s = Settings::DEFAULT;
+        s.set_region(Some(ferrite_core::txplan::Region::China));
+        assert_eq!((s.region, s.region_name()), (9, "China"));
+    }
+
+    /// A satellite contact is FT4 on the air whatever the record's protocol byte says, so `sanitize` brings
+    /// `ftx_proto` in line with `ftx_prop`; a ground record keeps its own protocol.
+    #[test]
+    fn a_satellite_setting_always_stores_ft4_as_its_protocol() {
+        let mut sat = Settings { ftx_prop: 1, ftx_proto: 0, ..Settings::DEFAULT };
+        sat.sanitize();
+        assert_eq!((sat.ftx_prop, sat.ftx_proto), (1, 1), "a satellite record is FT4 on the air");
+        let mut damaged = Settings { ftx_prop: 1, ftx_proto: 7, ..Settings::DEFAULT };
+        damaged.sanitize();
+        assert_eq!((damaged.ftx_prop, damaged.ftx_proto), (1, 1), "a damaged protocol byte is still FT4 there");
+        let mut ground = Settings { ftx_prop: 0, ftx_proto: 1, ..Settings::DEFAULT };
+        ground.sanitize();
+        assert_eq!((ground.ftx_prop, ground.ftx_proto), (0, 1), "a ground FT4 record is left alone");
+        let mut ground_ft8 = Settings { ftx_prop: 0, ftx_proto: 0, ..Settings::DEFAULT };
+        ground_ft8.sanitize();
+        assert_eq!((ground_ft8.ftx_prop, ground_ft8.ftx_proto), (0, 0), "a ground FT8 record is left alone");
     }
 }

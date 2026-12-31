@@ -104,14 +104,15 @@ pub fn body() -> &'static [u8] {
     &PACK
 }
 
-/// Whether the template part is there (TERM-47, UPD-21: without it the terminal is the plain command line).
+/// The terminal's pages are built into host builds (the simulator and tests); the template SPI part is retired
+/// with the firmware's vt100 pages (the radio build is the plain command line, TERM-47).
 pub(super) fn present() -> bool {
-    (cfg!(not(target_os = "none")) && !ferrite_core::part::has_reader()) || ferrite_core::part::ok(&ferrite_core::part::TERM)
+    cfg!(not(target_os = "none"))
 }
 
 fn read(off: usize, b: &mut [u8]) -> bool {
     #[cfg(not(target_os = "none"))]
-    if !ferrite_core::part::has_reader() {
+    {
         return match PACK.get(off..off + b.len()) {
             Some(s) => {
                 b.copy_from_slice(s);
@@ -120,7 +121,11 @@ fn read(off: usize, b: &mut [u8]) -> bool {
             None => false,
         };
     }
-    ferrite_core::part::read_body(&ferrite_core::part::TERM, off as u32, b)
+    #[cfg(target_os = "none")]
+    {
+        let _ = (off, b);
+        false
+    }
 }
 
 fn u16_at(b: &[u8], i: usize) -> usize {
@@ -810,7 +815,7 @@ impl Term {
     fn new_channel<S: ChannelStore>(&mut self, cx: &mut Cx<S>, zone: ZoneId) -> i32 {
         let Some(num) = cx.store.free_num(0) else { return -1 };
         let s = &cx.app.slots[cx.app.active as usize];
-        let rx = s.freq().clamp(mhz(64), mhz(1300)); // CHAN-22
+        let rx = s.freq().clamp(crate::screens::hf::CHIP1_FROM, mhz(1300)); // CHAN-22, CHAN-26.4
         let c = Channel { num, zone, rx, name: [0; 16], cfg: *s.cfg(), flags: 0, tones: 0 };
         if let Err(r) = check_edit(&c) {
             let mut m = cmd::Msg::new();

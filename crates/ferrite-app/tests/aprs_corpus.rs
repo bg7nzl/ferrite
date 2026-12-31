@@ -7,7 +7,8 @@
 use ferrite_app::aprs::AprsCfg;
 use ferrite_app::aprs_live::AprsLive;
 use ferrite_core::audio::{Decim, ADC_HZ};
-use ferrite_core::decoders::{Decoder, Found};
+use ferrite_core::decoders::{Claim, DecoderPool, Found};
+use ferrite_core::msg::DecoderKind;
 
 
 fn read_wav(path: &std::path::Path) -> Option<(Vec<i16>, u32)> {
@@ -53,7 +54,8 @@ fn wa8lmf_through_the_radio_path() {
         };
         let adc = as_adc(&s, rate, peak);
         let mut dec = Decim::new();
-        let mut d = Box::new(Decoder::afsk());
+        let d = Box::new(DecoderPool::new());
+        d.set(Claim::None, DecoderKind::Afsk);
         let aprs = AprsLive::new();
         let (mut frames, mut parsed) = (0, 0);
         let mut frame_bufs: Vec<Vec<u8>> = Vec::new();
@@ -64,11 +66,15 @@ fn wa8lmf_through_the_radio_path() {
                 out[n] = x;
                 n += 1;
             });
-            d.push(&out[..n], |f| {
-                if let Found::Frame(b) = f {
-                    frame_bufs.push(b.to_vec());
-                }
-            });
+            d.push(
+                &out[..n],
+                |f| {
+                    if let Found::Frame(b) = f {
+                        frame_bufs.push(b.to_vec());
+                    }
+                },
+                |_| {},
+            );
             for f in frame_bufs.drain(..) {
                 frames += 1;
                 let before = aprs.stations();
@@ -98,16 +104,23 @@ fn loopback_beacon_through_dac_and_adc() {
     assert_eq!(t.what, "Beacon");
     // DAC codes as the ADC would read them back (12 bits both ways), with the line's DC bias.
     let adc: Vec<u16> = uafsk::Modulator::new(&out[..t.len], afsk_tx(300)).map(to_dac).chain(std::iter::repeat_n(2048, 4800)).collect();
-    let (mut dec, mut d, rx) = (Decim::new(), Box::new(Decoder::afsk()), AprsLive::new());
+    let mut dec = Decim::new();
+    let d = Box::new(DecoderPool::new());
+    d.set(Claim::None, DecoderKind::Afsk);
+    let rx = AprsLive::new();
     let mut got = Vec::new();
     for block in adc.chunks(ferrite_core::audio::BLOCK_IN) {
         let mut s = Vec::new();
         dec.block(block, |x| s.push(x));
-        d.push(&s, |f| {
-            if let Found::Frame(b) = f {
-                got.push(b.to_vec());
-            }
-        });
+        d.push(
+            &s,
+            |f| {
+                if let Found::Frame(b) = f {
+                    got.push(b.to_vec());
+                }
+            },
+            |_| {},
+        );
     }
     assert_eq!(got, vec![out[..t.len].to_vec()], "the frame comes back intact");
     rx.receive(&got[0], 1, b"N0CALL", &AprsCfg::DEFAULT);

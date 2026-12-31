@@ -132,12 +132,12 @@ impl Save {
         s
     }
 
-    /// Why it can't be saved, if it can't.
-    fn refuse(self, app: &App) -> Option<&'static str> {
-        if self.kind == Kind::Repeater && self.freq_of(app) < crate::chan::HF_TOP {
-            Some("Below 64 MHz: save it from HF mode (hold 9 there).") // CHAN-26
+    /// Why it can't be saved, if it can't (its text is in the pack, read only when shown).
+    fn refuse(self, app: &App) -> Option<crate::text::Txt> {
+        if self.kind == Kind::Repeater && self.freq_of(app) < super::hf::CHIP1_FROM {
+            Some(txt!("Below 18 MHz: save it from HF mode (hold 9 there).")) // CHAN-26, CHAN-26.4
         } else if self.num >= MAX_CHANNELS {
-            Some("No free number: all 4000 channels are used.")
+            Some(txt!("No free number: all 4000 channels are used."))
         } else {
             None
         }
@@ -196,13 +196,13 @@ impl View for Save {
         let s = self.ready(app, cx.store);
         let f = s.freq_of(app);
         if app.dirty(R_TOP, Mix::new().any(&s.kind).h(&f).get()) {
+            let head = crate::text::load(match s.kind {
+                Kind::Repeater => txt!("Add a repeater"),
+                Kind::Hf => txt!("Save this HF frequency"),
+                Kind::Vfo => txt!("Save this VFO as a channel"),
+            });
             ferrite_ui::canvas::banded(lcd, 0, 21, 240, 72, BG, |lcd| {
-                let head: &[u8] = match s.kind {
-                    Kind::Repeater => b"Add a repeater",
-                    Kind::Hf => b"Save this HF frequency",
-                    Kind::Vfo => b"Save this VFO as a channel",
-                };
-                w::field(lcd, 8, 224, 24, 41, 37, head, const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
+                w::field(lcd, 8, 224, 24, 41, 37, head.as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
                 w::freq(lcd, 8, 232, 84, f, &DIG_46, &DIG_28, TEXT, SUB, BG);
                 lcd.fill(0, 92, 240, 1, LINE);
             });
@@ -239,12 +239,15 @@ impl View for Save {
             F::Shift | F::Tone => txt!("Knob: change it. #: back to the usual one."),
             F::Save => txt!("OK saves it."),
         };
-        if app.dirty(R_NOTE, Mix::new().h(&why).h(&tip.0).get()) {
+        if app.dirty(R_NOTE, Mix::new().any(&why).h(&tip.0).get()) {
             let y = 100 + 24 * s.rows().len() as i32;
             // Add repeater's seven rows leave 28 px: two lines at 14 (at 16 only one, and the notes are two)
             let lh = if s.repeater() { 14 } else { 16 };
             match why {
-                Some(t) => para(lcd, 8, y, 224, (296 - y) / lh, lh, t.as_bytes(), &UI_12, AMBER, BG),
+                Some(t) => {
+                    let t = crate::text::load(t);
+                    para(lcd, 8, y, 224, (296 - y) / lh, lh, t.as_bytes(), &UI_12, AMBER, BG)
+                }
                 None => para(lcd, 8, y, 224, (296 - y) / lh, lh, crate::text::load(tip).as_bytes(), &UI_12, SUB, BG),
             };
         }
@@ -264,10 +267,12 @@ fn change(mut s: Save, app: &App, store: &impl ChannelStore, d: i32) -> Save {
     match s.at() {
         F::Freq => {
             let step = STEPS[crate::slot::band_step(band_near(s.freq), app.set.region()) as usize].0 as i32;
-            s.set_freq((s.freq as i32 + d * step).clamp(mhz(64) as i32, mhz(1300) as i32) as Freq10, app.set.region());
+            // CHAN-26.4: 18-64 MHz (10 m, 6 m) or 64-1300 MHz, the knob staying on its side of 64 MHz
+            let (lo, hi) = if s.freq < crate::chan::HF_TOP { (super::hf::CHIP1_FROM, crate::chan::HF_TOP - 1) } else { (mhz(64), mhz(1300)) };
+            s.set_freq((s.freq as i32 + d * step).clamp(lo as i32, hi as i32) as Freq10, app.set.region());
         }
         F::Shift => {
-            let a = crate::slot::band_shift(band_near(s.freq), app.set.region()).max(60_000);
+            let a = match crate::slot::shift_at(s.freq, app.set.region()) { 0 => 60_000, a => a };
             let i = (s.offset.signum() + 3) % 3; // simplex, +, -
             s.offset = [0, a, -a][(i + d).rem_euclid(3) as usize];
         }
@@ -306,7 +311,9 @@ fn change(mut s: Save, app: &App, store: &impl ChannelStore, d: i32) -> Save {
 /// in the channel editor (MENU-10).
 fn save(s: Save, app: &mut App, store: &impl ChannelStore) {
     if let Some(why) = s.refuse(app) {
-        return app.show_toast(b"Not saved:", why.split(':').next().unwrap_or(why).as_bytes(), false);
+        let w = crate::text::load(why);
+        let b = w.as_bytes();
+        return app.show_toast(b"Not saved:", b.split(|&c| c == b':').next().unwrap_or(b), false);
     }
     if !store.zone_room(s.zone, s.num) {
         return app.show_toast(b"Not saved:", b"zone full (256)", false); // CHAN-35
@@ -317,7 +324,8 @@ fn save(s: Save, app: &mut App, store: &impl ChannelStore) {
         Kind::Repeater => {
             let b = &BANDS[band_near(f)];
             let mut c = DEFAULT_CFG;
-            (c.mode, c.offset, c.tx_tone, c.busy) = (b.mode, s.offset, s.tone, app.set.busy_default as u8); // TX-21.1
+            let mode = if f < crate::chan::HF_TOP { 0 } else { b.mode }; // CHAN-26.4: a 10 m repeater is FM, not HF's AM
+            (c.mode, c.offset, c.tx_tone, c.busy) = (mode, s.offset, s.tone, app.set.busy_default as u8); // TX-21.1
             c
         }
         // CHAN-26: the frequency and mode; HF mode keeps its own step, bandwidth and AGC
@@ -327,6 +335,9 @@ fn save(s: Save, app: &mut App, store: &impl ChannelStore) {
     let cfg = SlotCfg { squelch: SQ_GLOBAL, ..cfg }; // a new channel follows the slot's level (CHAN-14)
     let mut ch = Channel { num: s.num, zone: s.zone, rx: f, name: [0; 16], cfg, flags: 0, tones: 0 };
     ch.set_name(app.text.as_bytes());
+    if let Err(r) = crate::chfield::check(&ch) {
+        return app.show_toast(b"Not saved:", r.why().as_bytes(), false); // CHAN-22, CHAN-26.4, TX-37
+    }
     app.write(ChanWrite::Put { ch, from: None });
     if s.kind == Kind::Hf {
         let mut l = Buf::<32>::new();

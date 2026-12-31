@@ -3,7 +3,7 @@ import re
 
 from .core import test
 
-BAR_KEYS = {"lock", "scan", "watch", "inbox", "alert", "gps", "bt_on", "bt", "battery", "low", "cutoff", "dry", "lpm", "clock", "utc", "call", "mcu", "switches", "held_us", "why", "vox", "spk"}  # dry: SBAR-22; bt_on: SBAR-8; lpm: SBAR-24; vox: SBAR-25; spk: SBAR-26; mcu ... why: PWR-26.6
+BAR_KEYS = {"lock", "scan", "watch", "inbox", "gps", "bt_on", "bt", "battery", "low", "cutoff", "dry", "lpm", "clock", "utc", "call", "mcu", "switches", "held_us", "why", "vox", "spk"}  # dry: SBAR-22; bt_on: SBAR-8; lpm: SBAR-24; vox: SBAR-25; spk: SBAR-26; mcu ... why: PWR-26.6
 CPU_KEYS = {"cpu", "cpu24", "cpu120", "at24"}  # SELF-9.1, SELF-9.3: once measured, and each speed only if it stayed there
 
 
@@ -13,7 +13,7 @@ def status_page_lists_states(t):
     Save shows there and never in the status bar."""
     u = t.keys("MENU 0 0")
     for name in ("Transmit", "Region", "Watch", "Scan", "Battery Save", "GPS", "Bluetooth", "Battery", "Key lock",
-                 "VOX", "Weather alerts"):
+                 "VOX"):
         t.check(u.row(name) is not None, f"a {name} row", u.names())
     t.eq(u.row("Battery Save")["value"], t.get("0 7 7 1"), "Battery Save follows the setting")
     t.check(u.row("Transmit")["value"], "the transmit state in words", u.row("Transmit"))

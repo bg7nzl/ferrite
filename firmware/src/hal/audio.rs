@@ -118,7 +118,7 @@ pub fn capture_start() {
     CAPTURING.store(true, Relaxed);
     pin(GPIOA, 2).config(Mode::Analog);
     critical_section::with(|_| modify(CRM_AHBEN, 0, CRM_AHB_DMA1)); // beside DMA2's users (`dma2_use`)
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR4);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR4);
     let c = ch(DMA1, 1);
     wr(c + CH_CTRL, 0);
     wr(DMA1 + DMA_CLR, flags(1));
@@ -131,7 +131,7 @@ pub fn capture_start() {
     modify(ADC_SPT2, SPT2_CH2_MASK, SPT2_CH2_28);
     wr(ADC_OSQ1, 0);
     wr(ADC_OSQ3, 2);
-    modify(ADC_CTRL2, ADC_CTRL2_OCTESEL_MASK, ADC_CTRL2_OCTESEL_TMR4CH4 | ADC_CTRL2_OCTEN | ADC_CTRL2_DMAEN);
+    super::modify_shared(ADC_CTRL2, ADC_CTRL2_OCTESEL_MASK, ADC_CTRL2_OCTESEL_TMR4CH4 | ADC_CTRL2_OCTEN | ADC_CTRL2_DMAEN);
     // TMR4 CH4: PWM at the ADC rate, its compare edge the trigger (channel enabled as stock's TMR2 CH2 was; PB9
     // is a GPIO output, `board::BT_PWR`, so nothing reaches the pin).
     let pr = reload(ADC_HZ);
@@ -152,9 +152,9 @@ pub fn capture_stop() {
     wr(TMR4 + TMR_CTRL1, 0);
     irq::disable(IRQ_ADC_DMA);
     modify(ch(DMA1, 1) + CH_CTRL, DMA_EN, 0);
-    modify(ADC_CTRL2, ADC_CTRL2_OCTESEL_MASK | ADC_CTRL2_DMAEN, super::regs::ADC_CTRL2_OCTESEL_SW);
+    super::modify_shared(ADC_CTRL2, ADC_CTRL2_OCTESEL_MASK | ADC_CTRL2_DMAEN, super::regs::ADC_CTRL2_OCTESEL_SW);
     // PWR-23: the capture's timer and DMA unclocked until the next start (DMA1 serves only the capture).
-    modify(CRM_APB1EN, CRM_APB1_TMR4, 0);
+    super::modify_shared(CRM_APB1EN, CRM_APB1_TMR4, 0);
     critical_section::with(|_| modify(CRM_AHBEN, CRM_AHB_DMA1, 0));
 }
 
@@ -194,7 +194,7 @@ pub(super) fn dma2_use(user: u8, on: bool) {
 pub fn play_start() {
     pin(GPIOA, 4).config(Mode::Analog);
     dma2_use(DMA2_PLAY, true);
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR6 | CRM_APB1_DAC);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR6 | CRM_APB1_DAC);
     modify(CRM_APB1RST, CRM_APB1_DAC, 0);
     let c = ch(DMA2, 3);
     wr(c + CH_CTRL, 0);
@@ -227,7 +227,7 @@ pub fn play_stop() {
     // included, again).
     modify(DAC_CTRL, DAC_CTRL_D1DMAEN | DAC_CTRL_TEN1 | DAC_CTRL_EN1, 0);
     dma2_use(DMA2_PLAY, false);
-    modify(CRM_APB1EN, CRM_APB1_TMR6, 0);
+    super::modify_shared(CRM_APB1EN, CRM_APB1_TMR6, 0);
 }
 
 /// DMA2 channel 3: a playback half has gone out and may be refilled.
@@ -241,9 +241,9 @@ pub fn dac_isr() {
 /// doesn't answer within about 1 s.
 pub fn read_preempted(chan: u32) -> u16 {
     wr(ADC_PSQ, (chan & 0x1F) << 15);
-    modify(ADC_CTRL2, 7 << 12, ADC_CTRL2_PCTESEL_SW | ADC_CTRL2_PCTEN);
+    super::modify_shared(ADC_CTRL2, 7 << 12, ADC_CTRL2_PCTESEL_SW | ADC_CTRL2_PCTEN);
     modify(ADC_STS, ADC_STS_PCCE, 0);
-    modify(ADC_CTRL2, 0, ADC_CTRL2_PCSWTRG);
+    super::modify_shared(ADC_CTRL2, 0, ADC_CTRL2_PCSWTRG);
     let start = super::time::cycles();
     while rd(ADC_STS) & ADC_STS_PCCE == 0 {
         if super::time::cycles().wrapping_sub(start) > super::clock::sysclk_hz() {

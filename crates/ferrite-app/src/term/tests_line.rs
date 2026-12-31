@@ -30,7 +30,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         super::NO_VT.with(|v| v.set(true));
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         Rig { app, store: Sample::new(), term: Term::new(), out: Out(Vec::new()), dev: Device::default(), now: 1000 }
     }
@@ -81,7 +81,7 @@ fn command_line_only() {
     let s = r.send(b"ch 1x\x7f2\r");
     assert!(s.contains("ch 12 \""), "Backspace edits the line: {s:?}");
     let s = r.send(b"\x03");
-    assert!(s.contains("Ferrite terminal closed"), "{s:?}");
+    assert!(s.contains("Cementite terminal closed"), "{s:?}");
     assert!(!r.term.on());
 }
 

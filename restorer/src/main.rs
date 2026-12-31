@@ -6,8 +6,9 @@
 //! `FINISH` restarts into the bootloader and Console sends the stock firmware. If the bootloader's window is missed,
 //! the restorer simply starts again (Ferrite would set up its storage over the restored data; this never does).
 //!
-//! Writes go only inside `ferrite_core::layout::WRITABLE` ([`nor`], the firmware's guard): never calibration, the
-//! bootloader's fonts or its update area. It answers only `STOCK_RESTORE`, plain frames only (no compression,
+//! Writes go only inside `ferrite_core::layout::WRITABLE` ([`nor`], the firmware's guard): never calibration or the
+//! bootloader's update area. The stock bootloader's fonts are inside the writable map range now, so the way back
+//! puts them back from the backup before the stock bootloader is used. It answers only `STOCK_RESTORE`, plain frames only (no compression,
 //! as the firmware's restore loop); anything else is `busy`. One thread, no executor: the restore's futures run
 //! with `ferrite_store::block`, the chip waited for by a busy wait. The HAL, the board's pins and safe state and
 //! the panel bus are the firmware's own files (`#[path]` below), as the reader's.

@@ -458,3 +458,31 @@ fn hold_leaves_broadcast_one_band() {
     t.tap(Key::Right);
     assert!(t.cmds().contains(&RadioCmd::Broadcast(BroadcastCmd::Seek { up: true })), "a tap still seeks");
 }
+
+/// BCR-6.1, HOME-15.1 (ferrite#679): the broadcast slot turned off (\* \*) stops the broadcast: the SI4732 is
+/// powered down, so none of it leaks into the speaker when another slot opens it (it was left running, only the
+/// speaker muted: heard after PTT, at a slot change and at each signal's end on B). Muted it keeps running (the
+/// chip hard-muted, BCR-6). \* on it turns it on and the broadcast starts again.
+#[test]
+fn an_off_broadcast_slot_powers_the_receiver_down() {
+    let mut t = ready();
+    tune(&mut t, 0, FM1005);
+    assert_eq!(t.app.radio.mode, Mode::Fm);
+    t.tap(Key::Star);
+    let c = t.cmds();
+    assert!(t.app.radio.fm_on && !c.contains(&RadioCmd::Broadcast(BroadcastCmd::Off)), "muted: still running {c:?}");
+    t.tap(Key::Star); // within a second: off
+    t.wait(100);
+    let c = t.cmds();
+    assert_eq!(t.app.off, 0b001);
+    assert!(c.contains(&RadioCmd::Broadcast(BroadcastCmd::Off)), "off: the receiver powered down {c:?}");
+    assert!(!t.app.radio.fm_on);
+    assert_eq!(t.app.radio.mode, Mode::Off);
+    assert_eq!(t.app.bcast_slot(), Some(0), "still the broadcast slot");
+    t.tap(Key::Star); // on again
+    t.wait(100);
+    let c = t.cmds();
+    assert_eq!(t.app.off, 0);
+    assert!(c.contains(&RadioCmd::Broadcast(BroadcastCmd::Fm(10_050))), "on: it starts again {c:?}");
+    assert_eq!(t.app.radio.mode, Mode::Fm);
+}

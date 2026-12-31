@@ -28,7 +28,7 @@ the radio's side is ferrite-core's link.rs and ferrite-app's link.rs).
     python3 tools/ferrite_link.py PORT msg-send CALL "TEXT"       # queue an APRS message as compose does (LINK-45)
     python3 tools/ferrite_link.py PORT msg-delete in|out CALL "TEXT"  # delete the newest such message (LINK-52)
     python3 tools/ferrite_link.py PORT msg-read [CALL]  # messages to us from CALL read (all with none; LINK-52.1)
-    python3 tools/ferrite_link.py PORT subscribe [heard,msgs,ui,log] [--seconds N] [--screen]   # print pushed events (log: LINK-57)
+    python3 tools/ferrite_link.py PORT subscribe [heard,msgs,log] [--seconds N]   # print pushed events (log: LINK-57)
     python3 tools/ferrite_link.py PORT audio [SECONDS [FILE.wav]]   # receive audio over the cable to a WAV (LINK-13.4)
     python3 tools/ferrite_link.py PORT audio SECONDS FILE.wav --raw [12000|16000]   # bench builds: the decoders' samples, 12-bit PCM (LINK-13.9)
     python3 tools/ferrite_link.py --pin 1234 PORT ...             # Bluetooth while a PIN lock is on (LINK-30)
@@ -90,7 +90,7 @@ USED, READ_MANY, WRITE_MANY, LOG_READ = 0x15, 0x17, 0x18, 0x40  # LINK-39 - LINK
 STREAM, STREAM_MORE = 0x19, 0x1A  # LINK-50
 CAP_LZ, CAP_AUDIO, CAP_LINE_CMDS = 1, 2, 4  # LINK-35.2: HELLO's caps byte, after the build byte (decision 385)
 Z = 0x7D  # LINK-51: a compressed frame (| 0x80 for an answer): the inner type, the frame count, the coded payload
-LOG_SOURCES = ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS"]  # LINK-42's source byte
+LOG_SOURCES = ["APRS", "Pager", "SAME", "DSC", "AIS", "DTMF", "Selcall", "GPS", "FTX"]  # LINK-42's source byte
 SUBSCRIBE, EVENT, HEARD, MSGS, MSG_SEND, MSG_STOP = 0x50, 0x51, 0x52, 0x53, 0x54, 0x55  # LINK-43 - LINK-49
 MSG_DELETE = 0x59  # LINK-52
 MSG_READ = 0x5A  # LINK-52.1
@@ -102,17 +102,19 @@ POSITION = 7  # LINK-53: a channel's position by number, <ii lat, lon in 1e-7 de
 DATA_READ, DATA_WRITE = 0x61, 0x62  # LINK-59, LINK-60 (decision 333): the SPI data range raw (writes: the cable only)
 CLOCK = 0x63  # LINK-65 (decision 340): set or read the radio's clock
 SSB_WRITE = 0x64  # LINK-73 (decision 457): the SSB patch into a radio on Ferrite (Console sends it)
+MAP_INFO = 0x65  # APRS map v2 §10: the tile map image's state, version, ntiles, generation, total_len and error
+MAP_WRITE = 0x66  # APRS map v2 §10: the tile map image written through its own path (the USB cable only)
 STATE, TUNE = 0x34, 0x35  # LINK-67, LINK-68 (decision 373): the radio state record, a slot tuned by command
+TIME_SYNC, TIME_SET = 0x67, 0x68  # FR-2/FR-4: read-only time measurement at T2/T3, and manual UTC set
 BEACON = 0x36  # LINK-69: a beacon now, as the radio's own
 PHONE_POS = 0x37  # LINK-72: the phone's position (GPS-3.1: used locally, never beaconed)
 QUICK, WAYPOINT, DTMF = 8, 9, 10  # LINK-54 - LINK-56: flags + text; name(16) <ii lat, lon, source; len + symbols + name
 WP_ADD = 0xFFFF  # LINK-55: WRITE_MANY's index for a new waypoint
 PRESET_SKIPS = 11  # LINK-58: a range preset's skipped frequencies, <I each (10 Hz), 0-48; b"" clears
-PAGER_NAME = 17  # LINK-75: a pager name, <I capcode + name (12, 0-padded); b"" clears
-ONE_FRAME = (CHANNEL, ZONE, PRESET, CONTACT, POSITION, QUICK, WAYPOINT, DTMF, PRESET_SKIPS, PAGER_NAME)  # READ_MANY/WRITE_MANY only; READ/WRITE are for SETTINGS and APRS (LINK-21)
+ONE_FRAME = (CHANNEL, ZONE, PRESET, CONTACT, POSITION, QUICK, WAYPOINT, DTMF, PRESET_SKIPS)  # READ_MANY/WRITE_MANY only; READ/WRITE are for SETTINGS and APRS (LINK-21)
 # SUBSCRIBE's mask and flags, EVENT's kinds (Appendix G)
-SUB_HEARD, SUB_MSGS, SUB_UI, SUB_LOG, RENEW = 1, 2, 4, 8, 1
-EV_HEARD, EV_MSG, EV_MSG_STATE, EV_UI, EV_LOG = 1, 2, 3, 4, 5
+SUB_HEARD, SUB_MSGS, SUB_LOG, RENEW = 1, 2, 8, 1
+EV_HEARD, EV_MSG, EV_MSG_STATE, EV_LOG = 1, 2, 3, 5
 WHATS = {"channel": CHANNEL, "zone": ZONE, "preset": PRESET}
 # KEY's remote PTT (Appendix G): key 0x80, then the action (0 off, 1 on + slot, 2 keepalive); slot 0xFF: the active one
 PTT, PTT_OFF, PTT_ON, PTT_ALIVE, ACTIVE = 0x80, 0, 1, 2, 0xFF
@@ -125,7 +127,7 @@ KEY_CODES = {"MENU": 6, "OK": 6, "BACK": 9, "EXIT": 9, "UP": 7, "DOWN": 8, "LEFT
              "8": 19, "9": 20, "STAR": 13, "*": 13, "HASH": 21, "#": 21, "SIDE1": 0, "PF1": 0, "SIDE2": 1, "PF2": 1}
 ACTIONS = {"short": KEY_SHORT, "long": KEY_LONG, "down": KEY_DOWN, "up": KEY_UP}
 STATUS = ["ok", "bad frame", "unknown type", "bad argument", "refused", "not authorised (send AUTH: --pin)",
-          "pending (asking on the radio)", "busy", "not found", "invalid", "cancelled"]
+          "pending (asking on the radio)", "busy", "not found", "invalid", "cancelled", "gps locked"]
 MODES = ["FM", "NFM", "AM"]
 
 
@@ -1136,103 +1138,18 @@ def aprs_cfg(rec):
             "fx25_tx": (rec[24] if len(rec) > 24 else None)}  # APRS-45: check bytes, 0 = off
 
 
-# Live View (LINK-47, LINK-48; ferrite_core::liveview): the text dictionary, byte k (1-31) for entry k - 1.
-LV_DICT_VERSION = 1
-LV_DICT = [b"row ", b'" "', b" sel", b" dot", b" grey", b"card ", b" active=", b' head="', b'" state="', b" freq=",
-           b' name="', b'" mode="', b'" tone="', b'" shift="', b'" power="', b'" s="S', b'" meter=', b" rx=", b" scan=",
-           b" kind=slot", b'hints "', b"screen ", b'" title="', b"bar lock=", b" watch=", b" inbox=", b" battery=",
-           b" clock=", b"state dark=", b" keyed=", b'qmenu "']
-
-
-def lv_decode(b):
-    return b"".join(LV_DICT[c - 1] if 1 <= c <= 31 else bytes([c]) for c in b)
-
-
-def lv_tokens(line):
-    """A line's tokens: split at the spaces outside double quotes (backslash escapes inside them)."""
-    out, start, quoted, esc = [], 0, False, False
-    for i, c in enumerate(line):
-        if esc:
-            esc = False
-        elif quoted and c == 0x5C:
-            esc = True
-        elif c == 0x22:
-            quoted = not quoted
-        elif c == 0x20 and not quoted:
-            out.append(line[start:i])
-            start = i + 1
-    out.append(line[start:])
-    return out
-
-
-def lv_key(t):
-    for i, c in enumerate(t):
-        if c in (0x3D, 0x22):
-            return t[:i + 1] if c == 0x3D and i > 0 else None
-    return None
-
-
-def fnv1a(h, b):
-    for c in b:
-        h = ((h ^ c) * 0x01000193) & 0xFFFFFFFF
-    return h
-
-
-class LiveView:
-    """A Live View client (the reference for Console): apply() each UI event's payload after its kind byte; False
-    means ask for the whole state again (SUBSCRIBE without RENEW)."""
-
-    def __init__(self):
-        self.lines, self.last = [], None
-
-    def apply(self, ev):
-        seq, flags, check, n = ev[0], ev[1], struct.unpack("<H", ev[2:4])[0], ev[4]
-        if flags & 1:
-            self.lines = []
-        elif self.last is None or (self.last + 1) & 0xFF != seq:
-            return False  # lost or late
-        self.lines = (self.lines + [b""] * n)[:n]
-        i, ops = 0, ev[5:]
-        while i < len(ops):
-            op, ln = ops[i] >> 6, ops[i] & 0x3F
-            if op == 0:
-                k = ops[i + 1]
-                self.lines[ln] = lv_decode(ops[i + 2:i + 2 + k])
-                i += 2 + k
-                continue
-            if op == 2:
-                count, at = len(lv_tokens(self.lines[ln])), i + 1
-            else:
-                count, at = ops[i + 1], i + 2
-            entries, i = ops[at], at + 1
-            toks = (lv_tokens(self.lines[ln]) + [b""] * count)[:count]
-            for _ in range(entries):
-                idx, k = ops[i], ops[i + 1]
-                v = lv_decode(ops[i + 2:i + 2 + k])
-                i += 2 + k
-                j = idx & 0x7F
-                toks[j] = ((lv_key(toks[j]) or b"") + v) if idx & 0x80 else v
-            self.lines[ln] = b" ".join(toks)
-        self.last = seq
-        if not flags & 2:
-            h = 0x811C9DC5
-            for line in self.lines:
-                h = fnv1a(fnv1a(h, line), b"\n")
-            if h & 0xFFFF != check:
-                return False
-        return True
-
-    def text(self):
-        return "".join(line.decode("utf-8", "replace") + "\n" for line in self.lines)
-
-
-def subscribe(link, what, seconds, screen):
-    """LINK-46: subscribe, then print each event for `seconds`, renewing every 5 s; the UI's bytes a second."""
-    mask = sum({"heard": SUB_HEARD, "msgs": SUB_MSGS, "ui": SUB_UI, "log": SUB_LOG}[w] for w in what)
-    r = link.ok(SUBSCRIBE, bytes([mask]))
-    if mask & SUB_UI and r[1] != LV_DICT_VERSION:
-        sys.exit(f"Live View dictionary {r[1]}: this tool knows {LV_DICT_VERSION}")
-    lv, t0, renew, ui_bytes, ui_n = LiveView(), time.time(), time.time(), 0, 0
+def subscribe(link, what, seconds):
+    """LINK-46: subscribe, then print each event for `seconds`, renewing every 5 s. The Live View UI events
+    (LINK-47, LINK-48) are retired; the screen is read as text with `ui`."""
+    bits = {"heard": SUB_HEARD, "msgs": SUB_MSGS, "log": SUB_LOG}
+    if "ui" in what:
+        sys.exit("subscribe ui: Live View events were retired; use `ui` text readback and subscribe heard,msgs,log")
+    bad = [w for w in what if w not in bits]
+    if bad:
+        sys.exit(f"subscribe: unknown value {bad[0]!r} (heard, msgs, log)")
+    mask = sum(bits[w] for w in what)
+    link.ok(SUBSCRIBE, bytes([mask]))
+    t0, renew = time.time(), time.time()
     try:
         while time.time() - t0 < seconds:
             link.answers()
@@ -1249,16 +1166,6 @@ def subscribe(link, what, seconds, screen):
                 elif kind == EV_LOG:
                     e, _ = parse_log(body)
                     print(f"log #{e['seq']}: {e['src']} {e['name']} {e['text']!r}")
-                elif kind == EV_UI:
-                    ui_bytes, ui_n = ui_bytes + len(p) + 6, ui_n + 1
-                    if not lv.apply(body):
-                        print("ui: lost one: asking for the whole state")
-                        link.ok(SUBSCRIBE, bytes([mask]))
-                        continue
-                    if screen and not body[1] & 2:
-                        sys.stdout.write("\x1b[H\x1b[2J" + lv.text())
-                    elif not screen:
-                        print(f"ui #{body[0]}: {len(p) + 6} B{' (whole)' if body[1] & 1 else ''}{' ...' if body[1] & 2 else ''}")
             if time.time() - renew >= 5:
                 link.ok(SUBSCRIBE, bytes([mask, 0, RENEW]))  # a keepalive: events stop after 10 s quiet
                 renew = time.time()
@@ -1266,9 +1173,6 @@ def subscribe(link, what, seconds, screen):
     except KeyboardInterrupt:
         pass
     link.ok(SUBSCRIBE, bytes([0]))
-    if mask & SUB_UI:
-        dt = max(time.time() - t0, 0.001)
-        print(f"ui: {ui_n} updates, {ui_bytes} B on the wire, {ui_bytes / dt:.1f} B/s")
     return 0
 
 
@@ -1289,7 +1193,6 @@ def main():
                     help="key: the active slot (PTT A), b (PTT B), or a/c only while active")
     ap.add_argument("--pin", help="the radio's PIN, for Bluetooth while a PIN lock is on (LINK-30)")
     ap.add_argument("--long", action="store_true", help="keys: every key a long press")
-    ap.add_argument("--screen", action="store_true", help="subscribe ui: redraw the screen's text on each update")
     ap.add_argument("--raw", type=int, nargs="?", const=12000, metavar="RATE",
                     help="audio: the decoders' samples as 12-bit PCM at 12000 (default) or 16000 Hz (LINK-13.9, bench builds)")
     ap.add_argument("--poke", metavar="REG=HEX,...", help="audio --raw on a bench build: rewrite chip 1's registers every 100 ms in the same session (the radio's tune and audio routing rewrite them), e.g. 47=6942")
@@ -1685,8 +1588,8 @@ def run(link, a):
         r = link.ok(MSG_READ, bytes([len(call)]) + call)
         print(f"{r[0]} read")
     elif a.cmd == "subscribe":
-        what = (a.args[0] if a.args else "heard,msgs,ui").split(",")
-        return subscribe(link, what, a.seconds if a.seconds != 5.0 else 3600, a.screen)
+        what = (a.args[0] if a.args else "heard,msgs").split(",")
+        return subscribe(link, what, a.seconds if a.seconds != 5.0 else 3600)
     elif a.cmd == "audio" and a.raw:
         return raw_audio(link, float(a.args[0]) if a.args else 10.0, a.args[1] if len(a.args) > 1 else "rx-raw.wav", a.raw, [x.split("=") for x in a.poke.split(",")] if a.poke else None)
     elif a.cmd == "audio":

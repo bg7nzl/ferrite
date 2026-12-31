@@ -403,6 +403,84 @@ pub trait Gfx: Panel {
         w
     }
 
+    /// A 4-bit run-length glyph from the user font pack (`CHANNEL_UTF8.md`): w×h at (x, y), the rows decoded from
+    /// `bits` as [`crate::font4::rle_row`]. Clips to the screen/band (and the current drawing window). In an
+    /// off-screen band only the pixels with non-zero coverage go in, so a zero pixel leaves what is under it;
+    /// straight to the panel (the map's labels) the whole box goes in, zero coverage in `bg`, one window a glyph.
+    fn glyph_mask(&mut self, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: u16, bg: u16) {
+        if w <= 0 || h <= 0 || w > 64 {
+            return;
+        }
+        if let Some(r) = self.rec() {
+            r.glyph(x, y, w, h, bits, fg, bg);
+            return;
+        }
+        let (x0, x1) = (x.max(0), (x + w).min(W));
+        let (r0, r1) = self.rows();
+        let (y0, y1) = (y.max(r0), (y + h).min(r1));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let bg = crate::theme::map_bg(bg);
+        let fg = crate::theme::ink_on(crate::theme::map(fg), bg);
+        let mut lut = [0u16; 16];
+        for (a, v) in lut.iter_mut().enumerate() {
+            *v = blend(bg, fg, a as u8);
+        }
+        let mut row = [0u8; 64];
+        let mut pos = 0usize;
+        self.window(x0, y0, x1 - 1, y1 - 1);
+        self.mask_hint(x0, y0, x1 - 1, y1 - 1, fg);
+        if self.text_only() {
+            return;
+        }
+        let mut line = [0u16; 64];
+        if self.offscreen() {
+            // In an off-screen band only the covered pixels go in: a zero-coverage pixel keeps what is under it.
+            for gy in 0..h {
+                crate::font4::rle_row(bits, &mut pos, w as usize, &mut row[..w as usize]);
+                let yy = y + gy;
+                if !(y0..y1).contains(&yy) {
+                    continue;
+                }
+                let (mut col, mut k) = (x0, (x0 - x) as usize);
+                while col < x1 {
+                    while col < x1 && row[k] == 0 {
+                        col += 1;
+                        k += 1;
+                    }
+                    let (a, mut i) = (col, 0usize);
+                    while col < x1 && row[k] != 0 {
+                        line[i] = lut[row[k] as usize];
+                        i += 1;
+                        col += 1;
+                        k += 1;
+                    }
+                    if i > 0 {
+                        self.window(a, yy, col - 1, yy);
+                        self.push_buf(&line[..i]);
+                    }
+                }
+            }
+        } else {
+            // Straight to the panel (the APRS map labels): one window for the whole box, every row the full
+            // clipped width with zero coverage in bg, as before T4 (one window per glyph on the panel bus).
+            let n = (x1 - x0) as usize;
+            for gy in 0..h {
+                crate::font4::rle_row(bits, &mut pos, w as usize, &mut row[..w as usize]);
+                let yy = y + gy;
+                if !(y0..y1).contains(&yy) {
+                    continue;
+                }
+                for col in x0..x1 {
+                    let k = (col - x) as usize;
+                    line[(col - x0) as usize] = lut[row[k] as usize];
+                }
+                self.push_buf(&line[..n]);
+            }
+        }
+    }
+
     /// Left draws from x, Right ends at x, Center centres the visible ink on x.
     fn text4_aligned(&mut self, x: i32, baseline: i32, align: Align, s: &[u8], f: &'static Font4, fg: u16, bg: u16) -> i32 {
         let w = text4_width(s, f);
@@ -700,5 +778,117 @@ mod tests {
         fb.line(30, 50, 30, 40, 0x2222);
         assert_eq!((fb.at(20, 40), fb.at(10, 35), fb.at(30, 45)), (0x2222, 0x2222, 0x2222));
         assert_eq!((10..=20).filter(|&x| (35..=40).any(|y| fb.at(x, y) == 0x2222)).count(), 11, "a pixel in every column");
+    }
+
+    struct CountPanel {
+        fb: FrameBuffer,
+        windows: u32,
+        push_bufs: u32,
+    }
+    impl CountPanel {
+        fn new() -> Self {
+            CountPanel { fb: FrameBuffer::new(), windows: 0, push_bufs: 0 }
+        }
+    }
+    impl Panel for CountPanel {
+        fn window(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+            self.windows += 1;
+            self.fb.window(x0, y0, x1, y1);
+        }
+        fn push(&mut self, color: u16, count: u32) {
+            self.fb.push(color, count);
+        }
+        fn push_buf(&mut self, px: &[u16]) {
+            self.push_bufs += 1;
+            self.fb.push_buf(px);
+        }
+    }
+
+    /// glyph_mask before T4: one window for the whole clipped box, each row the full width including bg.
+    fn legacy_glyph_mask(fb: &mut FrameBuffer, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: u16, bg: u16) {
+        if w <= 0 || h <= 0 || w > 64 {
+            return;
+        }
+        let (x0, x1) = (x.max(0), (x + w).min(W));
+        let (y0, y1) = (y.max(0), (y + h).min(H));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let bg = crate::theme::map_bg(bg);
+        let fg = crate::theme::ink_on(crate::theme::map(fg), bg);
+        let mut lut = [0u16; 16];
+        for (a, v) in lut.iter_mut().enumerate() {
+            *v = blend(bg, fg, a as u8);
+        }
+        let mut row = [0u8; 64];
+        let mut pos = 0usize;
+        let mut line = [0u16; 64];
+        let n = (x1 - x0) as usize;
+        fb.window(x0, y0, x1 - 1, y1 - 1);
+        for gy in 0..h {
+            rle_row(bits, &mut pos, w as usize, &mut row[..w as usize]);
+            let yy = y + gy;
+            if !(y0..y1).contains(&yy) {
+                continue;
+            }
+            for col in x0..x1 {
+                let k = (col - x) as usize;
+                line[(col - x0) as usize] = lut[row[k] as usize];
+            }
+            fb.push_buf(&line[..n]);
+        }
+    }
+
+    /// Directly on a panel (not off-screen): glyph_mask keeps the pre-T4 whole box, one window per glyph and bg
+    /// under zero coverage, matching the old implementation pixel for pixel.
+    #[test]
+    fn glyph_mask_panel_path_paints_whole_box_in_one_window() {
+        let (bg, fa, fc) = (0x0841, 0xF800, 0x07E0);
+        // 5x1 RLE row: ink at columns 0 and 2, two runs; B (one pixel right) covers only its column 1.
+        let (a, b) = ([0x40, 0x00, 0x40, 0x01], [0x00, 0x40, 0x01]);
+        let mut p = CountPanel::new();
+        p.fb.px.fill(0x5555);
+        let mut want = FrameBuffer::new();
+        want.px.fill(0x5555);
+        p.glyph_mask(10, 10, 5, 1, &a, fa, bg);
+        legacy_glyph_mask(&mut want, 10, 10, 5, 1, &a, fa, bg);
+        assert_eq!(p.windows, 1, "one window for the glyph's whole box");
+        for y in 8..13 {
+            for x in 8..17 {
+                assert_eq!(p.fb.at(x, y), want.at(x, y), "pixel {x},{y}");
+            }
+        }
+        p.windows = 0;
+        p.glyph_mask(11, 10, 4, 1, &b, fc, bg);
+        legacy_glyph_mask(&mut want, 11, 10, 4, 1, &b, fc, bg);
+        assert_eq!(p.windows, 1, "one window for the second glyph too");
+        assert_eq!(p.fb.at(13, 10), crate::theme::map_bg(bg), "B's zero coverage writes bg over A's ink");
+        for y in 8..13 {
+            for x in 8..17 {
+                assert_eq!(p.fb.at(x, y), want.at(x, y), "pixel {x},{y}");
+            }
+        }
+    }
+
+    /// In an off-screen band a packed glyph paints only its covered pixels: a later glyph's box does not clear an
+    /// earlier glyph's ink where the later one has no coverage, and leaves what was under its zero-coverage pixels.
+    #[test]
+    fn banded_glyph_mask_paints_only_covered_pixels() {
+        let (bg, fa, fc) = (0x0841, 0xF800, 0x07E0);
+        // 4x1 RLE rows: A covers columns 0, 2 and 3; B (one pixel right) covers only its column 1.
+        let (a, b) = ([0x40, 0x00, 0x41], [0x00, 0x40, 0x01]);
+        let bg = crate::theme::map_bg(bg);
+        let ink = |fg: u16| blend(bg, crate::theme::ink_on(crate::theme::map(fg), bg), 15);
+        let mut fb = FrameBuffer::new();
+        fb.px.fill(0x5555);
+        crate::canvas::banded(&mut fb, 10, 10, 10, 1, 0x5555, |n| {
+            n.glyph_mask(10, 10, 4, 1, &a, fa, 0x0841);
+            n.glyph_mask(11, 10, 4, 1, &b, fc, 0x0841);
+        });
+        assert_eq!(fb.at(10, 10), ink(fa), "A's ink left of B's box");
+        assert_eq!(fb.at(13, 10), ink(fa), "A's ink under B's zero coverage");
+        assert_eq!(fb.at(12, 10), ink(fc), "B's ink drawn over A");
+        assert_eq!(fb.at(11, 10), 0x5555, "B's zero coverage left alone");
+        assert_eq!(fb.at(14, 10), 0x5555, "B's zero coverage left alone");
     }
 }

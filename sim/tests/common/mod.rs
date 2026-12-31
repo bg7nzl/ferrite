@@ -10,7 +10,7 @@
 //!
 //! Steps: `press K` (a short press), `hold K` (held 0.8 s: the long press), `down K` / `up K`, `type 14652`
 //! (digits, `*` and `#`, each a short press), `knob N` (N steps, negative turns down), `wait 2s` / `wait 300ms`,
-//! `event NAME` (message, alert, gps, bluetooth, battery, power, crossband, layout, beacon, led, fm), `expect screen
+//! `event NAME` (message, gps, bluetooth, battery, power, crossband, layout, beacon, led, fm), `expect screen
 //! "Name"`, `expect text "s"`, `expect no text "s"`, `home` (to the home screen). Keys: OK (MENU), BACK, UP,
 //! DOWN, LEFT, RIGHT, SLOT, VM, STAR, HASH, 0-9, SIDE1, SIDE2, PTT (PTT A), PTTB.
 #![allow(dead_code)]
@@ -287,7 +287,6 @@ pub fn key(s: &str) -> Key {
 fn event(s: &str) -> Event {
     match s.to_ascii_lowercase().as_str() {
         "message" => Event::Message,
-        "alert" => Event::Alert,
         "gps" => Event::Gps,
         "bluetooth" => Event::Bluetooth,
         "battery" => Event::Battery,

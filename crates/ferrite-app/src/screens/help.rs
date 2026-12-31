@@ -64,7 +64,7 @@ pub(crate) const MENU_NOS: [Row; 14] = [
     ("0 3 2", "Frequency counter"),
     ("0 3 3", "HF mode"),
     ("0 3 5", "Tone search"),
-    ("0 4 1", "Event log"),
+    ("0 4 1", "FTX"),
     ("0 5 1", "APRS heard"),
     ("0 5 2", "Messages"),
     ("0 7 2", "Home layout"),
@@ -114,9 +114,6 @@ fn rows(lcd: &mut impl Panel, head: &[u8], rows: impl Iterator<Item = Row>, h: i
 
 /// HELP-4: the holds page's rows: closer than the others' so its 17 lines fit above the hint bar.
 const HOLD_ROW_H: i32 = 16;
-
-/// HELP-4: the ten hold digits, from the table the shortcut list (MENU 0 9 1 3) runs.
-const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// HELP-4: the holds that aren't digit shortcuts, before the ten (EDIT-1, KEY-26, MENU-2, KEY-5, HOME-17,
 /// KEY-13; decision 376: the key holds first, as # opens this page first).
@@ -168,7 +165,7 @@ pub(crate) fn render(app: &mut App, lcd: &mut impl Panel, h: Help) {
                 *r = match i {
                     0 => ("", "Shortcuts - long press (hold)"),
                     i if i <= HOLD_KEYS.len() => HOLD_KEYS[i - 1],
-                    i => (DIGITS[i - 1 - HOLD_KEYS.len()], super::shortcut::SHORTCUTS[i - 1 - HOLD_KEYS.len()]),
+                    i => (crate::keys::DIGITS[i - 1 - HOLD_KEYS.len()], super::shortcut::SHORTCUTS[i - 1 - HOLD_KEYS.len()]),
                 };
             }
             rows(lcd, b"", all.iter().copied(), HOLD_ROW_H)

@@ -6,6 +6,7 @@
 
 #[cfg(feature = "bench")]
 use ferrite_core::memmap;
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 use ferrite_core::msg::DebugAns;
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{DebugReq, DEBUG_MEM};
@@ -36,6 +37,7 @@ pub fn mem(r: DebugReq) -> DebugAns {
 }
 
 /// TERM-30: the GPS module's last GGA sentence (kept by the GPS task) and its age.
+#[cfg(any(feature = "line-cmds", feature = "bench"))]
 #[inline(never)] // in .slow_text (memory.x): the terminal's, never from an interrupt
 pub fn gga() -> DebugAns {
     let now = embassy_time::Instant::now().as_millis() as u32;

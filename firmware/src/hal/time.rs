@@ -38,7 +38,7 @@ pub fn delay_ms_busy(ms: u32) {
 }
 
 pub fn us_init() {
-    modify(CRM_APB1EN, 0, CRM_APB1_TMR7);
+    super::modify_shared(CRM_APB1EN, 0, CRM_APB1_TMR7);
     wr(TMR7 + TMR_CTRL1, 0);
     wr(TMR7 + TMR_DIV, clock::tree().tmr_div(1_000_000));
     wr(TMR7 + TMR_PR, 0xFFFF);

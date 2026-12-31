@@ -178,7 +178,7 @@ impl Acars {
         let only = app.set.acars_text;
         let keep = kept(st, only);
         let shown = (0..n).filter(|&i| keep(i)).count();
-        let now_s = app.now / 1000;
+        let now_s = app.now() / 1000;
         let (y0, vis) = (self.list_y(), self.rows());
         let mut l = Buf::<32>::new();
         let mut f = Buf::<16>::new();
@@ -255,11 +255,9 @@ impl Acars {
                 row2(lcd, top + row as i32 * ROW2C_H, &r, app.cue());
             }
         });
-        for i in rows..vis as usize {
-            if app.dirty(R_ROW + i, 1) {
-                lcd.fill(0, top + i as i32 * ROW2C_H, 240, ROW2C_H, BG);
-            }
-        }
+        // APRS-3.2's fix for this list too (ferrite#574): the empty note's blank rows cleared again when the first
+        // messages come, and the note drawn again when the list empties
+        app.rows_end_at(lcd, rows, vis, top, ROW2C_H);
         let more = self.cur.more(n, vis, rows, &keep);
         app.scroll_cue(lcd, (0, vis as usize), top, vis as i32 * ROW2C_H, more, self.cur.top as u32, vis as u32, shown as u32);
         if n == 0 {
@@ -274,11 +272,11 @@ impl Acars {
         let st = cx.store;
         // the text read where the log keeps it (up to 1760 characters, ACARS-2.4: no copy on the stack), made safe to
         // draw as it was kept (line feeds kept, other control characters as spaces)
-        let log = st.data().acars().map(|a| a.log());
+        let log = st.data().acars().and_then(|a| a.log());
         let Some((m, text)) = log.as_ref().and_then(|l| l.get(self.cur.sel)) else {
             return app.empty(lcd, b"No such message", b"The list changed");
         };
-        let now_s = app.now / 1000;
+        let now_s = app.now() / 1000;
         let age = now_s.wrapping_sub(m.at_s);
         let air = airline(st, self.air, &m);
         let lab = label(m.label);
@@ -466,13 +464,15 @@ impl View for Acars {
             app.screen = Screen::Acars(me);
             return me.render(app, lcd, cx);
         }
-        app.page(lcd, (self.detail, self.strip));
+        // DISP-31: a fresh page when * filters too: a list that fits after it has no scroll cue, and clearing the cue
+        // took the rows' last 3 px with it
+        app.page(lcd, (self.detail, self.strip, app.set.acars_text));
         if self.strip && !self.detail {
             Self::strip(app, lcd, cx.live);
         }
         // everything else changes with the messages, the selection, the frequency or the age shown
         let ver = st.data().acars().map_or(0, |a| a.version());
-        let now_s = app.now / 1000;
+        let now_s = app.now() / 1000;
         // without a clock the list shows ages: by the second for the first minute
         let newest = st.data().acars().and_then(|a| a.get(0, &mut [])).map(|(m, _)| now_s.wrapping_sub(m.at_s));
         let tick = if cx.dev.clock_min.is_some() && !self.detail {

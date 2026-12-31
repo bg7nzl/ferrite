@@ -42,7 +42,7 @@ fn upper_rows() {
     t.wait(100);
     let s = status(&mut t, 0);
     has(&s, "A: 146.000, B: 446.000");
-    t.app.paused_until = Some(t.app.now + 60_000);
+    t.app.paused_until = Some(t.app.now() + 60_000);
     has(&status(&mut t, 0), "\u{b7} paused");
     t.app.set.lpm = 1; // On
     t.wait(100);
@@ -50,7 +50,7 @@ fn upper_rows() {
 }
 
 /// GPS-26, BCR-27, SBAR-14: GPS off, asleep, waking; broadcast FM on its slot; the clock not set; the battery's
-/// low and cut-off in colour; the key lock; the weather alerts by region and setting.
+/// low and cut-off in colour; the key lock; the mailbox.
 #[test]
 fn lower_rows() {
     let mut t = open();
@@ -67,36 +67,27 @@ fn lower_rows() {
     t.dev.clock_min = None;
     has(&status(&mut t, 11), "Not set");
     t.dev.battery_low = true;
-    let s = status(&mut t, 19);
+    let s = status(&mut t, 18);
     has(&s, "Battery levels");
     has(&s, "Not measured yet");
     has(&s, "Key lock");
     has(&s, "Mailbox");
     assert!(t.px(20, 300, ferrite_ui::gfx::AMBER) > 0, "a low battery in amber");
     t.dev.battery_cutoff = true;
-    status(&mut t, 19);
+    status(&mut t, 18);
     assert!(t.px(20, 300, ferrite_ui::gfx::RED) > 0, "at the cut-off in red");
-    // Weather alerts: US with SAME on; then off; then outside the US and Canada.
-    t.app.set.same = true;
-    has(&status(&mut t, 18), "Weather alerts On");
-    t.app.set.same = false;
-    has(&status(&mut t, 18), "Weather alerts Off");
-    t.app.set_region(Some(ferrite_core::txplan::Region::Europe), false);
-    has(&status(&mut t, 18), "Not in region");
 }
 
-/// HF-6, SBAR-18: in HF mode scan, watch, jobs, beacon and weather alerts say they are paused; Broadcast says HF
-/// mode.
+/// HF-6, SBAR-18: in HF mode scan, watch, jobs and beacon say they are paused; Broadcast says HF mode.
 #[test]
 fn hf_mode_pauses() {
     let mut t = open();
-    t.app.set.same = true;
     t.open(Dest::HfMode);
     t.wait(100);
     let s = status(&mut t, 0);
     assert!(s.matches("Paused: HF mode").count() >= 4, "{s}");
     has(&status(&mut t, 10), "HF mode");
-    has(&status(&mut t, 18), "Paused: HF mode");
+    has(&status(&mut t, 7), "Paused: HF mode");
 }
 
 /// SBAR-14: the Beacon row names the beacon's mode as 0 5 6 1 does: Off, Manual, Every N min, Smart (it read

@@ -18,8 +18,8 @@
 //! - **Transmit:** nothing is sent to the module while keyed (PB10 is held low then, GPS-22): a standby, a wake
 //!   byte or a power cycle due then waits for the unkey (GPS-32).
 //! - **Ferrite's NMEA set (GPS-34, [`NmeaSet`]):** once the module is heard after each power-up and wake, `$PCAS03`
-//!   cuts its output to what the parser reads: GGA and RMC every fix, GSV and GSA every 5th, or every fix while a
-//!   screen that shows satellites is open; nothing else.
+//!   cuts its output to GGA and RMC every fix, with GLL, GSA, GSV, VTG, ZDA and ANT off, or adds GSA and GSV every
+//!   fix while a screen that shows satellites is open.
 
 /// The module's self-wake every minute while nothing else asks (GPS-26).
 pub const WAKE_EVERY_MS: u32 = 60_000;
@@ -359,21 +359,27 @@ pub const CAS_NMEA: u8 = 3;
 /// TERM-36: every NMEA sentence off (the eight fields stock names, GGA to ANT; the rest left as they are).
 /// Other AT6558 users found the chip acts on CASIC commands reliably only with its NMEA output off.
 pub const NMEA_OFF: &[u8] = b"$PCAS03,0,0,0,0,0,0,0,0*02\r\n";
-/// GPS-34: Ferrite's set: GGA and RMC every fix, GSA and GSV every 5th, GLL, VTG, ZDA and the antenna TXT off (the
-/// fields after ANT, off by default, left as they are). GSA stays because the parser takes 2D/3D and the satellites
-/// used in the fix from it (the sky plot's filled ones). Stock V0.27 sends `$PCAS03,5,0,0,0,0,3,7,60*35` instead
+/// GPS-34: Ferrite's normal set: GGA and RMC every fix; GLL, GSA, GSV, VTG, ZDA and ANT off (the fields after
+/// ANT off by default are left as they are). Stock V0.27 sends `$PCAS03,5,0,0,0,0,3,7,60*35` instead
 /// (0x0800CDE0, at GPS power-up and on each TXT): GGA every 5th, VTG every 3rd, ZDA every 7th, RMC and GSV off.
-pub const NMEA_SET: &[u8] = b"$PCAS03,1,0,5,5,1,0,0,0*02\r\n";
-/// GPS-34: the set while a screen that shows satellites is open: GSA and GSV every fix too.
+/// GSA and GSV come back with [`NMEA_SKY`] while a screen that shows satellites is open.
+pub const NMEA_SET: &[u8] = b"$PCAS03,1,0,0,0,1,0,0,0*02\r\n";
+/// GPS-34: the set while a screen that shows satellites is open: GGA, GSA, GSV and RMC every fix too.
 pub const NMEA_SKY: &[u8] = b"$PCAS03,1,0,1,1,1,0,0,0*02\r\n";
 /// GPS-34: a set not taken is sent again this many times a wake at most.
 pub const NMEA_TRIES: u8 = 3;
 
-/// GPS-34: a sentence the set turns off (GLL, VTG or ZDA, any talker; `s` as [`crate::gps::Nmea::last`] keeps
-/// it): coming [`SETTLE_MS`] or more after the set, the module didn't take it. TXT isn't one: a query's answer and
-/// the module's start-up text are TXT too.
-pub fn set_off(s: &[u8]) -> bool {
-    s.len() >= 5 && matches!(&s[2..5], b"GLL" | b"VTG" | b"ZDA")
+/// GPS-34: a sentence the variant turns off, any talker (`s` as [`crate::gps::Nmea::last`] keeps it): coming
+/// [`SETTLE_MS`] or more after the set, the module didn't take it. GLL, VTG and ZDA are off in both sets; GSA
+/// and GSV only in the normal set (`sky` false), so in the detail set they are expected and not strays. TXT isn't
+/// one: a query's answer and the module's start-up text are TXT too.
+pub fn set_off(s: &[u8], sky: bool) -> bool {
+    s.len() >= 5
+        && match &s[2..5] {
+            b"GLL" | b"VTG" | b"ZDA" => true,
+            b"GSA" | b"GSV" => !sky,
+            _ => false,
+        }
 }
 
 /// What [`NmeaSet::stray`] makes of a sentence the set turns off.
@@ -419,11 +425,13 @@ impl NmeaSet {
         Some(sky)
     }
 
-    /// A sentence the set turns off ([`set_off`]) came at `now`.
+    /// A sentence `s` the sent variant turns off ([`set_off`]) came at `now`: sent again at the next look while
+    /// tries remain, then left. The variant is the one actually sent (`sent`), not the current demand, so a keyed
+    /// or not-yet-sent change of screen doesn't judge the module by a set it hasn't received.
     #[inline(never)] // in .slow_text (memory.x)
-    pub fn stray(&mut self, now: u32) -> Stray {
+    pub fn stray(&mut self, now: u32, s: &[u8]) -> Stray {
         match self.sent {
-            Some((_, at)) if now.wrapping_sub(at) >= SETTLE_MS && self.tries < NMEA_TRIES => {
+            Some((sky, at)) if now.wrapping_sub(at) >= SETTLE_MS && self.tries < NMEA_TRIES && set_off(s, sky) => {
                 self.tries += 1;
                 if self.tries < NMEA_TRIES {
                     self.sent = None;
@@ -992,30 +1000,36 @@ mod tests {
         assert!(xor_ok(b"$PCAS03,1,1,1,1,1,1,1,1,0,1,0,0,1,0*02"), "the spec's example");
         assert!(xor_ok(b"$PCAS03,5,0,0,0,0,3,7,60*35"), "stock V0.27's (0x0800CDE0)");
         let mut b = [0u8; CASIC_MAX];
-        for (arg, want) in [(0, &b"$PCAS03,0,0,0,0,0,0,0,0*02\r\n"[..]), (1, b"$PCAS03,1,0,5,5,1,0,0,0*02\r\n"), (2, b"$PCAS03,1,0,1,1,1,0,0,0*02\r\n")] {
+        for (arg, want) in [(0, &b"$PCAS03,0,0,0,0,0,0,0,0*02\r\n"[..]), (1, b"$PCAS03,1,0,0,0,1,0,0,0*02\r\n"), (2, b"$PCAS03,1,0,1,1,1,0,0,0*02\r\n")] {
             let n = casic(CAS_NMEA, arg, &mut b);
             assert_eq!(&b[..n], want, "CAS03 arg {arg}");
             assert!(xor_ok(&b[..n]));
         }
-        // Field by field: GGA 1, GLL 0, GSA 5|1, GSV 5|1, RMC 1, VTG 0, ZDA 0, ANT 0.
-        for (s, n) in [(NMEA_SET, b'5'), (NMEA_SKY, b'1')] {
-            let f: std::vec::Vec<&[u8]> = s[8..s.len() - 5].split(|&c| c == b',').collect();
-            assert_eq!(f, [&b"1"[..], b"0", &[n], &[n], b"1", b"0", b"0", b"0"]);
-            assert!(s.len() <= CASIC_MAX);
+        // Field by field: GGA 1, GLL 0, GSA 0|1, GSV 0|1, RMC 1, VTG 0, ZDA 0, ANT 0.
+        fn fields(s: &[u8]) -> std::vec::Vec<&str> {
+            s[8..s.len() - 5].split(|&c| c == b',').map(|f| std::str::from_utf8(f).unwrap()).collect()
         }
-        assert!(set_off(b"GNGLL,4525.2950,N*00") && set_off(b"GNVTG,1") && set_off(b"GPZDA,1"));
-        assert!(!set_off(b"GNGGA,1") && !set_off(b"GPGSV,1") && !set_off(b"GNGSA,1") && !set_off(b"GPTXT,01") && !set_off(b"GN"));
+        assert_eq!(fields(NMEA_SET), ["1", "0", "0", "0", "1", "0", "0", "0"]);
+        assert_eq!(fields(NMEA_SKY), ["1", "0", "1", "1", "1", "0", "0", "0"]);
+        assert!(NMEA_SET.len() <= CASIC_MAX && NMEA_SKY.len() <= CASIC_MAX);
+        for sky in [false, true] {
+            assert!(set_off(b"GNGLL,4525.2950,N*00", sky) && set_off(b"GNVTG,1", sky) && set_off(b"GPZDA,1", sky));
+            assert!(!set_off(b"GNGGA,1", sky) && !set_off(b"GNRMC,1", sky) && !set_off(b"GPTXT,01", sky) && !set_off(b"GN", sky));
+        }
+        assert!(set_off(b"GNGSA,1", false) && set_off(b"GPGSV,1", false), "GSA and GSV off in the normal set");
+        assert!(!set_off(b"GNGSA,1", true) && !set_off(b"GPGSV,1", true), "expected in the sky set");
     }
 
     /// GPS-34.1, GPS-34.2, GPS-34.4, GPS-34.5: the set goes once the module is heard after a power-up and after each
     /// wake (never during standby or before it answers), again when the sky variant changes, never while keyed (the
-    /// next look sends it); a module that keeps sending GLL, VTG or ZDA 2 s after it is sent it again, three times a
-    /// wake at most.
+    /// next look sends it); a module that keeps sending a sentence the sent variant turns off (GLL, VTG or ZDA, or
+    /// GSA and GSV in the normal set) 2 s after it is sent it again, three times a wake at most.
     #[test]
     fn nmea_set_after_every_wake() {
         let mut m = GpsManager::new();
         let mut n = NmeaSet::new();
         let d = ON;
+        let gll = b"GNGLL,4525.2950,N,07541.8600,W,143210.000,A,A";
         m.step(0, &d, false);
         m.powered(0, true);
         assert_eq!(n.step(100, false, m.awake(), false), None, "powered, not heard yet");
@@ -1027,13 +1041,13 @@ mod tests {
         assert_eq!(n.step(1100, true, m.awake(), false), Some(true), "a satellites screen: the sky variant");
         assert_eq!(n.step(1150, false, m.awake(), false), Some(false), "closed: back");
         // Strays: none while settling; then sent again twice, then left (once reported).
-        assert_eq!(n.stray(2000), Stray::None, "a GLL on its way already");
-        assert_eq!(n.stray(3200), Stray::Again);
+        assert_eq!(n.stray(2000, gll), Stray::None, "a GLL on its way already");
+        assert_eq!(n.stray(3200, gll), Stray::Again);
         assert_eq!(n.step(3250, false, m.awake(), false), Some(false));
-        assert_eq!(n.stray(5300), Stray::Again);
+        assert_eq!(n.stray(5300, gll), Stray::Again);
         assert_eq!(n.step(5350, false, m.awake(), false), Some(false));
-        assert_eq!(n.stray(7400), Stray::GaveUp);
-        assert_eq!(n.stray(9000), Stray::None, "reported once");
+        assert_eq!(n.stray(7400, gll), Stray::GaveUp);
+        assert_eq!(n.stray(9000, gll), Stray::None, "reported once");
         assert_eq!(n.step(9050, false, m.awake(), false), None);
         // A wake: forgotten in standby, sent again once heard (tries afresh).
         m.module = Module::Standby { at: 10_000, until: 70_000, ignored: false };
@@ -1043,7 +1057,7 @@ mod tests {
         assert_eq!(n.step(70_050, false, m.awake(), false), None);
         m.sentence(70_900);
         assert_eq!(n.step(70_950, false, m.awake(), false), Some(false));
-        assert_eq!(n.stray(73_000), Stray::Again, "tries afresh this wake");
+        assert_eq!(n.stray(73_000, gll), Stray::Again, "tries afresh this wake");
         // Power off and on (GPS-4, the fallback's cycle): again once heard.
         m.powered(80_000, false);
         assert_eq!(n.step(80_050, false, m.awake(), false), None);
@@ -1058,6 +1072,50 @@ mod tests {
         n.bench_sent(CAS_QUERY, 0, 84_000);
         assert_eq!(n.step(84_050, true, m.awake(), false), None);
         assert!(core::mem::size_of::<NmeaSet>() <= 12);
+    }
+
+    /// GPS-34, FR-13: in the normal set a residual GSA or GSV (only extra sentences, no GLL/VTG/ZDA) is a stray
+    /// too: sent again after settling, then given up on the third, once a wake. In the sky set GSA and GSV are
+    /// expected output and never strays, while GLL still is. The judgement follows the variant actually sent
+    /// ([`NmeaSet::step`]'s `sent`), not the current demand while keyed or before the changed set goes out.
+    #[test]
+    fn nmea_set_strays_follow_the_sent_variant() {
+        let gsa = b"GNGSA,A,3,02,05,12,25,29,,,,,,,,1.6,0.9,1.3,1";
+        let gsv = b"GPGSV,3,1,09,02,45,080,42,05,30,150,40,06,10,300,22,12,70,020,45,0";
+        let gll = b"GNGLL,4525.2950,N,07541.8600,W,143210.000,A,A";
+        // Normal set only: GSA/GSV strays at SETTLE_MS; again twice, then GaveUp the third, once a wake.
+        let mut n = NmeaSet::new();
+        assert_eq!(n.step(1000, false, true, false), Some(false));
+        assert_eq!(n.stray(2999, gsa), Stray::None, "settling");
+        assert_eq!(n.stray(3000, gsa), Stray::Again);
+        assert_eq!(n.stray(3050, gsv), Stray::None, "already being resent");
+        assert_eq!(n.step(3100, false, true, false), Some(false));
+        assert_eq!(n.stray(5100, gsv), Stray::Again);
+        assert_eq!(n.step(5150, false, true, false), Some(false));
+        assert_eq!(n.stray(7150, gsa), Stray::GaveUp);
+        assert_eq!(n.step(7200, false, true, false), None, "left until the next wake");
+        assert_eq!(n.stray(9000, gsv), Stray::None, "reported once");
+        // The sky variant expects GSA and GSV; GLL/VTG/ZDA still stray.
+        let mut n = NmeaSet::new();
+        assert_eq!(n.step(1000, true, true, false), Some(true));
+        assert_eq!(n.stray(3200, gsa), Stray::None);
+        assert_eq!(n.stray(3300, gsv), Stray::None);
+        assert_eq!(n.stray(3400, gll), Stray::Again);
+        assert_eq!(n.step(3450, true, true, false), Some(true));
+        assert_eq!(n.stray(5500, gsv), Stray::None, "still expected");
+        // Sent normal, demand changed to sky but keyed: the set hasn't changed, so GSA is still a stray.
+        let mut n = NmeaSet::new();
+        assert_eq!(n.step(1000, false, true, false), Some(false));
+        assert_eq!(n.step(1100, true, true, true), None, "keyed: the sky set waits");
+        assert_eq!(n.stray(3200, gsa), Stray::Again);
+        // Sent sky, demand changed to normal but keyed: GSA/GSV are still expected.
+        let mut n = NmeaSet::new();
+        assert_eq!(n.step(1000, true, true, false), Some(true));
+        assert_eq!(n.step(1100, false, true, true), None, "keyed: the normal set waits");
+        assert_eq!(n.stray(3200, gsa), Stray::None);
+        assert_eq!(n.stray(3300, gsv), Stray::None);
+        assert_eq!(n.step(3400, false, true, false), Some(false), "unkeyed: the normal set goes");
+        assert_eq!(n.stray(5500, gsv), Stray::Again, "and now GSA/GSV are strays");
     }
 
     /// GPS off: PA8 off, and on again it is running.

@@ -358,18 +358,23 @@ fn fuzz_afsk_recovers() {
             // the short frames keep the cases quick: the garbage is what is tested
             let short: Vec<&Vec<u8>> = s.frames.iter().filter(|f| f.len() <= 80).collect();
             let f = &short[(d[0] as usize | (d[1] as usize) << 8) % short.len()][..];
-            let mut dec = ferrite_core::decoders::Decoder::afsk();
+            let dec = ferrite_core::decoders::DecoderPool::new();
+            dec.set(ferrite_core::decoders::Claim::None, ferrite_core::msg::DecoderKind::Afsk);
             let mut audio = ferrite_fuzzkit::bytes_to_samples(g);
             audio.extend(Modulator::new(f, tx));
             audio.extend(std::iter::repeat_n(0i16, 2400));
             let at = g.len() / 2;
             let mut got = false;
             for (i, block) in audio.chunks(96).enumerate() {
-                dec.push(block, |x| {
-                    if let ferrite_core::decoders::Found::Frame(x) = x {
-                        got |= i * 96 + 96 > at && x == f;
-                    }
-                });
+                dec.push(
+                    block,
+                    |x| {
+                        if let ferrite_core::decoders::Found::Frame(x) = x {
+                            got |= i * 96 + 96 > at && x == f;
+                        }
+                    },
+                    |_| {},
+                );
             }
             assert!(got, "a good AFSK frame lost after {} samples of garbage", at);
         },
@@ -459,7 +464,7 @@ fn fuzz_aprs_clock() {
                 assert!(live.stations() <= ferrite_app::aprs::HEARD_MAX);
                 assert!(live.notices() as usize <= ferrite_app::aprs_live::NOTICES);
                 assert!(live.beacons_sent() as usize <= ferrite_app::aprs_live::SENT_MAX);
-                let t = live.traffic();
+                let t = live.traffic().expect("host traffic");
                 assert!(t.used() as usize <= ferrite_app::aprs_traffic::TRAFFIC_BYTES);
                 for i in 0..t.len() {
                     assert!(t.get(i).is_some(), "Traffic entry {i} of {} missing", t.len());

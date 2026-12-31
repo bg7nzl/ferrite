@@ -173,7 +173,7 @@ fn slot_draws_the_large_card_first_and_once() {
 /// A screen whose drawing doesn't fit the recording clears first as before, write for write.
 #[test]
 fn new_screens_drop_the_clear() {
-    let dests: Vec<Dest> = ALL.into_iter().chain(MENU0.map(|(_, d)| d)).collect();
+    let dests: Vec<Dest> = ALL.into_iter().chain(MENU0.iter().map(|(_, d)| *d)).collect();
     let (mut fresh, mut saved) = (0, 0u64);
     for dest in &dests {
         let mut runs: Vec<(Vec<u16>, Vec<u16>, u64)> = Vec::new();

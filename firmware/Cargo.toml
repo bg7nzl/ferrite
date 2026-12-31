@@ -16,13 +16,19 @@ bench = false
 [features]
 # Satellite mode predicts passes on the radio (SGP4 and the pass predictor, SAT-4, SAT-6); without it the radio
 # only reads the passes and tracks Console computes (`ferrite_core::sat::track`).
-default = ["sat-predict", "vt100"]
+default = ["sat-predict"]
 sat-predict = []
-# The terminal's full-screen VT100 pages (decision 342); without them the cable terminal is a plain command line.
-# The line commands, dump and load are in every build. `tools/mkbtf.sh tx no-vt100` builds without.
+# The terminal's full-screen VT100 pages (decision 342). Off in firmware builds by default (Dec 27, 2026: turned
+# off with `lz` to save static RAM and MCU flash); without them the cable terminal is a plain command line, and the
+# line commands, dump and load stay in every build. Kept for comparison builds via `--features vt100`. Host tests,
+# the simulator and Console use `ferrite-app`'s default features, which still enable `vt100`.
 vt100 = ["ferrite-app/vt100"]
+# LINK-51: link compression (`Z` frames). Off in firmware builds by default (Dec 27, 2026: saves static RAM and
+# MCU flash); kept only for comparison builds via `--features lz`. Host tests, the simulator and Console use
+# `ferrite-app`'s default features, which still enable `lz`.
+lz = ["ferrite-app/lz"]
 # Transmit. Off until milestone 4: without it the build has no transmit code at all (the bk4829 crate's tx feature).
-tx = ["bk4829/tx", "ferrite-radio/tx"]
+tx = ["bk4829/tx", "ferrite-radio/tx", "acars"]
 # The bench radio's build (decision 193): the full-power transmit build with the bench commands, starting every
 # power-on with Dry TX on (TX-48.1: the PA drive held at 0 until turned off by hand at 0 8 8 5), so the SDR bench
 # keys it dry and a real-power key-up is a deliberate step. Replaced the tx-dry build (the PA held at 0 at build
@@ -37,7 +43,10 @@ bringup = ["bench"]
 # playback, the suite, `afsk-bk` and its TMR5 bit clock), raw chip and memory access (`bk`, `si`, `mem`, `gpio`),
 # `rx both`, `mic`, the raw GPS sends and the Bluetooth queries. In the bring-up and tx-bench builds; the receive and
 # tx builds a user installs leave them out (their terminal says "not in this build").
-bench = ["ferrite-core/bench", "ferrite-app/bench", "ferrite-radio/bench", "ferrite-ui/prof", "cable-log", "line-cmds"]
+bench = ["ferrite-core/bench", "ferrite-app/bench", "ferrite-radio/bench", "ferrite-ui/prof", "cable-log", "line-cmds", "acars"]
+# ACARS (chapter 27b): the DSP task's decoder slot, the UI task's ACARS task and the heard list. The receive-only
+# user build leaves it out (RS44's static RAM); the tx user build and the bench builds (`acars feed`) carry it.
+acars = ["ferrite-app/acars", "ferrite-core/acars"]
 # The line commands (decision 347): bench builds only; a user build's Console uses the binary records.
 line-cmds = ["ferrite-app/line-cmds"]
 # The cable log (TERM-28): bench builds only (Alex, Nov 3, 2026); without it `bringup::line`/`linef` compile to
@@ -53,7 +62,7 @@ clock-192 = []
 clock-240 = []
 
 [dependencies]
-ferrite-core.workspace = true
+ferrite-core = { workspace = true, default-features = false }
 usstv.workspace = true
 ferrite-ui.workspace = true
 ferrite-app.workspace = true

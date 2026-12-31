@@ -42,7 +42,7 @@ struct T {
 
 impl T {
     fn new() -> Self {
-        let mut app = App::new(crate::tests::set(), crate::tests::alert());
+        let mut app = App::new(crate::tests::set());
         while app.pop_cmd().is_some() {}
         T { app, t: 1000, s: Sample::new(), lcd: Rec { fb: FrameBuffer::new(), texts: Vec::new() } }
     }
@@ -52,6 +52,8 @@ impl T {
         self.app.key_down(k, self.t, &self.s);
         self.t += 100;
         self.app.tick(self.t, &live, &self.s);
+        // The scanner runs in slices in the UI loop; settle it before the release acts, as it does by then.
+        crate::screens::zones::finish_zones_scan(&mut self.app, &self.s);
         self.app.key_up(k, self.t, &self.s);
         self.t += 50;
         self.app.tick(self.t, &live, &self.s);
@@ -69,6 +71,7 @@ impl T {
     fn draw(&mut self) {
         let dev = Device { gps: GpsState::Fix, sats: 9, clock_min: Some(14 * 60 + 32), ..Default::default() };
         self.lcd.texts.clear();
+        crate::screens::zones::finish_zones_scan(&mut self.app, &self.s);
         self.app.render(&mut self.lcd, &LiveAll::default(), &dev, &self.s);
     }
 
@@ -355,6 +358,50 @@ fn preview_columns_never_overflow() {
     }
 }
 
+/// The zones page's channel scan is incremental: each tick reads a bounded slice, and the finished
+/// resumable scan matches the synchronous preview the readback uses.
+#[test]
+fn zones_scan_steps_small_and_converges() {
+    let mut t = T::new();
+    t.app.open(Dest::Zones);
+    let live = LiveAll::default();
+    for i in 0..4 {
+        t.app.tick(1000 + i * 20, &live, &t.s);
+    }
+    assert!(t.app.zone_scan.job != ScanJob::None, "not done after 4 small slices");
+    assert!(t.app.zone_scan.next > 0 && t.app.zone_scan.next <= SCAN_SLOTS * 4, "bounded step: {}", t.app.zone_scan.next);
+    for i in 4..400 {
+        t.app.tick(2000 + i * 20, &live, &t.s);
+        if t.app.zone_scan.job == ScanJob::None && t.app.zone_scan.local_km == 0 {
+            break;
+        }
+    }
+    assert!(t.app.zone_scan.zone_done, "converges");
+    assert!(t.app.zone_scan.near_count > 0);
+    let z = zid(&t.s, t.zones().cur.sel);
+    let p_sync = preview_zone(&t.app, &t.s, z);
+    let p_scan = preview_zone_scan(&t.app, &t.s, &t.app.zone_scan);
+    assert!(p_sync == p_scan, "resumable scan matches the synchronous preview");
+}
+
+/// A long tick gap while an arrow is held must not replay the missed 100 ms repeats as several zone steps.
+#[test]
+fn held_arrow_steps_once_after_a_long_gap() {
+    let mut t = T::new();
+    t.open();
+    let live = LiveAll::default();
+    let z0 = t.zones().cur.sel;
+    t.app.key_down(Key::Down, 1000, &t.s);
+    t.app.tick(1020, &live, &t.s);
+    assert_eq!(t.zones().cur.sel, z0, "no repeat before 400 ms");
+    t.app.tick(1400, &live, &t.s);
+    assert_eq!(t.zones().cur.sel, z0 + 1, "first repeat steps once");
+    t.app.tick(2300, &live, &t.s);
+    assert_eq!(t.zones().cur.sel, z0 + 2, "a 900 ms gap still steps once, not nine times");
+    t.app.key_up(Key::Down, 2400, &t.s);
+    assert_eq!(t.zones().cur.sel, z0 + 2, "the release does not add a step");
+}
+
 /// CHAN-29: ▲▼ go through the Nearby row and the zones, wrapping; OK on Nearby opens the browser's Nearby view;
 /// without the row, ▲ on the first zone wraps to the last. SLOT, # and \* stay the list's (C11).
 #[test]
@@ -581,6 +628,7 @@ fn local_on_the_zones_page() {
 fn local_without_a_position() {
     let mut t = T::new();
     t.app.tick(t.t, &LiveAll::default(), &t.s);
+    crate::screens::zones::finish_zones_scan(&mut t.app, &t.s);
     t.app.set_channel(0, crate::local::LOCAL, 0, &t.s);
     let ch = t.app.slot(0).ch;
     t.s.fix.set(None);

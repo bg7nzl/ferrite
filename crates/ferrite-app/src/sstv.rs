@@ -50,7 +50,7 @@ pub struct SstvState {
     pub view: u8,
     /// Moves on when a picture is saved or ends: the screen draws again.
     pub ver: u16,
-    /// Just opened: the UI task reads the slots (the newest picture shown, the next slot erased).
+    /// Just opened: the UI task reads the slots (the newest picture shown, the next received slot erased).
     pub prep: bool,
     /// For the UI task: a picture to send (taken when it keys).
     pub send: Option<sstv::Send>,
@@ -65,6 +65,8 @@ pub struct SstvState {
     /// header's lines are written through the store's queue after its last rows. Slot 0 when none (slot 0 is a
     /// picture to send, never received into).
     pub ended: (u8, u16),
+    /// SAT-14.1, SAT-14.2: the decoder runs for a satellite's SSTV transponder (its pass page open), not the screen.
+    pub sat: bool,
 }
 
 impl SstvState {
@@ -94,9 +96,9 @@ pub fn headers(st: &impl ChannelStore) -> [Option<Header>; SLOTS as usize] {
     out
 }
 
-/// What ◀▶ step through: the received pictures newest first, then the two to send, then the test card.
+/// What ◀▶ step through: the received pictures newest first, then the picture to send, then the test card.
 pub fn views(hs: &[Option<Header>; SLOTS as usize], out: &mut [u8; SLOTS as usize + 1]) -> usize {
-    let mut rx: [(u32, u8); 4] = [(0, 0); 4];
+    let mut rx: [(u32, u8); SLOTS as usize] = [(0, 0); SLOTS as usize];
     let mut n = 0;
     for s in sstv::FIRST_RX..SLOTS {
         if let Some(h) = hs[s as usize] {
@@ -164,7 +166,7 @@ impl App {
     }
 
     /// After [`App::sstv_enter`], with the store (the UI task's next turn): the newest picture received shown, and
-    /// the next picture's slot erased if it holds an old one.
+    /// the next received slot erased if it holds an old one.
     pub fn sstv_prepare(&mut self, st: &impl ChannelStore) {
         if !core::mem::take(&mut self.sstv.prep) {
             return;
@@ -185,6 +187,32 @@ impl App {
         self.sstv_prepare(st);
     }
 
+    /// SSTV wants the DSP task's decoder slot: its screen open, or a satellite's SSTV transponder (SAT-14.1).
+    pub fn sstv_wanted(&self) -> bool {
+        self.sstv.open || self.sstv.sat
+    }
+
+    /// SAT-14.1, SAT-14.2: every turn of the UI task: SSTV's decoder on a satellite's downlink while its SSTV
+    /// transponder's pass page is open (the slots read and the next one made ready as the screen does), and off when
+    /// it closes, a picture still coming in ended there, saved and marked incomplete (SSTV-2.4).
+    pub fn sstv_sat_tick(&mut self, st: &impl ChannelStore) {
+        let want = self.sat_decoder() == Some(ferrite_core::sat::Decoder::Sstv);
+        if want == self.sstv.sat {
+            return;
+        }
+        self.sstv.sat = want;
+        if want {
+            self.sstv.prep = true;
+            self.sstv_prepare(st);
+        } else if !self.sstv.open {
+            if self.sstv.rx.is_some() {
+                self.sstv_event(Event::End(false), &[0; WIDTH], st);
+            }
+            self.sstv.rx = None;
+            self.sstv_release();
+        }
+    }
+
     /// The screen closed: the decoders back, the watch as it was. A picture still coming in ends there, marked
     /// incomplete (SSTV-2.4), so its slot doesn't read as receiving for ever.
     pub fn sstv_close(&mut self, st: &impl ChannelStore) {
@@ -201,9 +229,9 @@ impl App {
         self.out.push(RadioCmd::Watch(self.watch_mask()));
     }
 
-    /// SSTV-4.1: the slot the next picture goes into erased now unless it is (about 2 s: done long before a picture
-    /// comes, as the screen opens and as each picture ends). Erased means all of it: a slot with no picture in it can
-    /// still hold old bytes (the range was free before decision 403, and a radio's flash had something there).
+    /// SSTV-4.1: the slot the next picture goes into erased now unless it is (about a second: done long before a
+    /// picture comes, as the screen opens and as each picture ends). Erased means all of it: a slot with no picture
+    /// in it can still hold old bytes.
     fn sstv_ready(st: &impl ChannelStore, hs: &[Option<Header>; SLOTS as usize]) {
         let (slot, _) = sstv::next_rx(hs);
         if hs[slot as usize].is_some() || !Self::sstv_blank(st, slot) {
@@ -244,12 +272,16 @@ impl App {
                     // not ready (it should have been, SSTV-4.1): erased now, the first rows may be lost meanwhile
                     st.data().picture_erase(slot);
                 }
-                let freq = self.tuned_freq(self.active);
-                let h = Header::receiving(vis, self.sat_now().unwrap_or(0), freq, seq);
+                // SAT-14.2: from a satellite, its downlink as listed (no Doppler)
+                let freq = match self.sat_cur().filter(|_| self.sstv.sat && !self.sstv.open) {
+                    Some((_, _, t, _)) => t.down,
+                    None => self.tuned_freq(self.active),
+                };
+                let h = Header::receiving(vis, self.utc_ms_now().map_or(0, |ms| (ms / 1000) as u32), freq, seq);
                 let mut bytes = [0xFFu8; ferrite_core::link::data::PROGRAM_MAX];
                 bytes.copy_from_slice(&h.encode()[..ferrite_core::link::data::PROGRAM_MAX]);
                 st.data().picture_write(DataWrite::Program { addr: sstv::slot_addr(slot), len: HEADER_LEN as u8, bytes });
-                self.sstv.rx = Some(Rx { vis, slot, lines: 0, at_ms: self.now });
+                self.sstv.rx = Some(Rx { vis, slot, lines: 0, at_ms: self.now() });
                 self.sstv.ended = (0, 0);
                 // SSTV-2.6: a squelch closing for a moment would cut the picture: held open until it ends (not a
                 // monitor the user latched, which stays theirs)
@@ -271,9 +303,10 @@ impl App {
                 if y as usize >= sstv::LINES {
                     return;
                 }
+                // Received pictures are RGB332: one byte a pixel, written row by row as it arrives.
                 let mut b = [0u8; ROW_LEN];
                 for (x, c) in row.iter().enumerate() {
-                    b[2 * x..2 * x + 2].copy_from_slice(&c.to_le_bytes());
+                    b[x] = sstv::rgb565_to_rgb332(*c);
                 }
                 st.data().picture_row(sstv::row_addr(rx.slot, y), &b);
                 rx.lines = rx.lines.max(y + 1);
@@ -306,7 +339,7 @@ impl App {
                 self.sstv.ver = self.sstv.ver.wrapping_add(1);
                 let (head, body) = end_toast(rx.vis, whole);
                 self.show_toast(head, body, false);
-                // the picture just written counts now: the slot after it gets ready
+                // the picture just written counts now: the next received slot gets ready
                 let mut hs = headers(st);
                 if hs[rx.slot as usize].is_none() {
                     hs[rx.slot as usize] = Some(Header::receiving(rx.vis, 0, 0, u32::MAX));
@@ -334,7 +367,7 @@ impl App {
 
     /// The UI task keyed and handed the picture over.
     pub fn sstv_sending(&mut self, s: &sstv::Send) {
-        self.sstv.tx = Some(Tx { vis: s.vis, src: s.src, at_ms: self.now });
+        self.sstv.tx = Some(Tx { vis: s.vis, src: s.src, at_ms: self.now() });
     }
 
     /// The picture's end (whole, or stopped, or refused).
